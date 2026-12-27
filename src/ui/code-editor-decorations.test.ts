@@ -7,6 +7,7 @@ import {
   findDocumentSymbolOccurrences,
   findMatchingBracket,
   findVisibleWordOccurrences,
+  identifierStartAt,
   jumpToMatchingBracket,
   leadingIndentWidth,
   lineColToOffset,
@@ -272,6 +273,69 @@ describe("code-editor-decorations", () => {
     ]);
   });
 
+  it("tracks Unicode identifiers on UTF-16 boundaries and ignores unrelated suffixes", () => {
+    const lines = [
+      "void run() {",
+      "    String 名称2 = load();",
+      "    print(名称2, 名称2备份, 旧名称2);",
+      '    log("名称2"); // 名称2',
+      "}",
+    ];
+    const a = findDocumentSymbolOccurrences(lines.join("\n"), lines, 3, lines[2].indexOf("名称2") + 1, null, "java");
+    expect(a?.occurrences.map((item) => [item.line, item.kind, item.isActive])).toEqual([
+      [2, "write", false], [3, "read", true],
+    ]);
+    const text = "😀𐐀name + 𐐀name + ignored𐐀name";
+    const b = findDocumentSymbolOccurrences(text, [text], 1, 3, null, "typescript");
+    expect(b?.occurrences.map((item) => [item.start, item.end])).toEqual([[2, 8], [11, 17]]);
+    expect(findDocumentSymbolOccurrences(text, [text], 1, 1, null, "typescript")).toBeNull();
+  });
+
+  it("keeps the selected occurrence in dense files and never offers a partial rename", () => {
+    const lines = Array.from({ length: 1800 }, () => "log(displayName);");
+    const text = lines.join("\n");
+    const a = findDocumentSymbolOccurrences(text, lines, 1700, 8, null, "java");
+    expect(a?.occurrences).toHaveLength(1800);
+    expect(a?.occurrences[1699]).toMatchObject({ isActive: true, line: 1700 });
+    const b = findDocumentSymbolOccurrences(text, lines, 1700, 8, null, "java", 5);
+    expect(b?.occurrences.map((item) => item.line)).toEqual([1698, 1699, 1700, 1701, 1702]);
+    expect(b?.canRename).toBe(false);
+    const c = findDocumentSymbolOccurrences(text, lines, 1799, 9, {
+      startLine: 1799, startCol: 4, endLine: 1799, endCol: 9,
+    }, "java", 3);
+    expect(c?.scopeKind).toBe("selection");
+    expect(c?.occurrences.find((o) => o.isActive)?.line).toBe(1799);
+  });
+
+  it("does not turn a multiline drag into a word match or mix property receivers", () => {
+    const lines = ["int type = 1;", "log(type, user.type, item.type, user.type);"];
+    const text = lines.join("\n");
+    expect(findDocumentSymbolOccurrences(text, lines, 2, 6,
+      { startLine: 1, startCol: 4, endLine: 2, endCol: 6 }, "java")).toBeNull();
+    const property = findDocumentSymbolOccurrences(text, lines, 2, lines[1].indexOf("user.") + 6, null, "java");
+    expect(property?.occurrences.map((o) => o.start)).toEqual([lines[1].indexOf("user.") + 5, lines[1].lastIndexOf("type")]);
+    const variable = findDocumentSymbolOccurrences(text, lines, 1, 6, null, "java");
+    expect(variable?.occurrences.map((o) => o.start)).toEqual([4, 4]);
+  });
+
+  it("keeps later untyped parameters and nested shadowing in their own blocks", () => {
+    const lines = [
+      "function run(first, target) {", "  consume(target);",
+      "  if (first) {", "    const target = 2;", "    consume(target);", "  }",
+      "  consume(target);", "}", "function other(target) {", "  consume(target);", "}",
+    ];
+    const a = findDocumentSymbolOccurrences(lines.join("\n"), lines, 2, 13, null, "typescript");
+    expect(a?.occurrences.map((o) => o.line)).toEqual([1, 2, 7]);
+  });
+
+  it("bounds identifier scans from both ends of long generated lines", () => {
+    const identifier = "x".repeat(80);
+    expect(identifierStartAt(identifier, 80)).toBe(0);
+    const long = identifier.repeat(1000);
+    expect(identifierStartAt(long, long.length)).toBe(-1);
+    expect(findDocumentSymbolOccurrences(long, [long], 1, 2, null, "java")).toBeNull();
+  });
+
   it("computes sticky scroll enclosing headers for brace and Python files", () => {
     const javaLines = [
       "package demo;",
@@ -294,6 +358,11 @@ describe("code-editor-decorations", () => {
     expect(scopes.map((s) => s.line)).toEqual([3, 4]);
     expect(scopes[0].text).toContain("class Runner");
     expect(scopes[1].text).toContain("execute");
+    const javaHeadersAt = (line: number) =>
+      computeStickyScopes(javaLines.join("\n"), javaLines, line, "java").map((s) => s.line);
+    expect(javaHeadersAt(4)).toEqual([3]);
+    expect(javaHeadersAt(14)).toEqual([3, 4]);
+    expect(javaHeadersAt(15)).toEqual([3]);
 
     const pyLines = [
       "class Worker:",

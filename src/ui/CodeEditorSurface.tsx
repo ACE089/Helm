@@ -26,6 +26,7 @@ import {
   findActiveScopeGuide,
   findDocumentSymbolOccurrences,
   findMatchingBracket,
+  identifierStartAt,
   jumpToMatchingBracket,
   lineColToOffset,
   offsetToLineCol,
@@ -51,15 +52,9 @@ import {
   type EditResult,
   type IndentStyle,
 } from "./code-editor-engine";
-import {
-  CodeHighlightLayer,
-  highlightRectsEqual,
-  measureHighlightRects,
-  type LineRangeHighlightSpec,
-  type OverlayHighlightRect,
-} from "./CodeHighlightLayer";
+import { CodeEditorHighlights, editorLineElement } from "./CodeEditorHighlights";
 import { OverviewRuler } from "./OverviewRuler";
-import { IconFileDiff, IconUndo, IconX } from "./Icons";
+import { FileChangeGutter } from "./FileChangeGutter";
 import { isImeComposing, useImeGuard } from "./ime";
 import { msg } from "../locale";
 
@@ -68,7 +63,6 @@ export const CODE_VIRTUAL_THRESHOLD = 200;
 export const CODE_VIRTUAL_OVERSCAN = 64;
 export const CODE_VIRTUAL_STEP = 32;
 export const CODE_VIRTUAL_SSR_COUNT = 120;
-const WRAP_CHUNK_SIZE = 50;
 const MAX_CACHED_EDITOR_HISTORIES = 24;
 const sharedEditorHistories = new Map<string, EditorHistory>();
 
@@ -202,13 +196,13 @@ export interface CodeEditorSurfaceProps {
   blameEntries: readonly (BlameLineEntry | null)[] | null;
   renderBlameCell: (lineNumber: number, entry: BlameLineEntry | null, wrapped: boolean) => ReactNode;
   codeContainerRef: RefObject<HTMLDivElement | null>;
-  codeSelectionRef: RefObject<HTMLDivElement | HTMLPreElement | null>;
+  codeSelectionRef: RefObject<HTMLPreElement | null>;
   /** Optional Cmd+F search matches rendered on the ghost-free overlay & Overview Ruler */
   findHighlights?: CodeFindHighlights | null;
   /** Optional Git gutter change markers for the current file */
   gutterDiffModel?: FileGutterDiffModel | null;
   /** Revert a single Git hunk from the gutter marker popover */
-  onRevertGutterHunk?: (hunkIndex: number) => void;
+  onRevertGutterHunk?: (marker: FileGutterMarker) => void;
   /** Open the file in Diff view from the gutter marker popover */
   onOpenFileDiff?: () => void;
   onSelectLine?: (line: number) => void;
@@ -233,6 +227,7 @@ interface MemoCodeChunkProps {
   chunkStart: number;
   chunkEnd: number;
   totalSliceEnd: number;
+  wrapped: boolean;
   lines: readonly string[];
   fullHighlightedLines: readonly string[] | null;
   viewportHighlightSlice: ReadonlyMap<number, string> | null;
@@ -243,6 +238,7 @@ const MemoCodeChunk = memo(
     chunkStart,
     chunkEnd,
     totalSliceEnd,
+    wrapped,
     lines,
     fullHighlightedLines,
     viewportHighlightSlice,
@@ -255,7 +251,7 @@ const MemoCodeChunk = memo(
         ? fullHighlightedLines[idx]
         : viewportHighlightSlice?.get(idx);
       const isLastInSlice = idx === totalSliceEnd - 1;
-      const trailingNewline = !isLastInSlice ? "\n" : line.length === 0 ? "\n" : null;
+      const trailingNewline = !wrapped && (!isLastInSlice || !line.length) ? "\n" : null;
 
       spans.push(
         <Fragment key={idx}>
@@ -271,16 +267,19 @@ const MemoCodeChunk = memo(
         </Fragment>,
       );
     }
-    return <>{spans}</>;
+    return wrapped ? <div className="code-wrap-chunk">{spans}</div> : <>{spans}</>;
   },
   (prev, next) => {
     if (
+      prev.wrapped !== next.wrapped ||
       prev.chunkStart !== next.chunkStart ||
       prev.chunkEnd !== next.chunkEnd ||
       (prev.chunkEnd === prev.totalSliceEnd) !== (next.chunkEnd === next.totalSliceEnd)
     ) {
       return false;
     }
+    if (prev.lines === next.lines && prev.fullHighlightedLines === next.fullHighlightedLines
+      && prev.viewportHighlightSlice === next.viewportHighlightSlice) return true;
     for (let idx = prev.chunkStart; idx < prev.chunkEnd; idx += 1) {
       if (prev.lines[idx] !== next.lines[idx]) return false;
       const prevHtml = prev.fullHighlightedLines
@@ -295,51 +294,13 @@ const MemoCodeChunk = memo(
   },
 );
 
-function renderGutterMarkerIndicator(
-  marker: FileGutterMarker | undefined,
-  onClickMarker?: (marker: FileGutterMarker, anchor: HTMLElement) => void,
-): ReactNode {
-  if (!marker) return null;
-  const isDel = marker.kind === "delete";
-  const barColor =
-    marker.kind === "add"
-      ? "bg-[var(--diff-add-bar)]"
-      : marker.kind === "modify"
-        ? "bg-[var(--blue)]"
-        : "bg-[var(--diff-del-bar)]";
-  const label =
-    marker.kind === "add"
-      ? msg("新增行（点击查看改动）")
-      : marker.kind === "modify"
-        ? msg("已修改行（点击查看旧版）")
-        : msg("此处有删除行（点击查看旧版）");
-  return (
-    <span
-      role="button"
-      tabIndex={-1}
-      title={label}
-      aria-label={label}
-      onClick={(event) => {
-        event.stopPropagation();
-        onClickMarker?.(marker, event.currentTarget);
-      }}
-      className={`code-git-gutter-bar absolute right-0 z-[2] cursor-pointer transition-all hover:w-[5px] ${
-        isDel
-          ? "bottom-0 h-[5px] w-[5px] rounded-tl-[2px]"
-          : "inset-y-0 w-[3px]"
-      } ${barColor}`}
-    />
-  );
-}
-
 interface MemoGutterChunkProps {
   chunkStart: number;
   chunkEnd: number;
   highlightStart: number;
   highlightEnd: number;
-  gutterByLine?: ReadonlyMap<number, FileGutterMarker> | null;
+  offsets: readonly number[] | null;
   onSelectLine?: (line: number) => void;
-  onClickGutterMarker?: (marker: FileGutterMarker, anchor: HTMLElement) => void;
 }
 
 const MemoGutterChunk = memo(
@@ -348,27 +309,26 @@ const MemoGutterChunk = memo(
     chunkEnd,
     highlightStart,
     highlightEnd,
-    gutterByLine,
+    offsets,
     onSelectLine,
-    onClickGutterMarker,
   }: MemoGutterChunkProps) {
     const rows = [];
     for (let idx = chunkStart; idx < chunkEnd; idx += 1) {
       const lineNumber = idx + 1;
       const isHighlighted =
         highlightStart > 0 && lineNumber >= highlightStart && lineNumber <= highlightEnd;
-      const marker = gutterByLine?.get(lineNumber);
       rows.push(
         <div
           key={idx}
           data-line-number={lineNumber}
-          className="code-viewer-gutter-row relative z-[1] flex w-full select-none items-center"
+          style={offsets ? { height: offsets[idx + 1] - offsets[idx] } : undefined}
+          className="code-viewer-gutter-row relative z-[1] w-full select-none"
         >
           <button
             type="button"
             onClick={() => onSelectLine?.(lineNumber)}
             title={msg("第 {line} 行", { line: lineNumber })}
-            className={`block h-full w-full px-2 text-right text-code-sm leading-[var(--code-line-height)] transition-colors hover:text-ink ${
+            className={`flex h-full w-full items-start justify-end pl-1 pr-3 text-code-sm leading-[var(--code-line-height)] transition-colors hover:text-ink ${
               isHighlighted
                 ? "bg-blue-soft/40 font-medium text-blue"
                 : "bg-transparent text-subtle"
@@ -376,7 +336,6 @@ const MemoGutterChunk = memo(
           >
             {lineNumber}
           </button>
-          {renderGutterMarkerIndicator(marker, onClickGutterMarker)}
         </div>,
       );
     }
@@ -386,11 +345,15 @@ const MemoGutterChunk = memo(
     if (
       prev.chunkStart !== next.chunkStart ||
       prev.chunkEnd !== next.chunkEnd ||
-      prev.gutterByLine !== next.gutterByLine ||
-      prev.onSelectLine !== next.onSelectLine ||
-      prev.onClickGutterMarker !== next.onClickGutterMarker
+      prev.onSelectLine !== next.onSelectLine
     ) {
       return false;
+    }
+    if (prev.offsets !== next.offsets) {
+      if (!prev.offsets || !next.offsets) return false;
+      for (let i = prev.chunkStart; i < prev.chunkEnd; i++) {
+        if (prev.offsets[i + 1] - prev.offsets[i] !== next.offsets[i + 1] - next.offsets[i]) return false;
+      }
     }
     const prevStart = Math.max(prev.chunkStart + 1, prev.highlightStart);
     const prevEnd = Math.min(prev.chunkEnd, prev.highlightEnd);
@@ -450,16 +413,17 @@ export const CodeEditorSurface = memo(
     ref: ForwardedRef<CodeEditorSurfaceHandle>,
   ) {
     const textareaRef = useRef<HTMLTextAreaElement>(null);
-    const nonWrapStageRef = useRef<HTMLDivElement>(null);
-    const wrapReadOnlyStageRef = useRef<HTMLDivElement>(null);
+    const stageRef = useRef<HTMLDivElement>(null);
+    const [wrappedOffsets, setWrappedOffsets] = useState<number[] | null>(null);
+    const offsets = wrapLines && wrappedOffsets?.length === codeLines.length + 1 ? wrappedOffsets : null;
     const imeGuard = useImeGuard();
     const historyRef = useRef<EditorHistory>(new EditorHistory());
     const lastHistoryKeyRef = useRef<string>("");
     const pendingSelectionRef = useRef<{ start: number; end: number; scroll?: boolean } | null>(null);
+    const pendingRevealRef = useRef<number | null>(null);
     const selectionSyncRafRef = useRef<number | null>(null);
     const renameInputRef = useRef<HTMLInputElement>(null);
     const renamePopoverRef = useRef<HTMLDivElement>(null);
-    const gutterPopoverRef = useRef<HTMLDivElement>(null);
 
     const indentStyle = useMemo(
       () => detectIndentStyle(rawText, language),
@@ -473,24 +437,15 @@ export const CodeEditorSurface = memo(
       start: number;
       end: number;
       active: boolean;
+      backward?: boolean;
     } | null>(null);
 
-    // Ghost-free positioned highlight rectangles painted behind text nodes in the exact same layout frame.
-    const [overlayRects, setOverlayRects] = useState<OverlayHighlightRect[]>([]);
-    const [stageResizeSeq, setStageResizeSeq] = useState(0);
-    const [topVisibleLine, setTopVisibleLine] = useState(1);
+    const [stickyScopes, setStickyScopes] = useState<StickyScopeHeader[]>([]);
 
     // Inline F2 / Shift+F6 scoped rename popover state.
     const [renameState, setRenameState] = useState<{
       analysis: DocumentSymbolAnalysis;
       value: string;
-      left: number;
-      top: number;
-    } | null>(null);
-
-    // Git gutter marker inline preview & revert popover state.
-    const [gutterPopover, setGutterPopover] = useState<{
-      marker: FileGutterMarker;
       left: number;
       top: number;
     } | null>(null);
@@ -510,6 +465,7 @@ export const CodeEditorSurface = memo(
       );
       lastHistoryKeyRef.current = fileKey;
       if (!result.switchedFile) return;
+      pendingRevealRef.current = null;
       historyRef.current = result.history;
       if (result.selection) {
         pendingSelectionRef.current = { ...result.selection, scroll: false };
@@ -530,38 +486,55 @@ export const CodeEditorSurface = memo(
       ta.setSelectionRange(clampedStart, clampedEnd);
       setCaretState({ start: clampedStart, end: clampedEnd, active: true });
       if (pending.scroll) {
-        scrollOffsetIntoView(clampedEnd, lineStarts);
+        scrollOffsetIntoView(clampedEnd);
       }
     });
 
     const scrollOffsetIntoView = useCallback(
-      (offset: number, starts: Int32Array = lineStarts) => {
+      (offset: number) => {
         const container = codeContainerRef.current;
-        if (!container || wrapLines) return;
-        const { line, col } = offsetToLineCol(starts, offset);
-        const paddingTop = 8;
-        const caretTop = paddingTop + (line - 1) * rowHeight;
-        const caretBottom = caretTop + rowHeight;
-        const marginY = rowHeight * 2;
-        if (caretTop < container.scrollTop + marginY) {
-          container.scrollTop = Math.max(0, caretTop - marginY);
-        } else if (caretBottom > container.scrollTop + container.clientHeight - marginY) {
-          container.scrollTop = Math.max(0, caretBottom - container.clientHeight + marginY);
+        const root = codeSelectionRef.current;
+        const stage = stageRef.current;
+        if (!container || !root || !stage) return;
+        const { line, col } = offsetToLineCol(lineStarts, offset);
+        const lineEl = editorLineElement(root, line - 1 - virtualRange.startIndex, CODE_CHUNK_SIZE, wrapLines);
+        const box = container.getBoundingClientRect();
+        const stageBox = stage.getBoundingClientRect();
+        const atEnd = col === codeLines[line - 1]?.length;
+        const probe = atEnd ? col - 1 : col;
+        const range = lineEl && probe >= 0 ? textRangeInElement(lineEl, probe, probe + 1) : null;
+        const rect = range?.getBoundingClientRect();
+        const y = rect ? rect.top - box.top : wrapLines && lineEl
+          ? lineEl.getBoundingClientRect().top - box.top
+          : stageBox.top - box.top + (line - 1) * rowHeight;
+        const margin = Math.min(rowHeight * 2, container.clientHeight / 4);
+        if (y < margin) {
+          container.scrollTop += y - margin;
+        } else if (y + rowHeight > container.clientHeight - margin) {
+          container.scrollTop += y + rowHeight - container.clientHeight + margin;
         }
-
-        // Gentle horizontal reveal using approximate character width.
-        const approxCharW = 8.4;
-        const gutterOffset = showBlameColumn ? 220 : 56;
-        const caretX = 12 + col * approxCharW;
-        const visibleW = Math.max(120, container.clientWidth - gutterOffset);
-        if (caretX < container.scrollLeft + 24) {
-          container.scrollLeft = Math.max(0, caretX - 48);
-        } else if (caretX > container.scrollLeft + visibleW - 36) {
-          container.scrollLeft = Math.max(0, caretX - visibleW + 72);
+        if (!lineEl) {
+          // A jump may have moved outside the mounted slice. Reveal the
+          // horizontal position after the destination chunk is committed.
+          pendingRevealRef.current = offset;
+          return;
         }
+        if (wrapLines) return;
+        // Use the painted glyph edge, including tabs, wide characters and the actual sticky gutter.
+        const left = stageBox.left + container.scrollLeft;
+        const x = rect ? (atEnd ? rect.right : rect.left) : stageBox.left + 12;
+        if (x < left + 16) container.scrollLeft -= left + 40 - x;
+        else if (x > box.right - 24) container.scrollLeft += x - box.right + 48;
       },
-      [codeContainerRef, lineStarts, rowHeight, showBlameColumn, wrapLines],
+      [codeContainerRef, codeLines, codeSelectionRef, lineStarts, rowHeight, virtualRange.startIndex, virtualRange.endIndex, wrapLines],
     );
+
+    useLayoutEffect(() => {
+      const offset = pendingRevealRef.current;
+      if (offset === null) return;
+      pendingRevealRef.current = null;
+      scrollOffsetIntoView(offset);
+    }, [rawText, scrollOffsetIntoView]);
 
     const commitEdit = useCallback(
       (result: EditResult, opts?: { forceBreak?: boolean; scroll?: boolean }) => {
@@ -624,7 +597,7 @@ export const CodeEditorSurface = memo(
     // Compute cursor line/col, selection range, bracket match, active scope guide, and viewport word occurrences.
     const cursorPos = useMemo(() => {
       if (!caretState) return null;
-      return offsetToLineCol(lineStarts, caretState.end);
+      return offsetToLineCol(lineStarts, caretState.backward ? caretState.start : caretState.end);
     }, [caretState, lineStarts]);
 
     const selectionRange = useMemo<SelectionRange | null>(() => {
@@ -660,22 +633,17 @@ export const CodeEditorSurface = memo(
     }, [active, caretState, language, rawText]);
 
     const activeScopeGuide = useMemo<ActiveScopeGuide | null>(() => {
-      if (!active || !caretState || wrapLines) return null;
+      if (!active || !caretState || wrapLines || caretState.start !== caretState.end) return null;
       return findActiveScopeGuide(rawText, codeLines, caretState.end, language, bracketMatch);
     }, [active, bracketMatch, caretState, codeLines, language, rawText, wrapLines]);
 
-    // Full-document logical symbol analysis (drives visible blue highlights, Overview Ruler ticks & F2 rename).
+    const symbolLine = cursorPos?.line ?? 0;
+    const symbolCol = selectionRange ? selectionRange.startCol
+      : identifierStartAt(codeLines[symbolLine - 1] ?? "", cursorPos?.col ?? 0);
     const symbolAnalysis = useMemo<DocumentSymbolAnalysis | null>(() => {
-      if (!active || !caretState || !cursorPos) return null;
-      return findDocumentSymbolOccurrences(
-        rawText,
-        codeLines,
-        cursorPos.line,
-        cursorPos.col,
-        selectionRange,
-        language,
-      );
-    }, [active, caretState, codeLines, cursorPos, language, rawText, selectionRange]);
+      if (!active || !symbolLine || symbolCol < 0) return null;
+      return findDocumentSymbolOccurrences(rawText, codeLines, symbolLine, symbolCol, selectionRange, language);
+    }, [active, codeLines, language, rawText, selectionRange, symbolCol, symbolLine]);
 
     const rulerData = useMemo(() => {
       const symbolReadLines: number[] = [];
@@ -687,144 +655,46 @@ export const CodeEditorSurface = memo(
           else symbolReadLines.push(occ.line);
         }
       }
-      const findMatchLines: number[] = [];
-      let activeFindLine: number | null = null;
-      if (findHighlights && findHighlights.lines.length > 0) {
-        for (let i = 0; i < findHighlights.lines.length; i += 1) {
-          findMatchLines.push(findHighlights.lines[i] + 1);
-        }
-        const activeLineIdx = findHighlights.lines[findHighlights.activeIndex];
-        if (activeLineIdx !== undefined) activeFindLine = activeLineIdx + 1;
+      return { symbolReadLines, symbolWriteLines };
+    }, [symbolAnalysis]);
+
+    const findLines = findHighlights?.lines;
+    const findMatchLines = useMemo(() => {
+      if (!findLines) return undefined;
+      const lines: number[] = [];
+      for (let i = 0; i < findLines.length; i++) {
+        if (findLines[i] !== findLines[i - 1]) lines.push(findLines[i] + 1);
       }
-      return { symbolReadLines, symbolWriteLines, findMatchLines, activeFindLine };
-    }, [findHighlights, symbolAnalysis]);
+      return lines;
+    }, [findLines]);
+    const activeFindLine = findHighlights?.lines[findHighlights.activeIndex];
 
     // Close transient popovers on file switch or blur/inactivation.
     useEffect(() => {
       setRenameState(null);
-      setGutterPopover(null);
     }, [fileKey, active]);
 
-    // Sticky Scroll: compute enclosing class/interface/method/function headers when scrolled down.
-    const stickyScopes = useMemo<StickyScopeHeader[]>(() => {
-      if (!active || wrapLines || topVisibleLine <= 1 || codeLines.length < 16) return [];
-      return computeStickyScopes(rawText, codeLines, topVisibleLine, language, 3, indentStyle.size);
-    }, [active, codeLines, indentStyle.size, language, rawText, topVisibleLine, wrapLines]);
-
-    // Observe stage width changes (window resize / panel drag) so overlay highlight rects stay pixel-exact.
-    useEffect(() => {
-      const stage = wrapLines
-        ? (editable ? wrapStageRef.current : wrapReadOnlyStageRef.current)
-        : nonWrapStageRef.current;
-      if (!stage || typeof ResizeObserver === "undefined") return;
-      const ro = new ResizeObserver(() => {
-        setStageResizeSeq((seq) => seq + 1);
-      });
-      ro.observe(stage);
-      return () => ro.disconnect();
-    }, [editable, wrapLines]);
-
-    // Synchronously measure & paint all code decorations (word read/write/active, brackets, Cmd+F)
-    // onto our ghost-free positioned overlay BEFORE paint — zero CSS.highlights & zero WebKit stale rects!
+    // Scrolling within one method should not re-render the entire editor on every row.
     useLayoutEffect(() => {
-      const stage = wrapLines
-        ? (editable ? wrapStageRef.current : wrapReadOnlyStageRef.current)
-        : nonWrapStageRef.current;
       const container = codeContainerRef.current;
-      const hasWord = Boolean(symbolAnalysis && symbolAnalysis.occurrences.length >= 2);
-      const hasBracket = Boolean(bracketMatch);
-      const hasFind = Boolean(findHighlights && findHighlights.lines.length > 0 && findHighlights.length > 0);
-
-      if (!active || !stage || !container || (!hasWord && !hasBracket && !hasFind)) {
-        setOverlayRects((prev) => (prev.length === 0 ? prev : []));
+      if (!container || !active || wrapLines || codeLines.length < 16) {
+        setStickyScopes((prev) => prev.length ? [] : prev);
         return;
       }
-
-      const mountedLines = new Map<number, HTMLElement>();
-      const nodes = stage.querySelectorAll<HTMLElement>("[data-code-line]");
-      for (let i = 0; i < nodes.length; i += 1) {
-        const el = nodes[i];
-        const lineNo = Number(el.dataset.codeLine);
-        if (lineNo > 0) mountedLines.set(lineNo, el);
-      }
-
-      const specs: LineRangeHighlightSpec[] = [];
-
-      // 1. Cmd+F search matches (painted below symbol/bracket highlights)
-      if (hasFind && findHighlights) {
-        const visStartIdx = wrapLines ? 0 : virtualRange.startIndex;
-        const visEndIdx = wrapLines ? codeLines.length : virtualRange.endIndex;
-        let added = 0;
-        for (let i = 0; i < findHighlights.lines.length && added < 300; i += 1) {
-          const lineIdx = findHighlights.lines[i];
-          if (lineIdx < visStartIdx || lineIdx >= visEndIdx) continue;
-          const lineEl = mountedLines.get(lineIdx + 1);
-          if (!lineEl) continue;
-          const col = findHighlights.columns[i];
-          specs.push({
-            lineEl,
-            start: col,
-            end: col + findHighlights.length,
-            kind: i === findHighlights.activeIndex ? "find-active" : "find",
-          });
-          added += 1;
-        }
-      }
-
-      // 2. Logical symbol occurrences (translucent blue read / deeper indigo-blue write / active)
-      if (hasWord && symbolAnalysis) {
-        const visStart = wrapLines ? 1 : virtualRange.startIndex + 1;
-        const visEnd = wrapLines ? codeLines.length : virtualRange.endIndex;
-        let added = 0;
-        for (let i = 0; i < symbolAnalysis.occurrences.length && added < 240; i += 1) {
-          const occ = symbolAnalysis.occurrences[i];
-          if (occ.line < visStart || occ.line > visEnd) continue;
-          const lineEl = mountedLines.get(occ.line);
-          if (!lineEl) continue;
-          const kind = occ.isActive
-            ? (occ.kind === "write" ? "word-active-write" : "word-active-read")
-            : (occ.kind === "write" ? "word-write" : "word-read");
-          specs.push({ lineEl, start: occ.start, end: occ.end, kind });
-          added += 1;
-        }
-      }
-
-      // 3. Matching / unmatched brackets
-      if (hasBracket && bracketMatch) {
-        const addBracket = (line: number, col: number, kind: "bracket-match" | "bracket-mismatch") => {
-          const lineEl = mountedLines.get(line);
-          if (!lineEl) return;
-          specs.push({ lineEl, start: col, end: col + 1, kind });
-        };
-        if (bracketMatch.matched && bracketMatch.close) {
-          addBracket(bracketMatch.open.line, bracketMatch.open.col, "bracket-match");
-          addBracket(bracketMatch.close.line, bracketMatch.close.col, "bracket-match");
-        } else {
-          addBracket(
-            bracketMatch.cursorBracket.line,
-            bracketMatch.cursorBracket.col,
-            "bracket-mismatch",
-          );
-        }
-      }
-
-      const nextRects = measureHighlightRects(stage, specs);
-      setOverlayRects((prev) => (highlightRectsEqual(prev, nextRects) ? prev : nextRects));
-    }, [
-      active,
-      bracketMatch,
-      codeContainerRef,
-      codeLines.length,
-      editable,
-      findHighlights,
-      fullHighlightedLines,
-      stageResizeSeq,
-      symbolAnalysis,
-      viewportHighlightSlice,
-      virtualRange.endIndex,
-      virtualRange.startIndex,
-      wrapLines,
-    ]);
+      let previousLine = 0;
+      const sync = () => {
+        const line = Math.floor(Math.max(0, container.scrollTop - 8) / Math.max(1, rowHeight)) + 1;
+        if (line === previousLine) return;
+        previousLine = line;
+        const next = computeStickyScopes(rawText, codeLines, line, language, 3, indentStyle.size);
+        setStickyScopes((prev) => prev.length === next.length && prev.every((scope, i) =>
+          scope.line === next[i].line && scope.text === next[i].text && scope.indent === next[i].indent,
+        ) ? prev : next);
+      };
+      sync();
+      container.addEventListener("scroll", sync, { passive: true });
+      return () => container.removeEventListener("scroll", sync);
+    }, [active, codeContainerRef, codeLines, indentStyle.size, language, rawText, rowHeight, wrapLines]);
 
     // Sync read-only DOM selection (works live during drag via `selectionchange` as well as click/mouseup).
     const syncReadOnlySelectionFromDom = useCallback((): boolean => {
@@ -853,10 +723,11 @@ export const CodeEditorSurface = memo(
       if (sLine > 0 && eLine > 0 && sCol !== null && eCol !== null) {
         const sOff = lineColToOffset(lineStarts, rawText.length, sLine, sCol);
         const eOff = lineColToOffset(lineStarts, rawText.length, eLine, eCol);
+        const backward = !sel.isCollapsed && sel.focusNode === range.startContainer && sel.focusOffset === range.startOffset;
         setCaretState((prev) =>
-          prev && prev.start === sOff && prev.end === eOff && prev.active
+          prev && prev.start === sOff && prev.end === eOff && Boolean(prev.backward) === backward
             ? prev
-            : { start: sOff, end: eOff, active: true },
+            : { start: sOff, end: eOff, backward, active: true },
         );
         return true;
       }
@@ -905,10 +776,11 @@ export const CodeEditorSurface = memo(
       if (!ta) return;
       const start = ta.selectionStart;
       const end = ta.selectionEnd;
+      const backward = start !== end && ta.selectionDirection === "backward";
       setCaretState((prev) =>
-        prev && prev.start === start && prev.end === end && prev.active
+        prev && prev.start === start && prev.end === end && Boolean(prev.backward) === backward
           ? prev
-          : { start, end, active: true },
+          : { start, end, backward, active: true },
       );
     }, []);
 
@@ -998,51 +870,14 @@ export const CodeEditorSurface = memo(
       requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
     }, [commitEdit, rawText, renameState]);
 
-    // Dismiss rename / gutter popovers on outside pointerdown or Escape.
     useEffect(() => {
-      if (!renameState && !gutterPopover) return;
+      if (!renameState) return;
       const onPointerDown = (event: PointerEvent) => {
-        const target = event.target as Node | null;
-        if (renameState && renamePopoverRef.current && target && !renamePopoverRef.current.contains(target)) {
-          setRenameState(null);
-        }
-        if (gutterPopover && gutterPopoverRef.current && target && !gutterPopoverRef.current.contains(target)) {
-          setGutterPopover(null);
-        }
-      };
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          if (gutterPopover) {
-            event.preventDefault();
-            event.stopPropagation();
-            setGutterPopover(null);
-          }
-        }
+        if (!renamePopoverRef.current?.contains(event.target as Node)) setRenameState(null);
       };
       document.addEventListener("pointerdown", onPointerDown);
-      window.addEventListener("keydown", onKeyDown, true);
-      return () => {
-        document.removeEventListener("pointerdown", onPointerDown);
-        window.removeEventListener("keydown", onKeyDown, true);
-      };
-    }, [gutterPopover, renameState]);
-
-    const handleClickGutterMarker = useCallback((marker: FileGutterMarker, anchor: HTMLElement) => {
-      setGutterPopover((prev) => {
-        if (prev && prev.marker.hunkIndex === marker.hunkIndex && prev.marker.startLine === marker.startLine) {
-          return null;
-        }
-        const rect = anchor.getBoundingClientRect();
-        const width = 340;
-        const winW = typeof window !== "undefined" ? window.innerWidth : 1200;
-        const winH = typeof window !== "undefined" ? window.innerHeight : 800;
-        return {
-          marker,
-          left: Math.max(12, Math.min(rect.right + 8, winW - width - 12)),
-          top: Math.max(12, Math.min(rect.top, winH - 220)),
-        };
-      });
-    }, []);
+      return () => document.removeEventListener("pointerdown", onPointerDown);
+    }, [renameState]);
 
     const scrollToLine = useCallback(
       (lineNumber: number) => {
@@ -1051,7 +886,6 @@ export const CodeEditorSurface = memo(
         if (container && !wrapLines) {
           const targetTop = Math.max(0, 8 + (clamped - 1) * rowHeight - Math.round(container.clientHeight * 0.25));
           container.scrollTop = targetTop;
-          setTopVisibleLine(Math.max(1, Math.floor(Math.max(0, targetTop - 8) / Math.max(1, rowHeight)) + 1));
         } else if (container) {
           const el = container.querySelector<HTMLElement>(`[data-code-line="${clamped}"], [data-line-number="${clamped}"]`);
           el?.scrollIntoView({ block: "center" });
@@ -1074,7 +908,8 @@ export const CodeEditorSurface = memo(
           event.key === "PageUp" ||
           event.key === "PageDown"
         ) {
-          scrollOffsetIntoView(event.currentTarget.selectionEnd);
+          const ta = event.currentTarget;
+          scrollOffsetIntoView(ta.selectionDirection === "backward" ? ta.selectionStart : ta.selectionEnd);
         }
       },
       [scrollOffsetIntoView, syncTextareaSelection],
@@ -1266,18 +1101,16 @@ export const CodeEditorSurface = memo(
         const nextText = ta.value;
         const selStart = ta.selectionStart;
         const selEnd = ta.selectionEnd;
-        const nextStarts = buildLineStarts(nextText);
+        pendingRevealRef.current = selEnd;
         historyRef.current.push({ text: nextText, selectionStart: selStart, selectionEnd: selEnd });
         setCaretState({ start: selStart, end: selEnd, active: true });
         onTextChange?.(nextText);
-        scrollOffsetIntoView(selEnd, nextStarts);
       },
-      [onTextChange, scrollOffsetIntoView],
+      [onTextChange],
     );
 
     // Chunk boundaries aligned to CODE_CHUNK_SIZE so scrolling only mounts/unmounts edge chunks.
     const chunkRanges = useMemo(() => {
-      if (wrapLines) return [];
       const ranges: Array<{ start: number; end: number }> = [];
       let pos = virtualRange.startIndex;
       while (pos < virtualRange.endIndex) {
@@ -1289,38 +1122,36 @@ export const CodeEditorSurface = memo(
         pos = alignedEnd;
       }
       return ranges;
-    }, [virtualRange.endIndex, virtualRange.startIndex, wrapLines]);
+    }, [virtualRange.endIndex, virtualRange.startIndex]);
 
     const blameColumn = useMemo(() => {
-      if (wrapLines || !showBlameColumn) return null;
+      if (!showBlameColumn) return null;
       const rows = [];
       for (let idx = virtualRange.startIndex; idx < virtualRange.endIndex; idx += 1) {
-        rows.push(renderBlameCell(idx + 1, blameEntries?.[idx] ?? null, false));
+        const cell = renderBlameCell(idx + 1, blameEntries?.[idx] ?? null, wrapLines);
+        rows.push(wrapLines ? (
+          <div key={idx} style={{ height: offsets ? offsets[idx + 1] - offsets[idx] : rowHeight }} className="flex items-start">
+            {cell}
+          </div>
+        ) : cell);
       }
       return rows;
-    }, [blameEntries, renderBlameCell, showBlameColumn, virtualRange.endIndex, virtualRange.startIndex, wrapLines]);
+    }, [blameEntries, offsets, renderBlameCell, rowHeight, showBlameColumn, virtualRange.endIndex, virtualRange.startIndex, wrapLines]);
 
     const highlightStart = highlightLines?.start ?? 0;
     const highlightEnd = highlightLines?.end ?? 0;
 
-    const highlightBandStyle = useMemo(() => {
-      if (wrapLines || !highlightLines || codeLines.length === 0) return null;
-      const start = Math.max(1, Math.min(highlightLines.start, codeLines.length));
-      const end = Math.max(start, Math.min(highlightLines.end, codeLines.length));
+    const bandStyle = (start: number, end: number) => {
+      const first = Math.max(1, Math.min(start, codeLines.length)) - 1;
+      const last = Math.max(first + 1, Math.min(end, codeLines.length));
+      const top = offsets?.[first] ?? first * rowHeight;
       return {
-        transform: `translate3d(0, ${(start - 1) * rowHeight}px, 0)`,
-        height: `${(end - start + 1) * rowHeight}px`,
+        transform: `translateY(${top}px)`,
+        height: (offsets?.[last] ?? last * rowHeight) - top,
       };
-    }, [codeLines.length, highlightLines, rowHeight, wrapLines]);
-
-    const activeLineBandStyle = useMemo(() => {
-      if (wrapLines || !cursorPos || codeLines.length === 0) return null;
-      const line = Math.max(1, Math.min(codeLines.length, cursorPos.line));
-      return {
-        transform: `translate3d(0, ${(line - 1) * rowHeight}px, 0)`,
-        height: `${rowHeight}px`,
-      };
-    }, [codeLines.length, cursorPos, rowHeight, wrapLines]);
+    };
+    const highlightBandStyle = highlightLines ? bandStyle(highlightStart, highlightEnd) : null;
+    const activeLineBandStyle = cursorPos ? bandStyle(cursorPos.line, cursorPos.line) : null;
 
     const scopeGuideStyle = useMemo(() => {
       if (wrapLines || !activeScopeGuide) return null;
@@ -1333,142 +1164,48 @@ export const CodeEditorSurface = memo(
       };
     }, [activeScopeGuide, rowHeight, wrapLines]);
 
-    // Measure wrapped line heights in editable wrap mode so gutter line numbers stay aligned.
-    const wrapStageRef = useRef<HTMLDivElement>(null);
-    const [wrappedLineHeights, setWrappedLineHeights] = useState<number[] | null>(null);
-
+    // Cache wrapped heights across edits. Typing in one line should not
+    // force layout reads for every other line in a large file.
+    const wrapLayout = useRef<{
+      width: number; rowHeight: number; lines: readonly string[]; offsets: number[];
+    } | null>(null);
     useLayoutEffect(() => {
-      if (!wrapLines || !editable) {
-        setWrappedLineHeights((prev) => (prev ? null : prev));
+      const root = codeSelectionRef.current;
+      if (!wrapLines || !root) {
+        wrapLayout.current = null;
+        setWrappedOffsets(null);
         return;
       }
-      const stage = wrapStageRef.current;
-      if (!stage) return;
-      const measure = () => {
-        const lineNodes = stage.querySelectorAll<HTMLElement>("[data-code-line]");
-        if (lineNodes.length === 0) return;
-        const heights: number[] = new Array(lineNodes.length);
-        for (let i = 0; i < lineNodes.length; i += 1) {
-          heights[i] = Math.max(rowHeight, lineNodes[i].getBoundingClientRect().height);
+      const measure = (force: boolean) => {
+        const width = root.clientWidth;
+        if (!width) return;
+        const prev = wrapLayout.current;
+        const reuse = !force && prev && prev.width === width && prev.rowHeight === rowHeight;
+        const next = [0];
+        for (let i = 0; i < codeLines.length; i++) {
+          const height = reuse && prev.lines[i] === codeLines[i]
+            ? prev.offsets[i + 1] - prev.offsets[i]
+            : editorLineElement(root, i, CODE_CHUNK_SIZE, true)?.offsetHeight ?? rowHeight;
+          next.push(next[i] + Math.max(rowHeight, height));
         }
-        setWrappedLineHeights((prev) => {
-          if (
-            prev &&
-            prev.length === heights.length &&
-            prev.every((h, idx) => Math.abs(h - heights[idx]) < 0.5)
-          ) {
-            return prev;
-          }
-          return heights;
-        });
-      };
-      measure();
-      if (typeof ResizeObserver === "undefined") return;
-      const ro = new ResizeObserver(measure);
-      ro.observe(stage);
-      return () => ro.disconnect();
-    }, [codeLines, editable, rowHeight, wrapLines]);
-
-    // Wrapped mode rendering (read-only flex rows OR editable wrapped overlay stage).
-    const wrappedCodeRows = useMemo(() => {
-      if (!wrapLines || editable) return null;
-      const renderRow = (line: string, idx: number) => {
-        const lineNumber = idx + 1;
-        const isHighlighted =
-          highlightLines !== null &&
-          highlightLines !== undefined &&
-          lineNumber >= highlightLines.start &&
-          lineNumber <= highlightLines.end;
-        const isActiveCursorLine = !isHighlighted && cursorPos?.line === lineNumber;
-        const htmlLine = fullHighlightedLines
-          ? fullHighlightedLines[idx]
-          : viewportHighlightSlice?.get(idx);
-        const blameEntry = blameEntries?.[idx] ?? null;
-
-        return (
-          <div
-            key={idx}
-            data-line-number={lineNumber}
-            className={`flex min-h-[19px] items-stretch transition-colors ${
-              isHighlighted
-                ? `bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]${highlightLines?.flash ? " jump-flash" : ""}`
-                : isActiveCursorLine
-                  ? "bg-[var(--code-active-line)]"
-                  : "hover:bg-hover/40"
-            }`}
-          >
-            {showBlameColumn && renderBlameCell(lineNumber, blameEntry, true)}
-            <div className={`${gutterWidthClass} relative shrink-0 select-none border-r border-line/40`}>
-              <button
-                type="button"
-                onClick={() => onSelectLine?.(lineNumber)}
-                title={msg("第 {line} 行", { line: lineNumber })}
-                className={`block h-full w-full px-2 text-right text-code-sm transition-colors hover:text-ink ${
-                  isHighlighted
-                    ? "bg-blue-soft/40 font-medium text-blue"
-                    : isActiveCursorLine
-                      ? "bg-canvas font-medium text-ink"
-                      : "bg-canvas text-subtle"
-                }`}
-              >
-                {lineNumber}
-              </button>
-              {renderGutterMarkerIndicator(gutterDiffModel?.byLine.get(lineNumber), handleClickGutterMarker)}
-            </div>
-            {htmlLine !== undefined ? (
-              <span
-                data-code-line={lineNumber}
-                className="relative z-[2] min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
-                dangerouslySetInnerHTML={{
-                  __html: htmlLine.length > 0 ? htmlLine : "\u200B",
-                }}
-              />
-            ) : (
-              <span
-                data-code-line={lineNumber}
-                className="relative z-[2] min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
-              >
-                {line.length > 0 ? line : "\u200B"}
-              </span>
-            )}
-          </div>
+        wrapLayout.current = { width, rowHeight, lines: codeLines, offsets: next };
+        setWrappedOffsets((old) =>
+          old && old.length === next.length && old.every((n, i) => n === next[i]) ? old : next,
         );
       };
-
-      if (codeLines.length <= CODE_VIRTUAL_THRESHOLD) {
-        return codeLines.map((line, idx) => renderRow(line, idx));
-      }
-
-      const chunks = [];
-      for (let start = 0; start < codeLines.length; start += WRAP_CHUNK_SIZE) {
-        const end = Math.min(codeLines.length, start + WRAP_CHUNK_SIZE);
-        const rows = [];
-        for (let idx = start; idx < end; idx += 1) {
-          rows.push(renderRow(codeLines[idx], idx));
-        }
-        chunks.push(
-          <div key={start} className="code-wrap-chunk">
-            {rows}
-          </div>,
-        );
-      }
-      return chunks;
-    }, [
-      blameEntries,
-      codeLines,
-      cursorPos?.line,
-      editable,
-      fullHighlightedLines,
-      gutterDiffModel,
-      gutterWidthClass,
-      handleClickGutterMarker,
-      highlightLines,
-      onSelectLine,
-      renderBlameCell,
-      showBlameColumn,
-      viewportHighlightSlice,
-      wrapLines,
-    ]);
+      measure(false);
+      const resize = () => measure(true);
+      const observer = new ResizeObserver(([entry]) => {
+        const layout = wrapLayout.current;
+        if (!layout || layout.width !== root.clientWidth || layout.offsets.at(-1) !== entry.contentRect.height) resize();
+      });
+      observer.observe(root);
+      document.fonts?.addEventListener("loadingdone", resize);
+      return () => {
+        observer.disconnect();
+        document.fonts?.removeEventListener("loadingdone", resize);
+      };
+    }, [codeLines, codeSelectionRef, rowHeight, wrapLines]);
 
     const stageMinWidthStyle = useMemo(() => {
       if (wrapLines) return undefined;
@@ -1529,17 +1266,6 @@ export const CodeEditorSurface = memo(
       }
     }, [editable, syncReadOnlySelectionFromDom]);
 
-    const handleScrollInternal = useCallback(() => {
-      onCodeScroll();
-      if (!wrapLines) {
-        const container = codeContainerRef.current;
-        if (container) {
-          const nextTop = Math.max(1, Math.floor(Math.max(0, container.scrollTop - 8) / Math.max(1, rowHeight)) + 1);
-          setTopVisibleLine((prev) => (prev === nextTop ? prev : nextTop));
-        }
-      }
-    }, [codeContainerRef, onCodeScroll, rowHeight, wrapLines]);
-
     const renameValid = renameState ? isValidIdentifierName(renameState.value.trim()) : false;
     const renameScopeLabel =
       renameState?.analysis.scopeKind === "local"
@@ -1590,133 +1316,139 @@ export const CodeEditorSurface = memo(
             onCopy={onCodeCopy}
             onContextMenu={onCodeContextMenu}
             onMouseLeave={onCodeMouseLeave}
-            onScroll={handleScrollInternal}
+            onScroll={onCodeScroll}
             className={`code-viewer ${highlightContainerClassName} min-h-0 flex-1 outline-none ${
               wrapLines ? "overflow-y-auto" : "overflow-auto"
             } bg-canvas py-2 font-mono text-code`}
           >
-            {wrapLines && !editable ? (
-              <div
-                ref={(el) => {
-                  wrapReadOnlyStageRef.current = el;
-                  (codeSelectionRef as { current: HTMLDivElement | HTMLPreElement | null }).current = el;
-                }}
-                className="relative min-w-0 leading-[1.6]"
-              >
-                <CodeHighlightLayer rects={overlayRects} zIndexClass="z-[1]" />
-                {wrappedCodeRows}
-              </div>
-            ) : wrapLines && editable ? (
-              <div className="flex min-w-0 items-stretch">
-                <div className="flex shrink-0 select-none bg-canvas">
-                  {showBlameColumn && (
-                    <div data-blame-gutter="true" className="w-[168px] shrink-0 bg-canvas">
-                      {codeLines.map((_, idx) => (
-                        <div
-                          key={idx}
-                          style={{ height: wrappedLineHeights?.[idx] ?? rowHeight }}
-                          className="flex items-start"
-                        >
-                          {renderBlameCell(idx + 1, blameEntries?.[idx] ?? null, true)}
-                        </div>
-                      ))}
-                    </div>
+            <div className={wrapLines ? "flex min-w-0 items-stretch" : "flex min-w-full w-max items-stretch"}>
+              <div className="code-viewer-sticky-gutter sticky left-0 z-10 flex shrink-0 select-none bg-canvas">
+                {showBlameColumn && (
+                  <div data-blame-gutter="true" className="w-[168px] shrink-0">
+                    {virtualRange.topSpacerPx > 0 && (
+                      <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
+                    )}
+                    {blameColumn}
+                    {virtualRange.bottomSpacerPx > 0 && (
+                      <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
+                    )}
+                  </div>
+                )}
+                <div
+                  data-gutter="true"
+                  className={`${gutterWidthClass} relative shrink-0 border-r border-line/40`}
+                >
+                  {activeLineBandStyle && (
+                    <div
+                      aria-hidden="true"
+                      style={activeLineBandStyle}
+                      className="pointer-events-none absolute inset-x-0 top-0 bg-[var(--code-active-line)]"
+                    />
                   )}
-                  <div
-                    data-gutter="true"
-                    className={`${gutterWidthClass} shrink-0 border-r border-line/40 bg-canvas`}
-                  >
-                    {codeLines.map((_, idx) => {
-                      const lineNumber = idx + 1;
-                      const isHighlighted =
-                        highlightLines !== null &&
-                        highlightLines !== undefined &&
-                        lineNumber >= highlightLines.start &&
-                        lineNumber <= highlightLines.end;
-                      const isActiveCursorLine = !isHighlighted && cursorPos?.line === lineNumber;
-                      return (
-                        <div
-                          key={idx}
-                          data-line-number={lineNumber}
-                          style={{ height: wrappedLineHeights?.[idx] ?? rowHeight }}
-                          className="relative"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => onSelectLine?.(lineNumber)}
-                            title={msg("第 {line} 行", { line: lineNumber })}
-                            className={`block h-full w-full select-none px-2 text-right text-code-sm leading-[var(--code-line-height)] transition-colors hover:text-ink ${
-                              isHighlighted
-                                ? "bg-blue-soft/40 font-medium text-blue"
-                                : isActiveCursorLine
-                                  ? "bg-[var(--code-active-line)] font-medium text-ink"
-                                  : "bg-canvas text-subtle"
-                            }`}
-                          >
-                            {lineNumber}
-                          </button>
-                          {renderGutterMarkerIndicator(
-                            gutterDiffModel?.byLine.get(lineNumber),
-                            handleClickGutterMarker,
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  {virtualRange.topSpacerPx > 0 && (
+                    <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
+                  )}
+                  {chunkRanges.map((chunk) => (
+                    <MemoGutterChunk
+                      key={chunk.start}
+                      chunkStart={chunk.start}
+                      chunkEnd={chunk.end}
+                      highlightStart={highlightStart}
+                      highlightEnd={highlightEnd}
+                      offsets={offsets}
+                      onSelectLine={onSelectLine}
+                    />
+                  ))}
+                  {virtualRange.bottomSpacerPx > 0 && (
+                    <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
+                  )}
+                  {active && gutterDiffModel && (
+                    <FileChangeGutter
+                      key={fileKey}
+                      markers={gutterDiffModel.markers}
+                      offsets={offsets}
+                      rowHeight={rowHeight}
+                      startIndex={virtualRange.startIndex}
+                      endIndex={virtualRange.endIndex}
+                      language={language}
+                      containerRef={codeContainerRef}
+                      onRevert={editable ? onRevertGutterHunk : undefined}
+                      onOpenFileDiff={onOpenFileDiff}
+                    />
+                  )}
                 </div>
-                <div ref={wrapStageRef} className="relative min-w-0 flex-1">
-                  <CodeHighlightLayer rects={overlayRects} zIndexClass="z-[1]" />
+              </div>
+
+              <div ref={stageRef} className="code-editor-stage relative min-w-0 flex-1">
+                {activeLineBandStyle && (
                   <div
-                    ref={(el) => {
-                      (codeSelectionRef as { current: HTMLDivElement | HTMLPreElement | null }).current = el;
-                    }}
-                    className="relative z-[2] m-0 select-text whitespace-pre-wrap pl-3 pr-4 font-mono text-code leading-[var(--code-line-height)] text-ink [overflow-wrap:anywhere]"
-                  >
-                    {(() => {
-                      const renderEditableWrapLine = (line: string, idx: number) => {
-                        const lineNumber = idx + 1;
-                        const htmlLine = fullHighlightedLines
-                          ? fullHighlightedLines[idx]
-                          : viewportHighlightSlice?.get(idx);
-                        return (
-                          <div
-                            key={idx}
-                            data-code-line={lineNumber}
-                            className={
-                              highlightLines && lineNumber >= highlightLines.start && lineNumber <= highlightLines.end
-                                ? "bg-blue-soft/40"
-                                : cursorPos?.line === lineNumber
-                                  ? "bg-[var(--code-active-line)]"
-                                  : undefined
-                            }
-                          >
-                            {htmlLine !== undefined ? (
-                              <span dangerouslySetInnerHTML={{ __html: htmlLine.length > 0 ? htmlLine : "\u200B" }} />
-                            ) : (
-                              <span>{line.length > 0 ? line : "\u200B"}</span>
-                            )}
-                          </div>
-                        );
-                      };
-                      if (codeLines.length <= CODE_VIRTUAL_THRESHOLD) {
-                        return codeLines.map((line, idx) => renderEditableWrapLine(line, idx));
-                      }
-                      const chunks = [];
-                      for (let start = 0; start < codeLines.length; start += WRAP_CHUNK_SIZE) {
-                        const end = Math.min(codeLines.length, start + WRAP_CHUNK_SIZE);
-                        const rows = [];
-                        for (let idx = start; idx < end; idx += 1) {
-                          rows.push(renderEditableWrapLine(codeLines[idx], idx));
-                        }
-                        chunks.push(
-                          <div key={start} className="code-wrap-chunk">
-                            {rows}
-                          </div>,
-                        );
-                      }
-                      return chunks;
-                    })()}
-                  </div>
+                    aria-hidden="true"
+                    style={activeLineBandStyle}
+                    className="pointer-events-none absolute inset-x-0 top-0 z-0 bg-[var(--code-active-line)]"
+                  />
+                )}
+                {highlightBandStyle && (
+                  <div
+                    key={highlightLines?.seq}
+                    aria-hidden="true"
+                    style={highlightBandStyle}
+                    className={`pointer-events-none absolute inset-x-0 top-0 z-0 bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]${
+                      highlightLines?.flash ? " jump-flash" : ""
+                    }`}
+                  />
+                )}
+                {scopeGuideStyle && (
+                  <div
+                    aria-hidden="true"
+                    style={scopeGuideStyle}
+                    className="code-scope-guide pointer-events-none absolute top-0 z-[2] w-px"
+                  />
+                )}
+                {virtualRange.topSpacerPx > 0 && (
+                  <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
+                )}
+                <pre
+                  ref={codeSelectionRef}
+                  style={stageMinWidthStyle}
+                  className={`relative z-[2] m-0 select-text pl-3 pr-4 font-mono text-code text-ink ${wrapLines
+                    ? "code-viewer-wrapped whitespace-pre-wrap [overflow-wrap:anywhere]"
+                    : "code-viewer-pre whitespace-pre"}`}
+                >
+                  {chunkRanges.map((chunk) => (
+                    <MemoCodeChunk
+                      key={chunk.start}
+                      chunkStart={chunk.start}
+                      chunkEnd={chunk.end}
+                      totalSliceEnd={virtualRange.endIndex}
+                      wrapped={wrapLines}
+                      lines={codeLines}
+                      fullHighlightedLines={fullHighlightedLines}
+                      viewportHighlightSlice={viewportHighlightSlice}
+                    />
+                  ))}
+                </pre>
+                {active && (bracketMatch || findHighlights || (symbolAnalysis && symbolAnalysis.occurrences.length > 1)) && (
+                  <CodeEditorHighlights
+                    codeSelectionRef={codeSelectionRef}
+                    codeLines={codeLines}
+                    rowHeight={rowHeight}
+                    offsets={offsets}
+                    wrapLines={wrapLines}
+                    chunkSize={CODE_CHUNK_SIZE}
+                    startIndex={virtualRange.startIndex}
+                    endIndex={virtualRange.endIndex}
+                    fullHighlightedLines={fullHighlightedLines}
+                    viewportHighlightSlice={viewportHighlightSlice}
+                    findHighlights={findHighlights}
+                    analysis={symbolAnalysis}
+                    bracket={bracketMatch}
+                    hasSelection={Boolean(selectionRange)}
+                  />
+                )}
+                {virtualRange.bottomSpacerPx > 0 && (
+                  <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
+                )}
+                {editable && (
                   <textarea
                     ref={textareaRef}
                     value={rawText}
@@ -1733,142 +1465,24 @@ export const CodeEditorSurface = memo(
                     autoCapitalize="off"
                     autoCorrect="off"
                     autoComplete="off"
+                    wrap={wrapLines ? "soft" : "off"}
                     aria-label={msg("编辑代码")}
-                    className="code-editor-textarea absolute inset-0 z-[3] m-0 h-full w-full resize-none overflow-hidden whitespace-pre-wrap border-0 bg-transparent py-0 pl-3 pr-4 font-mono text-code text-transparent caret-[var(--ink-strong)] outline-none [overflow-wrap:anywhere]"
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="flex min-w-full w-max items-stretch">
-                <div className="code-viewer-sticky-gutter sticky left-0 z-10 flex shrink-0 select-none bg-canvas">
-                  {showBlameColumn && (
-                    <div data-blame-gutter="true" className="w-[168px] shrink-0">
-                      {virtualRange.topSpacerPx > 0 && (
-                        <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
-                      )}
-                      {blameColumn}
-                      {virtualRange.bottomSpacerPx > 0 && (
-                        <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
-                      )}
-                    </div>
-                  )}
-                  <div
-                    data-gutter="true"
-                    className={`${gutterWidthClass} relative shrink-0 border-r border-line/40`}
-                  >
-                    {activeLineBandStyle && (
-                      <div
-                        aria-hidden="true"
-                        style={activeLineBandStyle}
-                        className="pointer-events-none absolute inset-x-0 top-0 bg-[var(--code-active-line)]"
-                      />
-                    )}
-                    {virtualRange.topSpacerPx > 0 && (
-                      <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
-                    )}
-                    {chunkRanges.map((chunk) => (
-                      <MemoGutterChunk
-                        key={chunk.start}
-                        chunkStart={chunk.start}
-                        chunkEnd={chunk.end}
-                        highlightStart={highlightStart}
-                        highlightEnd={highlightEnd}
-                        gutterByLine={gutterDiffModel?.byLine}
-                        onSelectLine={onSelectLine}
-                        onClickGutterMarker={handleClickGutterMarker}
-                      />
-                    ))}
-                    {virtualRange.bottomSpacerPx > 0 && (
-                      <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
-                    )}
-                  </div>
-                </div>
-
-                <div ref={nonWrapStageRef} className="code-editor-stage relative min-w-0 flex-1">
-                  {activeLineBandStyle && (
-                    <div
-                      aria-hidden="true"
-                      style={activeLineBandStyle}
-                      className="pointer-events-none absolute inset-x-0 top-0 z-0 bg-[var(--code-active-line)]"
-                    />
-                  )}
-                  {highlightBandStyle && (
-                    <div
-                      key={highlightLines?.seq}
-                      aria-hidden="true"
-                      style={highlightBandStyle}
-                      className={`pointer-events-none absolute inset-x-0 top-0 z-0 bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]${
-                        highlightLines?.flash ? " jump-flash" : ""
-                      }`}
-                    />
-                  )}
-                  <CodeHighlightLayer rects={overlayRects} zIndexClass="z-[1]" />
-                  {scopeGuideStyle && (
-                    <div
-                      aria-hidden="true"
-                      style={scopeGuideStyle}
-                      className="code-scope-guide pointer-events-none absolute top-0 z-[2] w-px"
-                    />
-                  )}
-                  {virtualRange.topSpacerPx > 0 && (
-                    <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
-                  )}
-                  <pre
-                    ref={(el) => {
-                      (codeSelectionRef as { current: HTMLDivElement | HTMLPreElement | null }).current = el;
-                    }}
                     style={stageMinWidthStyle}
-                    className="code-viewer-pre relative z-[2] m-0 select-text whitespace-pre pl-3 pr-4 font-mono text-code text-ink"
-                  >
-                    {chunkRanges.map((chunk) => (
-                      <MemoCodeChunk
-                        key={chunk.start}
-                        chunkStart={chunk.start}
-                        chunkEnd={chunk.end}
-                        totalSliceEnd={virtualRange.endIndex}
-                        lines={codeLines}
-                        fullHighlightedLines={fullHighlightedLines}
-                        viewportHighlightSlice={viewportHighlightSlice}
-                      />
-                    ))}
-                  </pre>
-                  {virtualRange.bottomSpacerPx > 0 && (
-                    <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
-                  )}
-                  {editable && (
-                    <textarea
-                      ref={textareaRef}
-                      value={rawText}
-                      onChange={handleTextareaChange}
-                      onKeyDown={handleTextareaKeyDown}
-                      onSelect={syncTextareaSelection}
-                      onKeyUp={handleTextareaKeyUp}
-                      onMouseDown={scheduleTextareaSelectionSync}
-                      onMouseUp={syncTextareaSelection}
-                      onFocus={syncTextareaSelection}
-                      onCompositionStart={imeGuard.onCompositionStart}
-                      onCompositionEnd={imeGuard.onCompositionEnd}
-                      spellCheck={false}
-                      autoCapitalize="off"
-                      autoCorrect="off"
-                      autoComplete="off"
-                      wrap="off"
-                      aria-label={msg("编辑代码")}
-                      style={stageMinWidthStyle}
-                      className="code-editor-textarea absolute inset-0 z-[3] m-0 h-full w-full resize-none overflow-hidden whitespace-pre border-0 bg-transparent py-0 pl-3 pr-4 font-mono text-code text-transparent caret-[var(--ink-strong)] outline-none"
-                    />
-                  )}
-                </div>
+                    className={`code-editor-textarea absolute inset-0 z-[3] m-0 h-full w-full resize-none overflow-hidden border-0 bg-transparent py-0 pl-3 pr-4 font-mono text-code text-transparent caret-[var(--ink-strong)] outline-none ${wrapLines
+                      ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"}`}
+                  />
+                )}
               </div>
-            )}
+            </div>
           </div>
 
           <OverviewRuler
+            reserveSpace
             totalLines={codeLines.length}
             symbolReadLines={rulerData.symbolReadLines}
             symbolWriteLines={rulerData.symbolWriteLines}
-            findMatchLines={rulerData.findMatchLines}
-            activeFindLine={rulerData.activeFindLine}
+            findMatchLines={findMatchLines}
+            activeFindLine={activeFindLine === undefined ? null : activeFindLine + 1}
             diffAddLines={gutterDiffModel?.addLines}
             diffModifyLines={gutterDiffModel?.modifyLines}
             diffDeleteLines={gutterDiffModel?.deleteLines}
@@ -1923,98 +1537,6 @@ export const CodeEditorSurface = memo(
               />
               {!renameValid && (
                 <div className="text-[11px] text-danger">{msg("请输入合法的标识符名称")}</div>
-              )}
-            </div>,
-            document.body,
-          )}
-
-        {/* Git Gutter Marker Preview & Single-Hunk Revert Popover */}
-        {gutterPopover &&
-          typeof document !== "undefined" &&
-          createPortal(
-            <div
-              ref={gutterPopoverRef}
-              role="dialog"
-              aria-label={msg("改动块预览")}
-              style={{ left: gutterPopover.left, top: gutterPopover.top }}
-              className="popover-panel fixed z-50 flex w-[340px] max-w-[calc(100vw-24px)] flex-col overflow-hidden"
-            >
-              <div className="flex items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
-                <span className="text-ui-xs font-medium text-ink-strong">
-                  {gutterPopover.marker.kind === "add"
-                    ? msg("新增第 {start}–{end} 行", {
-                        start: gutterPopover.marker.startLine,
-                        end: gutterPopover.marker.endLine,
-                      })
-                    : gutterPopover.marker.kind === "modify"
-                      ? msg("修改第 {start}–{end} 行", {
-                          start: gutterPopover.marker.startLine,
-                          end: gutterPopover.marker.endLine,
-                        })
-                      : msg("第 {line} 行附近有删除", { line: gutterPopover.marker.startLine })}
-                </span>
-                <div className="flex items-center gap-0.5">
-                  {onRevertGutterHunk && editable && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const hunkIdx = gutterPopover.marker.hunkIndex;
-                        setGutterPopover(null);
-                        onRevertGutterHunk(hunkIdx);
-                      }}
-                      title={msg("还原此改动块")}
-                      aria-label={msg("还原此改动块")}
-                      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-danger"
-                    >
-                      <IconUndo size={12} />
-                      <span>{msg("还原此块")}</span>
-                    </button>
-                  )}
-                  {onOpenFileDiff && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGutterPopover(null);
-                        onOpenFileDiff();
-                      }}
-                      title={msg("在 Diff 中查看")}
-                      aria-label={msg("在 Diff 中查看")}
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-                    >
-                      <IconFileDiff size={12.5} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setGutterPopover(null)}
-                    title={msg("关闭")}
-                    aria-label={msg("关闭")}
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-                  >
-                    <IconX size={12.5} />
-                  </button>
-                </div>
-              </div>
-              {gutterPopover.marker.oldLines.length > 0 ? (
-                <div className="max-h-[180px] overflow-auto bg-code-block py-1 font-mono text-code-sm leading-[1.55]">
-                  {gutterPopover.marker.oldLines.slice(0, 30).map((oldLine, i) => (
-                    <div key={i} className="diff-row-del flex whitespace-pre px-2.5 text-danger/90">
-                      <span className="mr-1.5 select-none text-danger">−</span>
-                      <span>{oldLine.length > 0 ? oldLine : " "}</span>
-                    </div>
-                  ))}
-                  {gutterPopover.marker.oldLines.length > 30 && (
-                    <div className="px-2.5 py-1 text-ui-xs text-muted">
-                      {msg("还有 {count} 行旧版内容…", {
-                        count: gutterPopover.marker.oldLines.length - 30,
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="px-2.5 py-2 text-ui-xs text-muted">
-                  {msg("此区间为新增代码（原文件无对应行）。")}
-                </div>
               )}
             </div>,
             document.body,

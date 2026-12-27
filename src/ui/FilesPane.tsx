@@ -17,6 +17,9 @@ import {
 import {
   applyRevertHunk,
   computeFileGutterMarkers,
+  draftGutterMarkers,
+  gutterBaseLines,
+  type FileGutterMarker,
   resolveRepoForWorkspaceFile,
   type FileGutterDiffModel,
 } from "../git/hunk-revert";
@@ -1793,7 +1796,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const handleTogglePreview = onTogglePreview ?? onToggleMarkdownPreview;
   const uiLang = useUiLanguage();
   const codeContainerRef = useRef<HTMLDivElement>(null);
-  const codeSelectionRef = useRef<HTMLDivElement | HTMLPreElement | null>(null);
+  const codeSelectionRef = useRef<HTMLPreElement>(null);
   const editorSurfaceRef = useRef<CodeEditorSurfaceHandle>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -2745,12 +2748,25 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     };
   }, [active, activeFindIndex, findOpen, isTextPreviewActive, matches]);
 
+  // Keep the original Git side stable while edits shift the displayed lines.
+  const draftBase = useMemo(
+    () => isUsingDraft && preparedBase ? gutterBaseLines(preparedBase.text, gutterDiffModel) : null,
+    [gutterDiffModel, isUsingDraft, preparedBase],
+  );
+  const draftInput = useMemo(() => draftBase && { base: draftBase, text: activeEditorText }, [draftBase, activeEditorText]);
+  const deferredDraft = useDeferredValue(draftInput);
+  const displayedGutter = useMemo(() => {
+    if (!isUsingDraft) return gutterDiffModel;
+    if (!deferredDraft || deferredDraft.base !== draftBase) return null;
+    return draftGutterMarkers(deferredDraft.base, deferredDraft.text);
+  }, [deferredDraft, draftBase, gutterDiffModel, isUsingDraft]);
+
   const handleRevertGutterHunk = useCallback(
-    (hunkIndex: number) => {
-      if (!isEditable || !gutterDiffModel) return;
-      const hunk = gutterDiffModel.hunks[hunkIndex];
-      if (!hunk) return;
-      const res = applyRevertHunk(activeEditorText, hunk);
+    (marker: FileGutterMarker) => {
+      if (!isEditable || !displayedGutter || (isUsingDraft && deferredDraft?.text !== activeEditorText)) return;
+      const hunk = displayedGutter.hunks[marker.hunkIndex];
+      if (!hunk || !displayedGutter.markers.includes(marker)) return;
+      const res = applyRevertHunk(activeEditorText, hunk, marker);
       if (!res.ok) {
         useApp.getState().showToast(res.reason, "warn");
         return;
@@ -2759,16 +2775,17 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         const startOffset = lineColToOffset(
           buildLineStarts(res.text),
           res.text.length,
-          Math.max(1, hunk.newStart),
+          marker.newStartIndex + 1,
           0,
         );
+        editorSurfaceRef.current.focus();
         editorSurfaceRef.current.applyExternalEdit(res.text, startOffset, startOffset, true);
       } else {
         handleEditorTextChange(res.text);
       }
       useApp.getState().showToast(msg("已还原此改动块（按 ⌘S 保存）"), "info");
     },
-    [activeEditorText, gutterDiffModel, handleEditorTextChange, isEditable],
+    [activeEditorText, deferredDraft, displayedGutter, handleEditorTextChange, isEditable, isUsingDraft],
   );
 
   const lastFind = useRef<{ query: string; index: number; scrolledHorizontally: boolean } | null>(null);
@@ -2824,8 +2841,13 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         lastFind.current.scrolledHorizontally = true;
         const rect = activeRange.getBoundingClientRect();
         const box = container.getBoundingClientRect();
-        if (rect.right > box.right - 8) container.scrollLeft += rect.right - box.right + 48;
-        else if (rect.left < box.left + 64) container.scrollLeft -= box.left + 64 - rect.left + 48;
+        const gutter = container.querySelector<HTMLElement>(".code-viewer-sticky-gutter");
+        const left = gutter?.getBoundingClientRect().right ?? box.left;
+        if (!wrapLines && rect.right > box.right - 8) container.scrollLeft += rect.right - box.right + 48;
+        else if (!wrapLines && rect.left < left + 8) container.scrollLeft -= left - rect.left + 48;
+        if (wrapLines && (rect.top < box.top || rect.bottom > box.bottom)) {
+          container.scrollTop += rect.top - box.top - container.clientHeight / 3;
+        }
       }
     }
   }, [
@@ -2856,7 +2878,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
   const gutterDigits = Math.max(2, String(codeLines.length).length);
   const gutterWidthClass =
-    gutterDigits >= 5 ? "w-14" : gutterDigits === 4 ? "w-12" : "w-10";
+    gutterDigits >= 5 ? "w-16" : gutterDigits === 4 ? "w-14" : "w-12";
 
   const showBlameColumn = Boolean(
     blameOpen && !isTextPreviewActive && codeLines.length > 0,
@@ -4110,8 +4132,8 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   codeContainerRef={codeContainerRef}
                   codeSelectionRef={codeSelectionRef}
                   findHighlights={findHighlights}
-                  gutterDiffModel={gutterDiffModel}
-                  onRevertGutterHunk={isEditable && gutterDiffModel ? handleRevertGutterHunk : undefined}
+                  gutterDiffModel={displayedGutter}
+                  onRevertGutterHunk={isEditable && displayedGutter ? handleRevertGutterHunk : undefined}
                   onOpenFileDiff={onOpenFileDiff}
                   onSelectLine={onSelectLine}
                   onTextChange={isEditable ? handleEditorTextChange : undefined}
@@ -5912,7 +5934,7 @@ export const FilesPane = memo(
     />
   );
 
-  const [gutterHunks, setGutterHunks] = useState<{ key: string; hunks: GitDiffHunk[] } | null>(null);
+  const [gutterHunks, setGutterHunks] = useState<{ key: string; hunks: GitDiffHunk[]; truncated: boolean } | null>(null);
   const activeGutterDiffKey =
     active &&
     tab.cwd &&
@@ -5949,7 +5971,7 @@ export const FilesPane = memo(
           diff = await bridge.gitFileDiff(tab.cwd!, repoInfo.repoRelPath, repoInfo.filePath, true, false);
         }
         if (!cancelled) {
-          setGutterHunks({ key: activeGutterDiffKey, hunks: diff.hunks });
+          setGutterHunks({ key: activeGutterDiffKey, hunks: diff.hunks, truncated: diff.isTruncated });
         }
       } catch {
         if (!cancelled) setGutterHunks(null);
@@ -5965,8 +5987,11 @@ export const FilesPane = memo(
     if (!activeGutterDiffKey || !gutterHunks || gutterHunks.key !== activeGutterDiffKey || gutterHunks.hunks.length === 0) {
       return null;
     }
-    return computeFileGutterMarkers(gutterHunks.hunks);
-  }, [activeGutterDiffKey, gutterHunks]);
+    if (gutterHunks.truncated && activeFileGitStatus === "untracked" && fileContent?.content) {
+      return draftGutterMarkers([], normalizeToLf(fileContent.content));
+    }
+    return computeFileGutterMarkers(gutterHunks.hunks, gutterHunks.truncated);
+  }, [activeFileGitStatus, activeGutterDiffKey, fileContent, gutterHunks]);
 
   const handleOpenFileInReview = useCallback(() => {
     if (!selectedPath) return;

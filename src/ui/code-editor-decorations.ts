@@ -83,6 +83,7 @@ export interface SelectionRange {
 
 const MAX_BRACKET_SCAN_CHARS = 100_000;
 const MAX_SCOPE_SCAN_CHARS = 80_000;
+const MAX_SYMBOL_CHARS = 80;
 
 const OPEN_TO_CLOSE: Readonly<Record<string, string>> = {
   "(": ")",
@@ -927,18 +928,33 @@ export function computeVisibleIndentGuides(
   return result;
 }
 
-function isIdentStartCharCode(code: number): boolean {
-  return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code === 36
-  );
+// Editor offsets are UTF-16. Both halves of an astral letter belong to
+// the same identifier, while emoji and punctuation remain boundaries.
+function isIdentifierPart(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (code < 128) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57) || code === 95 || code === 36;
+  }
+  if (index < 0 || index >= text.length) return false;
+  const start = code >= 0xdc00 && code <= 0xdfff ? index - 1 : index;
+  const point = text.codePointAt(start);
+  return point !== undefined && /[\p{ID_Continue}$\u200c\u200d]/u.test(String.fromCodePoint(point));
 }
 
-function isIdentCharCode(code: number): boolean {
-  return isIdentStartCharCode(code) || (code >= 48 && code <= 57);
+/** Normalize caret positions within a word to one stable lookup key. */
+export function identifierStartAt(line: string, column: number): number {
+  let i = Math.max(0, Math.min(line.length, column));
+  if (!isIdentifierPart(line, i) && !isIdentifierPart(line, i - 1)) return -1;
+  const floor = i - MAX_SYMBOL_CHARS;
+  while (i > 0 && isIdentifierPart(line, i - 1)) {
+    if (i === floor) return -1;
+    i--;
+  }
+  return i;
 }
+
+const IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*$/u;
 
 function isAsciiDigitOnly(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -947,6 +963,15 @@ function isAsciiDigitOnly(text: string): boolean {
   }
   return true;
 }
+
+const JAVA_KEYWORDS = new Set([
+  "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const",
+  "continue", "default", "do", "double", "else", "enum", "extends", "false", "final", "finally",
+  "float", "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long",
+  "native", "new", "null", "package", "private", "protected", "public", "return", "short", "static",
+  "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "true",
+  "try", "void", "volatile", "while", "var", "record", "sealed", "permits", "yield", "_",
+]);
 
 const COMMON_CODE_KEYWORDS = new Set([
   "abstract", "as", "assert", "async", "await", "boolean", "break", "byte", "case", "catch",
@@ -992,6 +1017,7 @@ const FIRST_CLASS_FN_LANGUAGES = new Set([
 
 function isCodeKeyword(word: string, language?: string | null): boolean {
   if (maskGroupForLanguage(language) === "plain") return false;
+  if (language?.toLowerCase() === "java") return JAVA_KEYWORDS.has(word);
   return COMMON_CODE_KEYWORDS.has(word);
 }
 
@@ -1061,7 +1087,7 @@ function skipWsFwd(text: string, mask: Uint8Array, pos: number): number {
 
 function readWordEndingAt(text: string, endInclusive: number): string {
   let s = endInclusive;
-  while (s > 0 && isIdentCharCode(text.charCodeAt(s - 1))) s -= 1;
+  while (s > 0 && isIdentifierPart(text, s - 1)) s -= 1;
   return text.slice(s, endInclusive + 1);
 }
 
@@ -1168,20 +1194,21 @@ function buildBraceTree(
   return blocks;
 }
 
-function enclosingBlockForOffset(blocks: readonly BraceBlock[], offset: number): number {
-  let best = -1;
-  let bestSpan = Infinity;
-  for (let i = 0; i < blocks.length; i += 1) {
-    const b = blocks[i];
-    if (offset >= b.headerStart && offset <= b.close) {
-      const span = b.close - b.headerStart;
-      if (span < bestSpan) {
-        best = b.id;
-        bestSpan = span;
-      }
-    }
+function enclosingBlockForOffset(blocks: readonly BraceBlock[], offset: number, includeHeader = true): number {
+  // Opens are sorted. A token may be in the next block's parameter header,
+  // otherwise only the preceding block and its ancestors can contain it.
+  let lo = 0;
+  let hi = blocks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (blocks[mid].open <= offset) lo = mid + 1;
+    else hi = mid;
   }
-  return best;
+  if (includeHeader && lo < blocks.length && blocks[lo].headerStart <= offset) return lo;
+  for (let id = lo - 1; id >= 0; id = blocks[id].parentId) {
+    if (offset <= blocks[id].close) return id;
+  }
+  return -1;
 }
 
 function isBlockAncestorOrSame(blocks: readonly BraceBlock[], ancestorId: number, blockId: number): boolean {
@@ -1236,14 +1263,14 @@ function classifyToken(
     let recEnd = prevChar === ">" ? prevIdx - 2 : prevIdx - 1;
     if (recEnd >= 0 && text[recEnd] === "?") recEnd -= 1;
     recEnd = skipWsBack(text, mask, recEnd);
-    if (recEnd >= 0 && isIdentCharCode(text.charCodeAt(recEnd))) {
+    if (recEnd >= 0 && isIdentifierPart(text, recEnd)) {
       receiverWord = readWordEndingAt(text, recEnd);
       isSelfReceiver = SELF_RECEIVERS.has(receiverWord);
     }
   } else if (prevChar === ":" && prevIdx > 0 && text[prevIdx - 1] === ":") {
     isColonColon = true;
     const recEnd = skipWsBack(text, mask, prevIdx - 2);
-    if (recEnd >= 0 && isIdentCharCode(text.charCodeAt(recEnd))) {
+    if (recEnd >= 0 && isIdentifierPart(text, recEnd)) {
       receiverWord = readWordEndingAt(text, recEnd);
       isSelfReceiver = SELF_RECEIVERS.has(receiverWord);
     }
@@ -1251,7 +1278,7 @@ function classifyToken(
 
   const isCall = nextChar === "(";
   const prevWord =
-    !dotAccess && !isColonColon && prevIdx >= 0 && isIdentCharCode(text.charCodeAt(prevIdx))
+    !dotAccess && !isColonColon && prevIdx >= 0 && isIdentifierPart(text, prevIdx)
       ? readWordEndingAt(text, prevIdx)
       : "";
 
@@ -1335,12 +1362,12 @@ function classifyToken(
     } else if (!isCall && inParamHeaderOf >= 0 && isSingleColon) {
       // TypeScript / Rust / Kotlin / Python parameter `name: Type`
       isDeclaration = true;
-    } else if (!isCall && inParamHeaderOf >= 0 && prevChar === "(" && (nextChar === "," || nextChar === ")" || nextChar === "=")) {
+    } else if (!isCall && inParamHeaderOf >= 0 && (prevChar === "(" || prevChar === ",") && (nextChar === "," || nextChar === ")" || nextChar === "=")) {
       // Untyped JS/TS/Python parameter `(x, y)` inside function/arrow/def header
       const blk = blocks[inParamHeaderOf];
       const beforeParam = skipWsBack(text, mask, blk.paramOpen - 1);
       const beforeWord =
-        beforeParam >= 0 && isIdentCharCode(text.charCodeAt(beforeParam))
+        beforeParam >= 0 && isIdentifierPart(text, beforeParam)
           ? readWordEndingAt(text, beforeParam)
           : "";
       if (beforeWord !== "if" && beforeWord !== "while" && beforeWord !== "switch" && beforeWord !== "return") {
@@ -1367,9 +1394,9 @@ function classifyToken(
         const afterChar = afterParen < text.length ? text[afterParen] : "";
         if (afterChar === "{" || afterChar === ";") {
           isDeclaration = true;
-        } else if (afterParen < text.length && isIdentCharCode(text.charCodeAt(afterParen))) {
+        } else if (afterParen < text.length && isIdentifierPart(text, afterParen)) {
           let wEnd = afterParen;
-          while (wEnd < text.length && isIdentCharCode(text.charCodeAt(wEnd))) wEnd += 1;
+          while (wEnd < text.length && isIdentifierPart(text, wEnd)) wEnd += 1;
           const kw = text.slice(afterParen, wEnd);
           if (kw === "throws" || kw === "default" || kw === "where") isDeclaration = true;
         }
@@ -1411,13 +1438,12 @@ export function findDocumentSymbolOccurrences(
   cursorCol: number,
   selection: SelectionRange | null,
   language?: string | null,
-  maxMatches = 600,
+  maxMatches = 8192,
 ): DocumentSymbolAnalysis | null {
-  if (!text || lines.length === 0) return null;
+  if (!text || lines.length === 0 || maxMatches < 1) return null;
+  if (selection && selection.startLine !== selection.endLine) return null;
   const lineStarts = buildLineStarts(text);
-  const group = maskGroupForLanguage(language);
-  const isPlain = group === "plain";
-  const mask = maskCodeForBrackets(text, language);
+  const isPlain = maskGroupForLanguage(language) === "plain";
 
   let needle = "";
   let isWholeIdentifier = false;
@@ -1427,7 +1453,7 @@ export function findDocumentSymbolOccurrences(
   if (selection && selection.startLine === selection.endLine && selection.endCol > selection.startCol) {
     const lineText = lines[selection.startLine - 1] ?? "";
     const selected = lineText.slice(selection.startCol, selection.endCol);
-    if (selected.length === 0 || selected.length > 80 || selected.trim().length === 0) {
+    if (selected.length === 0 || selected.length > MAX_SYMBOL_CHARS || selected.trim().length === 0) {
       return null;
     }
     const lineBase = lineStarts[selection.startLine - 1] ?? 0;
@@ -1436,61 +1462,26 @@ export function findDocumentSymbolOccurrences(
     needle = selected;
 
     // Check if the user selected a single exact identifier (e.g. double-click or drag over a variable name).
-    let validIdent = isIdentStartCharCode(selected.charCodeAt(0));
-    for (let i = 1; validIdent && i < selected.length; i += 1) {
-      if (!isIdentCharCode(selected.charCodeAt(i))) validIdent = false;
-    }
+    const validIdent = IDENTIFIER.test(selected);
     const leftBoundary =
-      selection.startCol === 0 || !isIdentCharCode(lineText.charCodeAt(selection.startCol - 1));
+      selection.startCol === 0 || !isIdentifierPart(lineText, selection.startCol - 1);
     const rightBoundary =
-      selection.endCol >= lineText.length || !isIdentCharCode(lineText.charCodeAt(selection.endCol));
-    if (validIdent && leftBoundary && rightBoundary && !isAsciiDigitOnly(selected)) {
-      isWholeIdentifier = true;
-    } else {
-      // Deliberate non-identifier substring selection (require >= 2 chars so selecting 1 space/char isn't noisy).
-      if (selected.length < 2) return null;
-      const results: SymbolOccurrence[] = [];
-      let from = text.indexOf(needle, 0);
-      while (from !== -1 && results.length < maxMatches) {
-        const endOff = from + needle.length;
-        const pos = offsetToLineCol(lineStarts, from);
-        results.push({
-          line: pos.line,
-          start: pos.col,
-          end: pos.col + needle.length,
-          offset: from,
-          endOffset: endOff,
-          isActive: from === activeOffset && endOff === activeEndOffset,
-          kind: "read",
-        });
-        from = text.indexOf(needle, endOff);
-      }
-      return {
-        symbol: needle,
-        isIdentifier: false,
-        canRename: false,
-        scopeKind: "selection",
-        occurrences: results,
-      };
-    }
+      selection.endCol >= lineText.length || !isIdentifierPart(lineText, selection.endCol);
+    isWholeIdentifier = validIdent && leftBoundary && rightBoundary;
+    if (!isWholeIdentifier && selected.length < 2) return null;
   } else {
     const lineText = lines[cursorLine - 1];
     if (!lineText) return null;
-    let probe = Math.max(0, Math.min(lineText.length, cursorCol));
-    if (probe === lineText.length || !isIdentCharCode(lineText.charCodeAt(probe))) {
-      if (probe > 0 && isIdentCharCode(lineText.charCodeAt(probe - 1))) {
-        probe -= 1;
-      } else {
-        return null;
-      }
+    const s = identifierStartAt(lineText, cursorCol);
+    if (s < 0) return null;
+    let e = s + 1;
+    while (e < lineText.length && isIdentifierPart(lineText, e)) {
+      if (e - s === MAX_SYMBOL_CHARS) return null;
+      e++;
     }
-    let s = probe;
-    let e = probe + 1;
-    while (s > 0 && isIdentCharCode(lineText.charCodeAt(s - 1))) s -= 1;
-    while (e < lineText.length && isIdentCharCode(lineText.charCodeAt(e))) e += 1;
     const word = lineText.slice(s, e);
-    if (word.length === 0 || word.length > 80 || isAsciiDigitOnly(word)) return null;
-    if (!isIdentStartCharCode(word.charCodeAt(0))) return null;
+    if (isAsciiDigitOnly(word)) return null;
+    if (!IDENTIFIER.test(word)) return null;
     if (isPlain && word.length < 2) return null;
     const lineBase = lineStarts[cursorLine - 1] ?? 0;
     needle = word;
@@ -1499,78 +1490,64 @@ export function findDocumentSymbolOccurrences(
     activeEndOffset = lineBase + e;
   }
 
-  if (!isWholeIdentifier || activeOffset < 0) return null;
+  const nLen = needle.length;
+  const mask = maskCodeForBrackets(text, language);
+  const masked = !isPlain && mask[activeOffset] === 1;
+  const inCode = isWholeIdentifier && !isPlain && !masked;
+  if (!inCode && nLen < 2) return null;
+  if (inCode && isCodeKeyword(needle, language)) return null;
 
-  // Comment / string or plain text fallback
-  const activeInMasked = !isPlain && mask[activeOffset] === 1;
-  if (isPlain || activeInMasked) {
-    if (needle.length < 2) return null;
-    const results: SymbolOccurrence[] = [];
-    const nLen = needle.length;
-    let from = text.indexOf(needle, 0);
-    while (from !== -1 && results.length < maxMatches) {
-      const endOff = from + nLen;
-      const leftOk = from === 0 || !isIdentCharCode(text.charCodeAt(from - 1));
-      const rightOk = endOff >= text.length || !isIdentCharCode(text.charCodeAt(endOff));
-      if (leftOk && rightOk && (isPlain || mask[from] === 1)) {
-        const pos = offsetToLineCol(lineStarts, from);
-        results.push({
-          line: pos.line,
-          start: pos.col,
-          end: pos.col + nLen,
-          offset: from,
-          endOffset: endOff,
-          isActive: from === activeOffset && endOff === activeEndOffset,
-          kind: "read",
-        });
-      }
-      from = text.indexOf(needle, endOff);
-    }
+  // Search outward from the actual hit so a limit can never drop the active
+  // occurrence or accidentally enable a partial scoped rename.
+  const limit = inCode ? Math.max(1024, maxMatches * 2) : maxMatches;
+  const matches = (pos: number) => !isWholeIdentifier || (
+    !isIdentifierPart(text, pos - 1) && !isIdentifierPart(text, pos + nLen)
+    && (isPlain || mask[pos] === mask[activeOffset])
+  );
+  const before: number[] = [];
+  const after: number[] = [];
+  for (let pos = activeOffset - nLen; pos >= 0 && before.length < limit;) {
+    pos = text.lastIndexOf(needle, pos);
+    if (pos < 0) break;
+    if (matches(pos)) before.push(pos);
+    pos -= nLen;
+  }
+  for (let pos = activeEndOffset; after.length < limit;) {
+    pos = text.indexOf(needle, pos);
+    if (pos < 0) break;
+    if (matches(pos)) after.push(pos);
+    pos += nLen;
+  }
+  const truncated = before.length + after.length + 1 > limit;
+  const leftCount = Math.min(before.length, Math.max(Math.floor(limit / 2), limit - 1 - after.length));
+  const offsets = before.slice(0, leftCount).reverse().concat(activeOffset, after.slice(0, limit - leftCount - 1));
+  if (!inCode) {
     return {
       symbol: needle,
       isIdentifier: false,
       canRename: false,
-      scopeKind: "file",
-      occurrences: results,
+      scopeKind: isWholeIdentifier ? "file" : "selection",
+      occurrences: offsets.map((offset) => {
+        const { line, col } = offsetToLineCol(lineStarts, offset);
+        return { line, start: col, end: col + nLen, offset, endOffset: offset + nLen, isActive: offset === activeOffset, kind: "read" };
+      }),
     };
   }
 
-  // Skip language keywords in code!
-  if (isCodeKeyword(needle, language)) return null;
-
-  // Collect all unmasked whole-word occurrences of `needle` in the document.
   const blocks = buildBraceTree(text, mask, lineStarts, language);
-  const allTokens: TokenContext[] = [];
-  const nLen = needle.length;
-  let from = text.indexOf(needle, 0);
-  while (from !== -1 && allTokens.length < maxMatches * 2) {
-    const endOff = from + nLen;
-    if (mask[from] === 0) {
-      const leftOk = from === 0 || !isIdentCharCode(text.charCodeAt(from - 1));
-      const rightOk = endOff >= text.length || !isIdentCharCode(text.charCodeAt(endOff));
-      if (leftOk && rightOk) {
-        allTokens.push(classifyToken(text, mask, lineStarts, blocks, from, endOff, language));
-      }
-    }
-    from = text.indexOf(needle, endOff);
-  }
-
-  const activeTok = allTokens.find((t) => t.offset === activeOffset && t.endOffset === activeEndOffset);
-  if (!activeTok) return null;
+  const allTokens = offsets.map((offset) => classifyToken(text, mask, lineStarts, blocks, offset, offset + nLen, language));
+  const activeTok = allTokens[leftCount];
 
   const langLower = (language ?? "").trim().toLowerCase();
   const allowCallableVars = FIRST_CLASS_FN_LANGUAGES.has(langLower);
 
   // Map each blockId -> whether it declares `needle` as a non-method local/field/param.
   const declBlockIds = new Set<number>();
-  const localDeclBlocks: number[] = [];
   const classFieldDeclBlocks: number[] = [];
   for (const tok of allTokens) {
     if (tok.isDeclaration && !tok.isMethodLike && !tok.dotAccess) {
       declBlockIds.add(tok.blockId);
-      if (tok.blockId >= 0 && !blocks[tok.blockId].isClassLike) {
-        localDeclBlocks.push(tok.blockId);
-      } else {
+      if (tok.blockId < 0 || blocks[tok.blockId].isClassLike) {
         classFieldDeclBlocks.push(tok.blockId);
       }
     }
@@ -1621,9 +1598,9 @@ export function findDocumentSymbolOccurrences(
     scopeKind = "member";
     filtered = allTokens.filter(
       (t) =>
-        (t.dotAccess && !t.isMethodLike) ||
+        (t.dotAccess && !t.isMethodLike && t.receiverWord === activeTok.receiverWord) ||
         t.isObjectKey ||
-        (t.isDeclaration && (t.blockId < 0 || blocks[t.blockId].isClassLike)),
+        (t.isDeclaration && t.blockId >= 0 && blocks[t.blockId].isClassLike),
     );
   } else {
     // Local variable/parameter vs Class field/constant vs top-level identifier
@@ -1631,17 +1608,10 @@ export function findDocumentSymbolOccurrences(
     if (activeLocalDeclBlock >= 0 && !activeTok.dotAccess) {
       // Strictly scoped to `activeLocalDeclBlock`, excluding shadowing inner blocks and `.name` properties!
       scopeKind = "local";
-      const shadowingInnerBlocks = localDeclBlocks.filter(
-        (bid) => bid !== activeLocalDeclBlock && isBlockAncestorOrSame(blocks, activeLocalDeclBlock, bid),
-      );
       filtered = allTokens.filter((t) => {
         if (t.dotAccess || t.isColonColon || t.isObjectKey) return false;
         if (!allowCallableVars && t.isMethodLike) return false;
-        if (!isBlockAncestorOrSame(blocks, activeLocalDeclBlock, t.blockId)) return false;
-        for (const shadowId of shadowingInnerBlocks) {
-          if (isBlockAncestorOrSame(blocks, shadowId, t.blockId)) return false;
-        }
-        return true;
+        return findNearestLocalDeclBlock(t) === activeLocalDeclBlock;
       });
     } else if (activeTok.isSelfReceiver || classFieldDeclBlocks.length > 0) {
       // Class field / constant (e.g. `private final Config config;` + `this.config` + unshadowed `config`)
@@ -1686,7 +1656,10 @@ export function findDocumentSymbolOccurrences(
     filtered.sort((a, b) => a.offset - b.offset);
   }
 
-  const occurrences: SymbolOccurrence[] = filtered.slice(0, maxMatches).map((t) => ({
+  const first = Math.max(0, Math.min(
+    filtered.indexOf(activeTok) - Math.floor(maxMatches / 2), filtered.length - maxMatches,
+  ));
+  const occurrences: SymbolOccurrence[] = filtered.slice(first, first + maxMatches).map((t) => ({
     line: t.line,
     start: t.col,
     end: t.col + nLen,
@@ -1699,7 +1672,7 @@ export function findDocumentSymbolOccurrences(
   return {
     symbol: needle,
     isIdentifier: true,
-    canRename: occurrences.length >= 1,
+    canRename: !truncated && filtered.length <= maxMatches,
     scopeKind,
     occurrences,
   };
@@ -1715,7 +1688,7 @@ export function findVisibleWordOccurrences(
   maxMatches = 200,
   opts?: { text?: string; language?: string | null },
 ): WordOccurrence[] {
-  if (lines.length === 0) return [];
+  if (!lines.length || (selection && selection.startLine !== selection.endLine)) return [];
   const startLine = Math.max(1, visibleStartLine);
   const endLine = Math.min(lines.length, visibleEndLine);
   if (startLine > endLine) return [];
@@ -1761,18 +1734,10 @@ export function findVisibleWordOccurrences(
   } else {
     const lineText = lines[cursorLine - 1];
     if (!lineText) return [];
-    let probe = Math.max(0, Math.min(lineText.length, cursorCol));
-    if (probe === lineText.length || !isIdentCharCode(lineText.charCodeAt(probe))) {
-      if (probe > 0 && isIdentCharCode(lineText.charCodeAt(probe - 1))) {
-        probe -= 1;
-      } else {
-        return [];
-      }
-    }
-    let s = probe;
-    let e = probe + 1;
-    while (s > 0 && isIdentCharCode(lineText.charCodeAt(s - 1))) s -= 1;
-    while (e < lineText.length && isIdentCharCode(lineText.charCodeAt(e))) e += 1;
+    const s = identifierStartAt(lineText, cursorCol);
+    if (s < 0) return [];
+    let e = s + 1;
+    while (e < lineText.length && isIdentifierPart(lineText, e)) e += 1;
     const word = lineText.slice(s, e);
     if (word.length < 2 || word.length > 80 || isAsciiDigitOnly(word)) return [];
     needle = word;
@@ -1792,8 +1757,8 @@ export function findVisibleWordOccurrences(
       const end = from + nLen;
       if (
         !wholeWord ||
-        ((from === 0 || !isIdentCharCode(lineText.charCodeAt(from - 1))) &&
-          (end === lineText.length || !isIdentCharCode(lineText.charCodeAt(end))))
+        ((from === 0 || !isIdentifierPart(lineText, from - 1)) &&
+          (end === lineText.length || !isIdentifierPart(lineText, end)))
       ) {
         results.push({
           line: lineNum,
@@ -1883,7 +1848,8 @@ export function computeStickyScopes(
 
   const headers: StickyScopeHeader[] = [];
   const seenLines = new Set<number>();
-  for (let i = 0; i < blocks.length; i += 1) {
+  const enclosing = enclosingBlockForOffset(blocks, lineStarts[topVisibleLine - 1] ?? text.length, false);
+  for (let i = enclosing; i >= 0; i = blocks[i].parentId) {
     const b = blocks[i];
     if (b.openLine < topVisibleLine && b.closeLine >= topVisibleLine && b.closeLine - b.openLine >= 4) {
       const picked = pickStickyHeaderLine(lines, b.openLine);

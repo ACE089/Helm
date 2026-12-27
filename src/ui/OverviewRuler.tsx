@@ -22,6 +22,7 @@ export interface OverviewRulerProps {
   cursorLine?: number | null;
   /** Called when the user clicks a point along the ruler */
   onJumpToLine?: (line: number) => void;
+  reserveSpace?: boolean;
   className?: string;
 }
 
@@ -31,7 +32,7 @@ interface RulerSegment {
   line: number;
 }
 
-function coalesceLineSegments(
+export function coalesceLineSegments(
   lines: readonly number[] | undefined,
   total: number,
   maxSegments = 160,
@@ -52,11 +53,14 @@ function coalesceLineSegments(
     const topPct = ((start - 1) / total) * 100;
     const heightPct = ((prev - start + 1) / total) * 100;
     segments.push({ topPct, heightPct, line: start });
-    if (segments.length >= maxSegments) break;
     start = cur;
     prev = cur;
   }
-  return segments;
+  if (segments.length <= maxSegments) return segments;
+  // Sample the entire document instead of dropping the bottom of dense files.
+  return Array.from({ length: maxSegments }, (_, i) =>
+    segments[Math.round((i * (segments.length - 1)) / Math.max(1, maxSegments - 1))],
+  );
 }
 
 /**
@@ -74,6 +78,7 @@ export const OverviewRuler = memo(function OverviewRuler({
   diffDeleteLines,
   cursorLine,
   onJumpToLine,
+  reserveSpace = false,
   className = "",
 }: OverviewRulerProps) {
   const safeTotal = Math.max(1, totalLines);
@@ -95,15 +100,18 @@ export const OverviewRuler = memo(function OverviewRuler({
     (activeFindLine != null && activeFindLine > 0) ||
     (cursorLine != null && cursorLine > 0);
 
-  if (totalLines <= 0 || !hasMarkers) return null;
+  if (totalLines <= 0 || (!hasMarkers && !reserveSpace)) return null;
 
   const handleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (!onJumpToLine) return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.height <= 0) return;
     const ratio = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
-    const targetLine = Math.max(1, Math.min(safeTotal, Math.round(ratio * (safeTotal - 1)) + 1));
-    onJumpToLine(targetLine);
+    const hit = event.target as HTMLElement;
+    const line = Number(hit.dataset.line);
+    const targetLine = Math.min(safeTotal, Math.floor(ratio * safeTotal) + 1);
+    // A one-line mark can be taller than its share of a long document.
+    onJumpToLine(line > 0 && hit.offsetHeight <= 3 ? line : targetLine);
   };
 
   return (
@@ -119,31 +127,34 @@ export const OverviewRuler = memo(function OverviewRuler({
       {addSegs.map((seg, i) => (
         <span
           key={`a-${i}`}
+          data-line={seg.line}
           style={{
-            top: `${seg.topPct}%`,
+            top: `min(calc(100% - 3px), ${seg.topPct}%)`,
             height: `max(2px, ${seg.heightPct}%)`,
           }}
-          className="pointer-events-none absolute left-0 w-[3px] bg-[var(--diff-add-bar)] opacity-75"
+          className="absolute left-0 w-[3px] bg-[var(--diff-add-bar)] opacity-75"
         />
       ))}
       {modSegs.map((seg, i) => (
         <span
           key={`m-${i}`}
+          data-line={seg.line}
           style={{
-            top: `${seg.topPct}%`,
+            top: `min(calc(100% - 3px), ${seg.topPct}%)`,
             height: `max(2px, ${seg.heightPct}%)`,
           }}
-          className="pointer-events-none absolute left-0 w-[3px] bg-[var(--blue)] opacity-75"
+          className="absolute left-0 w-[3px] bg-[var(--blue)] opacity-75"
         />
       ))}
       {delSegs.map((seg, i) => (
         <span
           key={`d-${i}`}
+          data-line={seg.line}
           style={{
-            top: `${seg.topPct}%`,
+            top: `min(calc(100% - 3px), ${seg.topPct}%)`,
             height: "2px",
           }}
-          className="pointer-events-none absolute left-0 w-[3px] bg-[var(--diff-del-bar)] opacity-85"
+          className="absolute left-0 w-[3px] bg-[var(--code-change-delete)] opacity-85"
         />
       ))}
 
@@ -151,21 +162,23 @@ export const OverviewRuler = memo(function OverviewRuler({
       {readSegs.map((seg, i) => (
         <span
           key={`sr-${i}`}
+          data-line={seg.line}
           style={{
-            top: `${seg.topPct}%`,
+            top: `min(calc(100% - 3px), ${seg.topPct}%)`,
             height: `max(3px, ${seg.heightPct}%)`,
           }}
-          className="pointer-events-none absolute right-[1px] w-[6px] rounded-[1px] bg-[var(--code-ruler-symbol-read)]"
+          className="absolute right-[1px] w-[6px] rounded-[1px] bg-[var(--code-ruler-symbol-read)]"
         />
       ))}
       {writeSegs.map((seg, i) => (
         <span
           key={`sw-${i}`}
+          data-line={seg.line}
           style={{
-            top: `${seg.topPct}%`,
+            top: `min(calc(100% - 3px), ${seg.topPct}%)`,
             height: `max(3px, ${seg.heightPct}%)`,
           }}
-          className="pointer-events-none absolute right-[1px] w-[6px] rounded-[1px] bg-[var(--code-ruler-symbol-write)]"
+          className="absolute right-[1px] w-[6px] rounded-[1px] bg-[var(--code-ruler-symbol-write)]"
         />
       ))}
 
@@ -173,20 +186,22 @@ export const OverviewRuler = memo(function OverviewRuler({
       {findSegs.map((seg, i) => (
         <span
           key={`f-${i}`}
+          data-line={seg.line}
           style={{
-            top: `${seg.topPct}%`,
+            top: `min(calc(100% - 3px), ${seg.topPct}%)`,
             height: `max(3px, ${seg.heightPct}%)`,
           }}
-          className="pointer-events-none absolute right-[1px] w-[7px] rounded-[1px] bg-[var(--warn)] opacity-75"
+          className="absolute right-[1px] w-[7px] rounded-[1px] bg-[var(--warn)] opacity-75"
         />
       ))}
       {activeFindLine != null && activeFindLine >= 1 && activeFindLine <= safeTotal && (
         <span
+          data-line={activeFindLine}
           style={{
-            top: `${((activeFindLine - 1) / safeTotal) * 100}%`,
+            top: `min(calc(100% - 3px), ${((activeFindLine - 1) / safeTotal) * 100}%)`,
             height: "3px",
           }}
-          className="pointer-events-none absolute inset-x-0 rounded-[1px] bg-[var(--warn)]"
+          className="absolute inset-x-0 bg-[var(--warn)]"
         />
       )}
 

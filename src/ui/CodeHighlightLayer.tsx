@@ -81,6 +81,7 @@ export function measureHighlightRects(
     const range = textRangeInElement(lineEl, start, end);
     if (!range || typeof range.getClientRects !== "function") continue;
     const clientRects = range.getClientRects();
+    const firstRect = rects.length;
     for (let j = 0; j < clientRects.length; j += 1) {
       const r = clientRects[j];
       if (r.width <= 0 || r.height <= 0) continue;
@@ -91,13 +92,24 @@ export function measureHighlightRects(
         if (right > clip.right) right = clip.right;
         if (right - left <= 0.5) continue;
       }
-      rects.push({
-        left: left - stageRect.left + scrollLeft,
-        top: r.top - stageRect.top + scrollTop,
-        width: right - left,
-        height: r.height,
-        kind,
-      });
+      left += scrollLeft - stageRect.left;
+      right += scrollLeft - stageRect.left;
+      const top = r.top - stageRect.top + scrollTop;
+      // A range spanning syntax tokens can include both a parent box and
+      // its text fragments. Paint adjacent/overlapping fragments once, but
+      // keep separate visual rows and disjoint bidi runs separate.
+      const prev = rects.length > firstRect ? rects[rects.length - 1] : null;
+      if (prev && Math.abs(prev.top - top) <= 1 && Math.abs(prev.height - r.height) <= 1
+        && left <= prev.left + prev.width + 0.5 && right >= prev.left - 0.5) {
+        const x = Math.min(left, prev.left);
+        const y = Math.min(top, prev.top);
+        prev.width = Math.max(right, prev.left + prev.width) - x;
+        prev.height = Math.max(top + r.height, prev.top + prev.height) - y;
+        prev.left = x;
+        prev.top = y;
+      } else {
+        rects.push({ left, top, width: right - left, height: r.height, kind });
+      }
     }
   }
   return rects;
@@ -159,7 +171,7 @@ export const CodeHighlightLayer = memo(function CodeHighlightLayer({
         <span
           key={idx}
           style={{
-            transform: `translate3d(${rect.left}px, ${rect.top}px, 0)`,
+            transform: `translate(${rect.left}px, ${rect.top}px)`,
             width: `${rect.width}px`,
             height: `${rect.height}px`,
           }}

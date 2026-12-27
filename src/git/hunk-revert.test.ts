@@ -8,6 +8,8 @@ import {
 import {
   applyRevertHunk,
   computeFileGutterMarkers,
+  draftGutterMarkers,
+  gutterBaseLines,
   resolveRepoForWorkspaceFile,
 } from "./hunk-revert";
 import { buildSplitDiffRows } from "./split-diff";
@@ -115,6 +117,71 @@ describe("hunk-revert and diff-inline-edit", () => {
     expect(model.byLine.get(2)?.oldLines).toEqual(["b-old"]);
     expect(model.byLine.get(6)?.kind).toBe("delete");
     expect(model.byLine.get(6)?.oldLines).toEqual(["deleted-only"]);
+  });
+
+  it("previews and reverts only the clicked run within a shared hunk", () => {
+    const hunk: GitDiffHunk = {
+      header: "@@ -1,5 +1,6 @@", sectionHeading: "",
+      oldStart: 1, oldCount: 5, newStart: 1, newCount: 6,
+      lines: [
+        { type: "del", oldLine: 1, newLine: null, text: "first" },
+        { type: "context", oldLine: 2, newLine: 1, text: "a" },
+        { type: "del", oldLine: 3, newLine: null, text: "old" },
+        { type: "add", oldLine: null, newLine: 2, text: "new" },
+        { type: "add", oldLine: null, newLine: 3, text: "extra" },
+        { type: "context", oldLine: 4, newLine: 4, text: "b" },
+        { type: "add", oldLine: null, newLine: 5, text: "added" },
+        { type: "context", oldLine: 5, newLine: 6, text: "c" },
+      ],
+    };
+    const model = computeFileGutterMarkers([hunk]);
+    const [removed, modified, added] = model.markers;
+    const disk = "a\nnew\nextra\nb\nadded\nc\n";
+    expect(modified).toMatchObject({
+      startLine: 2, endLine: 3, oldStartLine: 3, oldLines: ["old"], newLines: ["new", "extra"],
+    });
+    expect(added.newLines).toEqual(["added"]);
+    expect(removed.newStartIndex).toBe(0);
+    expect(applyRevertHunk(disk, hunk, removed)).toEqual({ ok: true, text: "first\n" + disk });
+    expect(applyRevertHunk(disk, hunk, modified)).toEqual({ ok: true, text: "a\nold\nb\nadded\nc\n" });
+    expect(applyRevertHunk(disk, hunk, added)).toEqual({ ok: true, text: "a\nnew\nextra\nb\nc\n" });
+    expect(applyRevertHunk(disk.replace("added", "drift"), hunk, modified).ok).toBe(false);
+    expect(gutterBaseLines(disk, model)).toEqual(["first", "a", "old", "b", "c"]);
+    expect(gutterBaseLines("drift", model)).toBeNull();
+    expect(applyRevertHunk(disk, { ...hunk, lines: hunk.lines.slice(0, -1) }, added).ok).toBe(false);
+  });
+
+  it("realigns the Git comparison after unsaved insertions, deletion and undo", () => {
+    const saved = "alpha\nchanged\nomega";
+    const base = ["alpha", "original", "omega"];
+    const model = draftGutterMarkers(base, saved)!;
+    const original = gutterBaseLines(saved, model)!;
+    const draft = "extra\nalpha\nchanged again\nomega";
+    const shifted = draftGutterMarkers(original, draft)!;
+    expect(shifted.addLines).toEqual([1]);
+    expect(shifted.modifyLines).toEqual([3]);
+    expect(shifted.markers[1].oldLines).toEqual(["original"]);
+    expect(shifted.markers[1].newLines).toEqual(["changed again"]);
+    expect(applyRevertHunk(draft, shifted.hunks[1], shifted.markers[1])).toEqual({
+      ok: true, text: "extra\nalpha\noriginal\nomega",
+    });
+    expect(draftGutterMarkers(base, base.join("\n"))).toBeNull();
+    const deleted = draftGutterMarkers(base, "alpha\noriginal")!;
+    expect(deleted.markers[0]).toMatchObject({ startLine: 2, newStartIndex: 2, oldLines: ["omega"] });
+    expect(applyRevertHunk("alpha\noriginal", deleted.hunks[0], deleted.markers[0])).toEqual({
+      ok: true, text: base.join("\n"),
+    });
+    expect(draftGutterMarkers(["a"], "")?.markers[0]).toMatchObject({ startLine: 1, newStartIndex: 0 });
+    expect(draftGutterMarkers([], "a\nb\n")?.addLines).toEqual([1, 2]);
+  });
+
+  it("does not allow reverting a truncated or unaligned comparison", () => {
+    const { hunks } = draftGutterMarkers(["old"], "new")!;
+    const model = computeFileGutterMarkers(hunks, true);
+    expect(model.markers[0].truncated).toBe(true);
+    expect(applyRevertHunk("new", hunks[0], model.markers[0]).ok).toBe(false);
+    expect(gutterBaseLines("new", model)).toBeNull();
+    expect(draftGutterMarkers(Array(15_000).fill("old"), "new\n".repeat(15_000))).toBeNull();
   });
 
   it("extracts contiguous editable diff runs and updates full text + downstream hunks on edit", () => {
