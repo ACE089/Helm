@@ -10,8 +10,14 @@ import titledHistory from "../../src-tauri/tests/fixtures/history/projects/-User
 import type {
   AcpConfigOption,
   AuthStatus,
+  Automation,
+  AutomationParam,
+  AutomationRun,
+  AutomationSaveInput,
   Bridge,
   BuiltinHarnessId,
+  BuiltinSkillId,
+  SkillTargetHost,
   ExtensionsSnapshot,
   ExternalDependencyQuery,
   FileChange,
@@ -1622,6 +1628,143 @@ function createInitialMockRepos(): MockGitRepo[] {
 
 export function createMockBridge(scenario: string): Bridge {
   const installedSkills = new Set<string>();
+  const automationsChangedHandlers = new Set<() => void>();
+  const automationRunHandlers = new Set<(run: AutomationRun) => void>();
+  const mockRunsByAutomation = new Map<string, AutomationRun[]>([
+    [
+      "mock-global-clean",
+      [
+        {
+          runId: "run-demo-clean-1",
+          automationId: "mock-global-clean",
+          status: "succeeded",
+          startedAt: Date.now() - 86_400_000,
+          endedAt: Date.now() - 86_396_000,
+          exitCode: 0,
+          params: {},
+        },
+      ],
+    ],
+    [
+      "mock-proj-pack",
+      [
+        {
+          runId: "run-demo-pack-2",
+          automationId: "mock-proj-pack",
+          status: "succeeded",
+          startedAt: Date.now() - 7_200_000,
+          endedAt: Date.now() - 6_828_000,
+          exitCode: 0,
+          params: { SKIP_TESTS: "" },
+        },
+        {
+          runId: "run-demo-pack-1",
+          automationId: "mock-proj-pack",
+          status: "failed",
+          startedAt: Date.now() - 93_600_000,
+          endedAt: Date.now() - 93_537_000,
+          exitCode: 1,
+          params: { SKIP_TESTS: "" },
+        },
+      ],
+    ],
+  ]);
+  const mockRunOutputs = new Map<string, string>([
+    [
+      "run-demo-clean-1",
+      "\u001b[36m$ rm -rf ~/Library/Caches/demo-build\u001b[0m\n\u001b[32m✓ Freed 1.4 GB of temporary build cache.\u001b[0m\n",
+    ],
+    [
+      "run-demo-pack-2",
+      "\u001b[1m> pnpm typecheck && pnpm test && pnpm tauri build\u001b[0m\n\u001b[32m✓\u001b[0m tsc --noEmit passed (0 errors)\n\u001b[32m✓\u001b[0m vitest run (128 tests passed)\n   \u001b[32;1mCompiling\u001b[0m helm v0.2.13\n    \u001b[32;1mFinished\u001b[0m `release` profile [optimized] target(s)\n    \u001b[32;1mBundling\u001b[0m Helm.app\n",
+    ],
+    [
+      "run-demo-pack-1",
+      "\u001b[1m> pnpm typecheck && pnpm test && pnpm tauri build\u001b[0m\n\u001b[31merror TS2345:\u001b[0m Argument of type 'string | undefined' is not assignable to parameter of type 'string'.\n",
+    ],
+  ]);
+  const mockActiveTimers = new Map<string, ReturnType<typeof setInterval>>();
+  let mockAutomations: Automation[] = [
+    {
+      id: "mock-global-clean",
+      slug: "clean-build-cache",
+      name: "清理构建缓存",
+      description: "清理本机临时构建产物与缓存目录",
+      command: "rm -rf ~/Library/Caches/demo-build",
+      cwd: ".",
+      location: "global",
+      file: "~/Library/Application Support/local.helm.desktop/automations/global/clean-build-cache.json",
+      params: [],
+      confirm: true,
+      timeoutMinutes: 10,
+      artifacts: [],
+      resolvedArtifacts: [],
+      origin: "user",
+      trust: "trusted",
+      lastRun: mockRunsByAutomation.get("mock-global-clean")?.[0],
+    },
+    {
+      id: "mock-proj-pack",
+      slug: "pack-app",
+      name: "打包桌面应用",
+      description: "类型检查、测试后执行生产打包",
+      command: "pnpm typecheck && { [ -n \"${HELM_PARAM_SKIP_TESTS:-}\" ] || pnpm test; } && pnpm tauri build",
+      cwd: ".",
+      location: "project-local",
+      projectPath: "/Users/demo/app",
+      file: "~/Library/Application Support/local.helm.desktop/automations/projects/demo/pack-app.json",
+      params: [
+        { key: "SKIP_TESTS", label: "跳过测试", type: "boolean", default: false },
+      ],
+      confirm: false,
+      timeoutMinutes: 60,
+      artifacts: ["src-tauri/target/release/bundle/macos/Helm.app"],
+      resolvedArtifacts: [
+        {
+          raw: "src-tauri/target/release/bundle/macos/Helm.app",
+          resolvedPath: "/Users/demo/app/src-tauri/target/release/bundle/macos/Helm.app",
+          exists: true,
+        },
+      ],
+      origin: "user",
+      trust: "trusted",
+      lastRun: mockRunsByAutomation.get("mock-proj-pack")?.[0],
+    },
+    {
+      id: "mock-proj-release-check",
+      slug: "release-check",
+      name: "发布前检查",
+      description: "运行只读发布门禁脚本，扫描工作树与构建二进制",
+      command: "bash scripts/check-release.sh",
+      cwd: ".",
+      location: "project-shared",
+      projectPath: "/Users/demo/app",
+      file: "/Users/demo/app/.helm/automations/release-check.json",
+      params: [],
+      confirm: false,
+      timeoutMinutes: 15,
+      artifacts: [],
+      resolvedArtifacts: [],
+      origin: "agent",
+      trust: "untrusted",
+    },
+  ];
+  const emitAutomationsChanged = () => {
+    for (const fn of automationsChangedHandlers) fn();
+  };
+  const emitAutomationRunUpdated = (run: AutomationRun) => {
+    for (const fn of automationRunHandlers) fn(run);
+  };
+  const skillPathFor = (skill: BuiltinSkillId, host: SkillTargetHost): string => {
+    switch (host) {
+      case "claude": return `~/.claude/skills/${skill}`;
+      case "codex": return `~/.agents/skills/${skill}`;
+      case "antigravity": return `~/.gemini/config/skills/${skill}`;
+      case "kimi": return `~/.kimi-code/skills/${skill}`;
+      case "pi": return `~/.pi/agent/skills/${skill}`;
+      case "opencode": return `~/.config/opencode/skills/${skill}`;
+    }
+  };
   const mockFileOverrides = new Map<string, { content: string; version: number }>();
   const mockFileKey = (cwd: string, path: string) => `${cwd}\0${path}`;
   const mockFileStampFor = (cwd: string, relPath: string): string => {
@@ -3949,12 +4092,228 @@ export function createMockBridge(scenario: string): Bridge {
       return sessions.length < before || hadRecorded;
     },
     antigravitySkill: async (harness, action) => {
-      if (action === "install") installedSkills.add(harness);
-      if (action === "uninstall") installedSkills.delete(harness);
+      const key = `antigravity-subagent:${harness}`;
+      if (action === "install") installedSkills.add(key);
+      if (action === "uninstall") installedSkills.delete(key);
       return {
-        state: installedSkills.has(harness) ? "installed" : "missing",
-        path: `~/.${harness === "codex" ? "agents" : "claude"}/skills/antigravity-subagent`,
+        state: installedSkills.has(key) ? "installed" : "missing",
+        path: skillPathFor("antigravity-subagent", harness),
       };
+    },
+    builtinSkill: async (skill, host, action) => {
+      const key = `${skill}:${host}`;
+      if (action === "install") installedSkills.add(key);
+      if (action === "uninstall") installedSkills.delete(key);
+      return {
+        state: installedSkills.has(key) ? "installed" : "missing",
+        path: skillPathFor(skill, host),
+      };
+    },
+    automationsList: async () =>
+      mockAutomations.map((item) => ({
+        ...item,
+        lastRun: mockRunsByAutomation.get(item.id)?.[0],
+      })),
+    automationsProjectTargets: async (cwd) => {
+      const clean = cwd || "/Users/demo/app";
+      const name = clean.split("/").filter(Boolean).pop() || clean;
+      return [{ path: clean, name, relPath: ".", isWorkspaceRoot: true }];
+    },
+    automationSave: async (input: AutomationSaveInput) => {
+      const raw = (input.definition && typeof input.definition === "object"
+        ? input.definition
+        : {}) as Record<string, unknown>;
+      const name = typeof raw.name === "string" ? raw.name.trim() : "";
+      if (!name) throw { code: "invalid_name", message: "自动化名称不能为空，且不能超过 120 个字符" };
+      const command = typeof raw.command === "string" ? raw.command : "";
+      if (!command.trim()) throw { code: "invalid_command", message: "自动化命令不能为空，且不能超过 64 KB" };
+      const env = raw.env && typeof raw.env === "object" && !Array.isArray(raw.env)
+        ? (raw.env as Record<string, string>)
+        : undefined;
+      if (env) {
+        for (const k of Object.keys(env)) {
+          if (/KEY|TOKEN|SECRET|PASSWORD/i.test(k)) {
+            throw {
+              code: "secret_env_key",
+              message: `环境变量 ${k} 疑似包含密钥，请移除并改用本机 shell 环境`,
+            };
+          }
+        }
+      }
+      const existing = input.id ? mockAutomations.find((a) => a.id === input.id) : undefined;
+      const slug =
+        input.slug?.trim() ||
+        existing?.slug ||
+        name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "") ||
+        `auto-${Math.random().toString(36).slice(2, 8)}`;
+      const id = existing?.id ?? `mock-${input.location}-${slug}`;
+      const projectPath = input.location === "global" ? undefined : input.projectPath || "/Users/demo/app";
+      const artifacts = Array.isArray(raw.artifacts)
+        ? raw.artifacts.map((item) => String(item).trim()).filter(Boolean)
+        : [];
+      const saved: Automation = {
+        id,
+        slug,
+        name,
+        description: typeof raw.description === "string" ? raw.description.trim() : "",
+        command,
+        cwd: typeof raw.cwd === "string" && raw.cwd.trim() ? raw.cwd.trim() : ".",
+        location: input.location,
+        projectPath,
+        file:
+          input.location === "global"
+            ? `~/Library/Application Support/local.helm.desktop/automations/global/${slug}.json`
+            : input.location === "project-shared"
+              ? `${projectPath}/.helm/automations/${slug}.json`
+              : `~/Library/Application Support/local.helm.desktop/automations/projects/demo/${slug}.json`,
+        params: Array.isArray(raw.params) ? (raw.params as AutomationParam[]) : [],
+        ...(env && Object.keys(env).length > 0 ? { env } : {}),
+        confirm: Boolean(raw.confirm),
+        timeoutMinutes: typeof raw.timeoutMinutes === "number" ? raw.timeoutMinutes : 60,
+        artifacts,
+        resolvedArtifacts: artifacts.map((art) => ({
+          raw: art,
+          resolvedPath: projectPath ? `${projectPath}/${art}` : art,
+          exists: true,
+        })),
+        origin: existing?.origin ?? "user",
+        trust: "trusted",
+        lastRun: mockRunsByAutomation.get(id)?.[0],
+      };
+      const idx = mockAutomations.findIndex((a) => a.id === id);
+      if (idx >= 0) mockAutomations[idx] = saved;
+      else mockAutomations = [...mockAutomations, saved];
+      emitAutomationsChanged();
+      return saved;
+    },
+    automationDelete: async (id) => {
+      mockAutomations = mockAutomations.filter((a) => a.id !== id);
+      mockRunsByAutomation.delete(id);
+      emitAutomationsChanged();
+    },
+    automationTrust: async (id) => {
+      const idx = mockAutomations.findIndex((a) => a.id === id);
+      if (idx < 0) throw { code: "not_found", message: "未找到指定的自动化脚本" };
+      const updated: Automation = { ...mockAutomations[idx], trust: "trusted" };
+      mockAutomations[idx] = updated;
+      emitAutomationsChanged();
+      return updated;
+    },
+    automationRun: async (id, params) => {
+      const target = mockAutomations.find((a) => a.id === id);
+      if (!target) throw { code: "not_found", message: "未找到指定的自动化脚本" };
+      if (target.trust !== "trusted") {
+        throw { code: "untrusted_automation", message: "请先审阅并信任该自动化脚本后再运行" };
+      }
+      const runs = mockRunsByAutomation.get(id) ?? [];
+      if (runs[0]?.status === "running") {
+        throw { code: "automation_running", message: "该自动化脚本正在运行中" };
+      }
+      const runId = `run-mock-${Date.now()}`;
+      const run: AutomationRun = {
+        runId,
+        automationId: id,
+        status: "running",
+        startedAt: Date.now(),
+        params,
+      };
+      mockRunsByAutomation.set(id, [run, ...runs].slice(0, 20));
+      mockRunOutputs.set(runId, `\u001b[36m$ ${target.command}\u001b[0m\n`);
+      emitAutomationRunUpdated(run);
+      emitAutomationsChanged();
+
+      const steps = [
+        "\u001b[32m✓\u001b[0m Environment verified\n",
+        "\u001b[34m→\u001b[0m Executing steps…\n",
+        "\u001b[32;1m✓ Completed successfully.\u001b[0m\n",
+      ];
+      let stepIdx = 0;
+      const timer = setInterval(() => {
+        const list = mockRunsByAutomation.get(id) ?? [];
+        const current = list.find((r) => r.runId === runId);
+        if (!current || current.status !== "running") {
+          clearInterval(timer);
+          mockActiveTimers.delete(runId);
+          return;
+        }
+        if (stepIdx < steps.length) {
+          mockRunOutputs.set(runId, (mockRunOutputs.get(runId) ?? "") + steps[stepIdx]);
+          stepIdx += 1;
+          emitAutomationRunUpdated({ ...current });
+        } else {
+          clearInterval(timer);
+          mockActiveTimers.delete(runId);
+          const finished: AutomationRun = {
+            ...current,
+            status: "succeeded",
+            endedAt: Date.now(),
+            exitCode: 0,
+          };
+          mockRunsByAutomation.set(
+            id,
+            list.map((r) => (r.runId === runId ? finished : r)),
+          );
+          emitAutomationRunUpdated(finished);
+          emitAutomationsChanged();
+        }
+      }, 650);
+      mockActiveTimers.set(runId, timer);
+      return run;
+    },
+    automationStop: async (runId) => {
+      const timer = mockActiveTimers.get(runId);
+      if (timer) {
+        clearInterval(timer);
+        mockActiveTimers.delete(runId);
+      }
+      for (const [id, list] of mockRunsByAutomation.entries()) {
+        const idx = list.findIndex((r) => r.runId === runId);
+        if (idx >= 0) {
+          const stopped: AutomationRun = {
+            ...list[idx],
+            status: "stopped",
+            endedAt: Date.now(),
+          };
+          const next = [...list];
+          next[idx] = stopped;
+          mockRunsByAutomation.set(id, next);
+          mockRunOutputs.set(runId, (mockRunOutputs.get(runId) ?? "") + "\u001b[33m■ Stopped by user.\u001b[0m\n");
+          emitAutomationRunUpdated(stopped);
+          emitAutomationsChanged();
+          return;
+        }
+      }
+    },
+    automationRuns: async (id) => mockRunsByAutomation.get(id) ?? [],
+    automationRunOutput: async (runId, offset) => {
+      const full = mockRunOutputs.get(runId) ?? "";
+      let found: AutomationRun | undefined;
+      for (const list of mockRunsByAutomation.values()) {
+        found = list.find((r) => r.runId === runId);
+        if (found) break;
+      }
+      if (!found) throw { code: "run_not_found", message: "未找到对应的运行记录" };
+      const data = offset < full.length ? full.slice(offset) : "";
+      return {
+        data,
+        nextOffset: full.length,
+        truncated: false,
+        run: found,
+      };
+    },
+    revealPath: async (path) => {
+      console.info("reveal path in finder (mock):", path);
+    },
+    onAutomationsChanged: async (handler) => {
+      automationsChangedHandlers.add(handler);
+      return () => automationsChangedHandlers.delete(handler);
+    },
+    onAutomationRunUpdated: async (handler) => {
+      automationRunHandlers.add(handler);
+      return () => automationRunHandlers.delete(handler);
     },
     antigravitySubagentHistory: async () => [],
     listExtensions: async () => sampleExtensions,

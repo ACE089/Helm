@@ -5,11 +5,18 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { localizeBackendError, localizeBackendMessage } from "./localize";
 import type {
   AuthStatus,
+  Automation,
+  AutomationProjectTarget,
+  AutomationRun,
+  AutomationRunOutputChunk,
+  AutomationSaveInput,
   Bridge,
+  BuiltinSkillId,
   AcpGenerateCommitMessageParams,
   ExtensionsSnapshot,
   ExternalDependencyQuery,
   SkillInstallation,
+  SkillTargetHost,
   ExternalSubagentUpdate,
   FileMeta,
   GitActionResult,
@@ -288,6 +295,32 @@ export function createTauriBridge(): Bridge {
     renameSession: (sessionId, title) => invoke("rename_session", { sessionId, title }),
     deleteSession: (sessionId) => invoke<boolean>("delete_session", { sessionId }),
     antigravitySkill: (harness, action) => invoke<SkillInstallation>(`antigravity_skill_${action}`, { harness }),
+    builtinSkill: (skill: BuiltinSkillId, host: SkillTargetHost, action) =>
+      invoke<SkillInstallation>(`builtin_skill_${action}`, { skill, host }),
+    automationsList: (projectPaths) =>
+      invoke<Automation[]>("automations_list", { projectPaths }).then((rows) =>
+        rows.map((item) => (item.error ? { ...item, error: localizeBackendMessage(item.error) } : item)),
+      ),
+    automationsProjectTargets: (cwd) =>
+      invoke<AutomationProjectTarget[]>("automations_project_targets", { cwd }),
+    automationSave: (input: AutomationSaveInput, projectPaths) =>
+      invoke<Automation>("automation_save", { input, projectPaths: projectPaths ?? null }).then((item) =>
+        item.error ? { ...item, error: localizeBackendMessage(item.error) } : item,
+      ),
+    automationDelete: (id, projectPaths) =>
+      invoke<void>("automation_delete", { id, projectPaths: projectPaths ?? null }),
+    automationTrust: (id, projectPaths) =>
+      invoke<Automation>("automation_trust", { id, projectPaths: projectPaths ?? null }),
+    automationRun: (id, params, projectPaths) =>
+      invoke<AutomationRun>("automation_run", { id, params, projectPaths: projectPaths ?? null }),
+    automationStop: (runId) => invoke<void>("automation_stop", { runId }),
+    automationRuns: (id) => invoke<AutomationRun[]>("automation_runs", { id }),
+    automationRunOutput: (runId, offset) =>
+      invoke<AutomationRunOutputChunk>("automation_run_output", { runId, offset }),
+    revealPath: (path) => invoke<void>("reveal_path", { path }),
+    onAutomationsChanged: (handler) => listen("automations-changed", () => handler()),
+    onAutomationRunUpdated: (handler) =>
+      listen<AutomationRun>("automation-run-updated", ({ payload }) => handler(payload)),
     antigravitySubagentHistory: (harness, sessionId) =>
       invoke<ExternalSubagentUpdate[]>("antigravity_subagent_history", { harness, sessionId }),
     listExtensions: (cwd) => invoke<ExtensionsSnapshot>("list_extensions", { cwd }),

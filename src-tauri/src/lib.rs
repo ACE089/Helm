@@ -29,6 +29,7 @@ mod external_subagent;
 #[cfg(test)]
 mod runner_bridge_tests;
 mod antigravity_skill;
+pub mod automations;
 mod harness_catalog;
 mod harness_update;
 pub mod media;
@@ -240,6 +241,12 @@ pub fn run() {
                 preview: Mutex::new(preview::PreviewRegistry::default()),
             };
             app.manage(state);
+            let automations_mgr = Arc::new(automations::Automations::new(
+                app.path().app_data_dir()?,
+                home,
+            ));
+            automations_mgr.attach_app(app.handle().clone());
+            app.manage(automations_mgr);
             task_notifications::install(app.handle().clone());
             spawn_guard_poller(app.handle().clone());
             spawn_login_env_prewarm(app.handle().clone());
@@ -330,6 +337,19 @@ pub fn run() {
         antigravity_skill::antigravity_skill_status,
         antigravity_skill::antigravity_skill_install,
         antigravity_skill::antigravity_skill_uninstall,
+        antigravity_skill::builtin_skill_status,
+        antigravity_skill::builtin_skill_install,
+        antigravity_skill::builtin_skill_uninstall,
+        automations::automations_list,
+        automations::automations_project_targets,
+        automations::automation_save,
+        automations::automation_delete,
+        automations::automation_trust,
+        automations::automation_run,
+        automations::automation_stop,
+        automations::automation_runs,
+        automations::automation_run_output,
+        automations::reveal_path,
         commands::list_extensions,
         commands::list_project_files,
         commands::list_workspace_dir,
@@ -476,6 +496,19 @@ pub fn run() {
         antigravity_skill::antigravity_skill_status,
         antigravity_skill::antigravity_skill_install,
         antigravity_skill::antigravity_skill_uninstall,
+        antigravity_skill::builtin_skill_status,
+        antigravity_skill::builtin_skill_install,
+        antigravity_skill::builtin_skill_uninstall,
+        automations::automations_list,
+        automations::automations_project_targets,
+        automations::automation_save,
+        automations::automation_delete,
+        automations::automation_trust,
+        automations::automation_run,
+        automations::automation_stop,
+        automations::automation_runs,
+        automations::automation_run_output,
+        automations::reveal_path,
         commands::list_extensions,
         commands::list_project_files,
         commands::list_workspace_dir,
@@ -543,6 +576,7 @@ pub fn run() {
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
             handle.state::<terminal::Terminals>().stop_all();
+            handle.state::<Arc<automations::Automations>>().stop_all();
             handle.state::<harness_catalog::CatalogWatch>().stop();
             handle.state::<AppState>().router.shutdown();
             handle.state::<AppState>().sessions.stop_all();

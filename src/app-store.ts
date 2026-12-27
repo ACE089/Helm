@@ -604,9 +604,11 @@ export interface AppState {
   completedTasks: Record<string, CompletedTask>;
   tasksOpen: boolean;
   taskTarget?: string;
-  globalPage: 'tasks' | 'usage';
+  globalPage: 'tasks' | 'usage' | 'automations';
+  automationTarget?: string;
   showTasks: (target?:string) => void;
   showUsage: () => void;
+  showAutomations: (target?: string) => void;
   leaveTasks: () => void;
   setTaskDraft: (tabId:string, draft:string) => void;
   setTaskDraftImages: (tabId: string, images: UserImage[]) => void;
@@ -3400,10 +3402,12 @@ export const useApp = create<AppState>((set, get) => {
     completedTasks: {},
     tasksOpen:false,
     globalPage:'tasks',
-    showTasks: (taskTarget) => set({tasksOpen:true,globalPage:'tasks',taskTarget}),
-    showUsage: () => set({tasksOpen:true,globalPage:'usage',taskTarget:undefined}),
+    automationTarget: undefined,
+    showTasks: (taskTarget) => set({tasksOpen:true,globalPage:'tasks',taskTarget,automationTarget:undefined}),
+    showUsage: () => set({tasksOpen:true,globalPage:'usage',taskTarget:undefined,automationTarget:undefined}),
+    showAutomations: (automationTarget) => set({tasksOpen:true,globalPage:'automations',taskTarget:undefined,automationTarget}),
     leaveTasks: () => set(state => ({
-      tasksOpen:false, taskTarget:undefined,
+      tasksOpen:false, taskTarget:undefined, automationTarget:undefined,
       ...(state.activeTabId ? withTab(state,state.activeTabId,t=>({...t,unread:false})) : {}),
     })),
     setTaskDraft: (id,draft) => set(s=>withTab(s,id,t=>({...t,task:{...t.task,draft}}))),

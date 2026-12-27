@@ -1,7 +1,8 @@
 import { useApp } from "../app-store";
+import { useAutomations } from "../automations-store";
 import { groupOf } from "../tasks";
 import { msg } from "../locale";
-import { IconTasks, IconUsage } from "./Icons";
+import { IconAutomation, IconTasks, IconUsage } from "./Icons";
 
 function entryClass(rail: boolean): string {
   return rail
@@ -79,6 +80,36 @@ export function UsageEntry({ rail = false }: { rail?: boolean }) {
     >
       <IconUsage size={rail ? 16 : 15} />
       {!rail && <span className="flex-1 truncate text-left">{label}</span>}
+    </button>
+  );
+}
+
+export function AutomationEntry({ rail = false }: { rail?: boolean }) {
+  const running = useAutomations((s) => Object.keys(s.liveRuns).length);
+  const open = useApp((s) => s.tasksOpen && s.globalPage === "automations");
+  const title = running > 0 ? msg("自动化 · 运行中 {running}", { running }) : msg("自动化");
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      aria-pressed={open}
+      onClick={() => useApp.getState().showAutomations()}
+      className={entryClass(rail)}
+    >
+      <IconAutomation size={rail ? 16 : 15} />
+      {rail ? (
+        running > 0 && <RailBadge count={running} position="-top-0.5" tone="bg-blue-soft text-blue" />
+      ) : (
+        <>
+          <span className="flex-1 truncate text-left">{msg("自动化")}</span>
+          {running > 0 && (
+            <span className="rounded-md bg-blue-soft px-1.5 text-ui-xs font-medium tabular-nums text-blue">
+              {running}
+            </span>
+          )}
+        </>
+      )}
     </button>
   );
 }

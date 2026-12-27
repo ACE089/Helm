@@ -198,6 +198,26 @@ export function IconUsage(props: IconProps) {
   );
 }
 
+export function IconAutomation(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M13.25 3.5 5.5 13.25h5.75l-.5 7.25 7.75-9.75h-5.75l.5-7.25Z" />
+    </Svg>
+  );
+}
+
+export function IconPlay(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path
+        d="M7.25 5.65c0-.95 1.05-1.52 1.86-1.02l10.1 6.35c.77.48.77 1.56 0 2.04l-10.1 6.35c-.81.5-1.86-.07-1.86-1.02V5.65Z"
+        fill="currentColor"
+        stroke="none"
+      />
+    </Svg>
+  );
+}
+
 export function IconAppearance(props: IconProps) {
   return (
     <Svg {...props}>

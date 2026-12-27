@@ -53,7 +53,12 @@ export function installTaskNotifications() {
   });
   const open = async () => {
     const key = await invoke<string | null>("take_task_target");
-    if (key) useApp.getState().showTasks(key);
+    if (!key) return;
+    if (key.startsWith("automation:")) {
+      useApp.getState().showAutomations(key.slice("automation:".length));
+    } else {
+      useApp.getState().showTasks(key);
+    }
   };
   void listen("task-click", open).then(open);
 }

@@ -1,5 +1,5 @@
 import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
-import { TaskEntry, UsageEntry } from "./TaskEntry";
+import { AutomationEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 import {
   useEffect,
   useLayoutEffect,
@@ -1528,6 +1528,7 @@ export function Sidebar() {
 
         <TaskEntry />
         <UsageEntry />
+        <AutomationEntry />
         {/* Seamless search row */}
         <div className="nav-row group/search flex min-h-[34px] items-center px-2 focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
           <IconSearch size={15} />

@@ -4,7 +4,7 @@ import { IconCompose, IconSearch, IconSettings, IconSidebar } from "./Icons";
 import { HoverHighlight } from "./SelectionMotion";
 import { shortcutLabel } from "./shortcuts";
 import { startPrimaryNewChat } from "./sidebar-new-chat";
-import { TaskEntry, UsageEntry } from "./TaskEntry";
+import { AutomationEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 
 const railButton =
   "flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] text-muted transition-colors hover:bg-hover hover:text-ink";
@@ -74,6 +74,7 @@ export function SidebarRail() {
 
         <TaskEntry rail />
         <UsageEntry rail />
+        <AutomationEntry rail />
       </div>
 
       {/* Middle window drag spacer */}

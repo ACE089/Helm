@@ -171,9 +171,91 @@ export interface QuestionField {
 }
 
 export type SkillHost = "claude" | "codex";
+export type BuiltinSkillId = "antigravity-subagent" | "helm-automation";
+export type SkillTargetHost = "claude" | "codex" | "antigravity" | "kimi" | "pi" | "opencode";
 export interface SkillInstallation {
   state: "missing" | "installed" | "updateAvailable" | "conflict";
   path: string;
+}
+
+export type AutomationLocation = "global" | "project-local" | "project-shared";
+export type AutomationOrigin = "user" | "agent";
+export type AutomationTrust = "trusted" | "untrusted" | "changed";
+export type AutomationRunStatus =
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "stopped"
+  | "timeout"
+  | "interrupted";
+
+export interface AutomationParam {
+  key: string;
+  label: string;
+  type: "text" | "select" | "boolean";
+  default?: string | boolean;
+  options?: string[];
+  required?: boolean;
+}
+
+export interface ResolvedArtifact {
+  raw: string;
+  resolvedPath: string;
+  exists: boolean;
+}
+
+export interface AutomationRun {
+  runId: string;
+  automationId: string;
+  status: AutomationRunStatus;
+  startedAt: number;
+  endedAt?: number;
+  exitCode?: number;
+  params: Record<string, string>;
+}
+
+export interface Automation {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  command: string;
+  cwd: string;
+  location: AutomationLocation;
+  projectPath?: string;
+  file: string;
+  params: AutomationParam[];
+  env?: Record<string, string>;
+  confirm: boolean;
+  timeoutMinutes?: number;
+  artifacts: string[];
+  resolvedArtifacts: ResolvedArtifact[];
+  origin: AutomationOrigin;
+  trust: AutomationTrust;
+  error?: string;
+  lastRun?: AutomationRun;
+}
+
+export interface AutomationProjectTarget {
+  path: string;
+  name: string;
+  relPath: string;
+  isWorkspaceRoot: boolean;
+}
+
+export interface AutomationSaveInput {
+  id?: string;
+  slug?: string;
+  location: AutomationLocation;
+  projectPath?: string;
+  definition: unknown;
+}
+
+export interface AutomationRunOutputChunk {
+  data: string;
+  nextOffset: number;
+  truncated: boolean;
+  run: AutomationRun;
 }
 
 export interface ExternalSubagentUpdate {
@@ -1138,6 +1220,27 @@ export interface Bridge {
   renameSession(sessionId: string, title: string): Promise<void>;
   deleteSession(sessionId: string): Promise<boolean>;
   antigravitySkill(harness: SkillHost, action: "status" | "install" | "uninstall"): Promise<SkillInstallation>;
+  builtinSkill(
+    skill: BuiltinSkillId,
+    host: SkillTargetHost,
+    action: "status" | "install" | "uninstall",
+  ): Promise<SkillInstallation>;
+  automationsList(projectPaths: string[]): Promise<Automation[]>;
+  automationsProjectTargets(cwd: string): Promise<AutomationProjectTarget[]>;
+  automationSave(input: AutomationSaveInput, projectPaths?: string[]): Promise<Automation>;
+  automationDelete(id: string, projectPaths?: string[]): Promise<void>;
+  automationTrust(id: string, projectPaths?: string[]): Promise<Automation>;
+  automationRun(
+    id: string,
+    params: Record<string, string>,
+    projectPaths?: string[],
+  ): Promise<AutomationRun>;
+  automationStop(runId: string): Promise<void>;
+  automationRuns(id: string): Promise<AutomationRun[]>;
+  automationRunOutput(runId: string, offset: number): Promise<AutomationRunOutputChunk>;
+  revealPath(path: string): Promise<void>;
+  onAutomationsChanged(handler: () => void): Promise<() => void>;
+  onAutomationRunUpdated(handler: (run: AutomationRun) => void): Promise<() => void>;
   antigravitySubagentHistory(harness: SkillHost, sessionId: string): Promise<ExternalSubagentUpdate[]>;
   listExtensions(cwd: string | null): Promise<ExtensionsSnapshot>;
   inspectFile(path: string): Promise<FileMeta>;

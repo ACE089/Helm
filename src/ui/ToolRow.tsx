@@ -3,10 +3,12 @@ import { diffCounts, toolSummary } from "../chat/tool-summary";
 import { toolFileEdits, type ExtractedEdit } from "../chat/tool-edits";
 import type { Block, SubagentEntry } from "../chat/types";
 import { useApp } from "../app-store";
+import { useAutomations } from "../automations-store";
 import { displayPath } from "../format";
 import { msg, useUiLanguage } from "../locale";
 import {
   IconAlertCircle,
+  IconAutomation,
   IconChevronDown,
   IconChevronRight,
   IconClock,
@@ -43,6 +45,70 @@ function getToolFileTarget(tool: ToolBlock): string | null {
           : "";
   const trimmed = raw.trim();
   return trimmed || null;
+}
+
+export interface DetectedAutomationChange {
+  id?: string;
+  name: string;
+  action: "created" | "updated";
+  file?: string;
+}
+
+export function detectAutomationToolChange(tool: ToolBlock): DetectedAutomationChange | null {
+  if (tool.status === "running" || tool.status === "streaming" || tool.status === "error" || tool.status === "denied") {
+    return null;
+  }
+  if (tool.result?.isError) return null;
+
+  // 1. Detect structured output from `node helm-automation.mjs save`
+  const out = tool.result?.text ?? "";
+  if (out.includes('"helmAutomation":true') || out.includes('"helmAutomation": true')) {
+    for (const line of out.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{") || !trimmed.includes("helmAutomation")) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (parsed.helmAutomation === true && typeof parsed.name === "string") {
+          return {
+            id: typeof parsed.id === "string" ? parsed.id : undefined,
+            name: parsed.name,
+            action: parsed.action === "updated" ? "updated" : "created",
+            file: typeof parsed.file === "string" ? parsed.file : undefined,
+          };
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    }
+  }
+
+  // 2. Detect direct Write/Edit to `.helm/automations/<slug>.json` or `.../automations/(global|projects/...)/<slug>.json`
+  const target = getToolFileTarget(tool);
+  if (
+    target &&
+    (/[/\\]\.helm[/\\]automations[/\\][a-z0-9][a-z0-9_-]*\.json$/.test(target) ||
+      /[/\\]automations[/\\](?:global|projects[/\\][0-9a-f]+)[/\\][a-z0-9][a-z0-9_-]*\.json$/.test(target))
+  ) {
+    const slug = target.split(/[/\\]/).pop()?.replace(/\.json$/, "") ?? "";
+    let name = slug;
+    if (typeof tool.input.content === "string") {
+      try {
+        const parsed = JSON.parse(tool.input.content) as Record<string, unknown>;
+        if (typeof parsed.name === "string" && parsed.name.trim()) {
+          name = parsed.name.trim();
+        }
+      } catch {
+        // Fallback to slug.
+      }
+    }
+    return {
+      name,
+      action: tool.name === "Edit" || tool.name === "MultiEdit" ? "updated" : "created",
+      file: target,
+    };
+  }
+
+  return null;
 }
 
 function toolCategoryIcon(name: string) {
@@ -345,6 +411,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
     () => (isRunning && !open && subagentLog?.length ? lastSubagentPreview(subagentLog) : null),
     [isRunning, open, subagentLog],
   );
+  const automationChange = useMemo(() => detectAutomationToolChange(tool), [tool]);
 
   return (
     <div className="min-w-0">
@@ -404,6 +471,37 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
       {liveSnippet && (
         <div className="mb-1 ml-5 mt-0.5 truncate border-l-2 border-blue/35 pl-2.5 text-code-sm text-muted">
           {liveSnippet}
+        </div>
+      )}
+
+      {automationChange && (
+        <div className="my-1.5 ml-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue/25 bg-blue-soft/30 px-3 py-2 text-ui-xs">
+          <div className="flex min-w-0 items-center gap-2 text-ink">
+            <IconAutomation size={14} className="shrink-0 text-blue" />
+            <span className="truncate font-medium">
+              {automationChange.action === "updated"
+                ? msg("已更新自动化「{name}」", { name: automationChange.name })
+                : msg("已创建自动化「{name}」", { name: automationChange.name })}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const targetId =
+                automationChange.id ??
+                useAutomations
+                  .getState()
+                  .items.find(
+                    (a) =>
+                      (automationChange.file && a.file === automationChange.file) ||
+                      a.name === automationChange.name,
+                  )?.id;
+              useApp.getState().showAutomations(targetId);
+            }}
+            className="shrink-0 rounded-lg bg-blue px-2.5 py-1 font-medium text-white transition-opacity hover:opacity-90"
+          >
+            {msg("审阅并运行")}
+          </button>
         </div>
       )}
 

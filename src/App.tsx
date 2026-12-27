@@ -5,6 +5,8 @@ import { applyTheme } from "./settings";
 import { bindFileDrag } from "./ui/file-drag";
 import { TaskCenter } from "./ui/TaskCenter";
 import { UsageDashboard } from "./ui/UsageDashboard";
+import { AutomationsPage } from "./ui/AutomationsPage";
+import { installAutomationListeners } from "./automations-store";
 import { bridge } from "./bridge";
 import { useAppUpdate } from "./app-update";
 import { canLaunchClaude, rejectsSideChatImages, useApp, type TabState } from "./app-store";
@@ -140,7 +142,10 @@ export default function App() {
   );
 
   useEffect(() => {
-    void boot().then(installRouter);
+    void boot().then(() => {
+      installRouter();
+      installAutomationListeners();
+    });
   }, [boot]);
 
   useEffect(() => bindPersistenceFlushListeners(), []);
@@ -379,7 +384,7 @@ export default function App() {
           >
             <WorkspacePane tab={activeTab ?? null} dragTarget={dragTarget} />
           </div>
-          <RetainedView visible={tasksOpen && globalPage !== "usage"}>
+          <RetainedView visible={tasksOpen && globalPage === "tasks"}>
             <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
               <TaskCenter />
             </div>
@@ -387,6 +392,11 @@ export default function App() {
           <RetainedView visible={tasksOpen && globalPage === "usage"}>
             <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
               <UsageDashboard />
+            </div>
+          </RetainedView>
+          <RetainedView visible={tasksOpen && globalPage === "automations"}>
+            <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
+              <AutomationsPage />
             </div>
           </RetainedView>
         </main>

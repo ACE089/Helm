@@ -1,8 +1,14 @@
 import { useEffect, useState } from "react";
-import { bridge, type SkillHost, type SkillInstallation } from "../bridge";
+import {
+  bridge,
+  type BuiltinSkillId,
+  type SkillInstallation,
+  type SkillTargetHost,
+} from "../bridge";
 import { useApp } from "../app-store";
+import { AUTOMATION_SKILL_HOSTS, useAutomations } from "../automations-store";
 import { msg } from "../locale";
-import { HarnessIcon } from "./Icons";
+import { HarnessIcon, IconSparkles } from "./Icons";
 
 function statusLabel(state: SkillInstallation["state"]): string {
   switch (state) {
@@ -18,35 +24,69 @@ function skillError(error: unknown): string {
   return typeof error === "string" ? error : msg("无法访问技能目录");
 }
 
-function SkillTarget({ host }: { host: SkillHost }) {
+function SkillTarget({
+  skill,
+  host,
+  label,
+  highlighted = false,
+}: {
+  skill: BuiltinSkillId;
+  host: SkillTargetHost;
+  label: string;
+  highlighted?: boolean;
+}) {
   const [info, setInfo] = useState<SkillInstallation>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const label = host === "claude" ? "Claude Code" : "Codex";
+
   useEffect(() => {
     let active = true;
-    void bridge.antigravitySkill(host, "status").then(
-      result => { if (active) setInfo(result); },
-      err => { if (active) setError(skillError(err)); },
+    const req =
+      skill === "antigravity-subagent" && (host === "claude" || host === "codex")
+        ? bridge.antigravitySkill(host, "status")
+        : bridge.builtinSkill(skill, host, "status");
+    void req.then(
+      (result) => {
+        if (active) setInfo(result);
+      },
+      (err) => {
+        if (active) setError(skillError(err));
+      },
     );
-    return () => { active = false; };
-  }, [host]);
+    return () => {
+      active = false;
+    };
+  }, [skill, host]);
 
   const apply = async (action: "install" | "uninstall" | "status") => {
     setBusy(true);
     setError("");
     try {
-      setInfo(await bridge.antigravitySkill(host, action));
-      if (action !== "status") void useApp.getState().refreshExtensions();
+      const next =
+        skill === "antigravity-subagent" && (host === "claude" || host === "codex")
+          ? await bridge.antigravitySkill(host, action)
+          : await bridge.builtinSkill(skill, host, action);
+      setInfo(next);
+      if (action !== "status") {
+        void useApp.getState().refreshExtensions();
+        if (skill === "helm-automation") {
+          void useAutomations.getState().refreshSkills();
+        }
+      }
     } catch (err) {
       setError(skillError(err));
     } finally {
       setBusy(false);
     }
   };
+
   const installed = info?.state === "installed" || info?.state === "updateAvailable";
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-4">
+    <div
+      className={`flex flex-wrap items-center gap-x-4 gap-y-2 py-3.5 ${
+        highlighted ? "-mx-2 rounded-lg bg-blue-soft/30 px-2" : ""
+      }`}
+    >
       <div className="min-w-[min(100%,12rem)] flex-1">
         <div className="flex flex-wrap items-center gap-2 text-ui-sm text-ink">
           <HarnessIcon id={host} size={16} /> {label}
@@ -58,59 +98,162 @@ function SkillTarget({ host }: { host: SkillHost }) {
         {error && <div role="alert" className="mt-1 break-all text-ui-sm text-danger">{error}</div>}
       </div>
       <div className="flex items-center gap-2 text-ui-sm">
-        {installed && <button disabled={busy} aria-label={msg("卸载 {label} 技能", { label })} onClick={() => void apply("uninstall")}
-          className="rounded-lg px-3 py-1.5 text-muted hover:bg-hover hover:text-danger">{msg("卸载")}</button>}
-        {(info?.state === "missing" || info?.state === "updateAvailable") &&
-          <button disabled={busy} onClick={() => void apply("install")}
+        {installed && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={msg("卸载 {label} 技能", { label })}
+            onClick={() => void apply("uninstall")}
+            className="rounded-lg px-3 py-1.5 text-muted transition-colors hover:bg-hover hover:text-danger"
+          >
+            {msg("卸载")}
+          </button>
+        )}
+        {(info?.state === "missing" || info?.state === "updateAvailable") && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void apply("install")}
             aria-label={installed ? msg("更新 {label} 技能", { label }) : msg("安装 {label} 技能", { label })}
-            className="rounded-lg bg-blue px-3 py-1.5 text-white hover:opacity-90 disabled:opacity-50">
+            className="rounded-lg bg-blue px-3 py-1.5 text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
             {installed ? msg("更新") : msg("安装")}
-          </button>}
-        {(error || info?.state === "conflict") && <button disabled={busy} onClick={() => void apply("status")}
-          className="rounded-lg px-3 py-1.5 text-muted hover:bg-hover hover:text-ink">{msg("重新检测")}</button>}
+          </button>
+        )}
+        {(error || info?.state === "conflict") && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void apply("status")}
+            className="rounded-lg px-3 py-1.5 text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            {msg("重新检测")}
+          </button>
+        )}
       </div>
     </div>
   );
 }
 
-const sources = {
+const antigravitySources = {
   "SKILL.md": () => import("../../skills/antigravity-subagent/SKILL.md?raw"),
   "references/models.md": () => import("../../skills/antigravity-subagent/references/models.md?raw"),
   "scripts/agy-runner.mjs": () => import("../../skills/antigravity-subagent/scripts/agy-runner.mjs?raw"),
 };
 
-function SkillSource({ file }: { file: keyof typeof sources }) {
+const automationSources = {
+  "SKILL.md": () => import("../../skills/helm-automation/SKILL.md?raw"),
+  "scripts/helm-automation.mjs": () => import("../../skills/helm-automation/scripts/helm-automation.mjs?raw"),
+};
+
+function SkillSource({
+  file,
+  loader,
+}: {
+  file: string;
+  loader: () => Promise<{ default: string }>;
+}) {
   const [source, setSource] = useState("");
   const [failed, setFailed] = useState(false);
-  return <details onToggle={e => {
-    if (e.currentTarget.open && !source && !failed) {
-      void sources[file]().then(module => setSource(module.default), () => setFailed(true));
-    }
-  }}>
-    <summary className="cursor-pointer text-ui-xs text-muted hover:text-ink">{file}</summary>
-    <pre className="my-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-canvas p-3 text-ui-xs text-ink">{failed ? msg("无法读取内置文件") : source}</pre>
-  </details>;
+  return (
+    <details
+      onToggle={(e) => {
+        if (e.currentTarget.open && !source && !failed) {
+          void loader().then(
+            (module) => setSource(module.default),
+            () => setFailed(true),
+          );
+        }
+      }}
+    >
+      <summary className="cursor-pointer text-ui-xs text-muted hover:text-ink">{file}</summary>
+      <pre className="my-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-canvas p-3 text-ui-xs text-ink">
+        {failed ? msg("无法读取内置文件") : source}
+      </pre>
+    </details>
+  );
+}
+
+export function AutomationSkillCard({
+  highlightHost,
+}: {
+  highlightHost?: SkillTargetHost | null;
+}) {
+  return (
+    <section className="helm-card divide-y divide-line/70 px-4">
+      <div className="space-y-2 py-4">
+        <h3 className="setting-label flex items-center gap-2 text-ink">
+          <IconSparkles size={17} className="text-blue" />
+          Helm Automation
+        </h3>
+        <p className="setting-note">
+          {msg("在对话里让 AI 帮你创建或修改自动化脚本。创建后会出现在 Helm「自动化」页，由你确认信任后点击运行，AI 不会自行执行脚本。")}
+        </p>
+        <details className="text-ui-sm text-ink">
+          <summary className="cursor-pointer text-muted hover:text-ink">{msg("使用说明与源码")}</summary>
+          <div className="mt-3 space-y-2">
+            <p>
+              {msg("勾选下方需要使用的运行环境并安装后，在任意会话里描述要沉淀的流程。例如：「帮我把项目的打包流程做成自动化：先运行类型检查和测试，再执行 tauri build，产物是 .app 包」。")}
+            </p>
+            <p>
+              {msg("技能只会读取项目配置并写入自动化定义文件（默认仅保存在本机应用数据目录，不污染 Git 仓库），不会提供运行接口，也不会读取历史运行输出。")}
+            </p>
+            {(Object.keys(automationSources) as (keyof typeof automationSources)[]).map((file) => (
+              <SkillSource key={file} file={file} loader={automationSources[file]} />
+            ))}
+          </div>
+        </details>
+      </div>
+      {AUTOMATION_SKILL_HOSTS.map((host) => (
+        <SkillTarget
+          key={host.id}
+          skill="helm-automation"
+          host={host.id}
+          label={host.label}
+          highlighted={highlightHost === host.id}
+        />
+      ))}
+    </section>
+  );
 }
 
 export function BuiltinSkills() {
-  return <section className="helm-card divide-y divide-line/70 px-4">
-    <div className="space-y-2 py-4">
-      <h3 className="setting-label flex items-center gap-2 text-ink">
-        <HarnessIcon id="antigravity" size={18} />Antigravity Subagent
-      </h3>
-      <p className="setting-note">{msg("授权后，Claude 或 Codex 可把当前任务的一部分交给 Antigravity，支持并行执行和继续追问。点击聊天中的子智能体卡片可查看委派消息、执行过程和回复。")}</p>
-      <p className="setting-note">{msg("建议使用 Node.js 20.3 以上版本，并先登录 agy。委派内容会发送给 Antigravity 并使用其额度。在 Helm 的 Claude 主会话中开启全放行后，子代理也会自动批准工具调用。")}</p>
-      <details className="text-ui-sm text-ink">
-        <summary className="cursor-pointer text-muted hover:text-ink">{msg("使用说明与源码")}</summary>
-        <div className="mt-3 space-y-2">
-          <p>{msg("安装到对应的用户级技能目录后，在新会话中说明希望委派的工作。可以说「请让 Antigravity 独立审查这次改动，只分析，列出需要验证的风险」。")}</p>
-          <p>{msg("常规编码默认使用 High，简单分析使用 Medium，复杂调试和架构设计优先使用模型支持的最高档。也可以明确指定模型和推理强度。")}</p>
-          <p>{msg("主代理须独立复核每次委派的结果。发现问题时，可在原会话里要求子代理修正，再次验证。Helm 在本机保存脱敏后的委派消息、工具名称、公开进度和结果摘要。过长的消息会截断，请勿在任务中包含密钥等敏感信息。主代理只接收精简结果。安装不会添加 Hook，卸载后保留会话历史。")}</p>
-          {(Object.keys(sources) as (keyof typeof sources)[]).map(file => <SkillSource key={file} file={file} />)}
+  return (
+    <div className="space-y-4">
+      <section className="helm-card divide-y divide-line/70 px-4">
+        <div className="space-y-2 py-4">
+          <h3 className="setting-label flex items-center gap-2 text-ink">
+            <HarnessIcon id="antigravity" size={18} />
+            Antigravity Subagent
+          </h3>
+          <p className="setting-note">
+            {msg("授权后，Claude 或 Codex 可把当前任务的一部分交给 Antigravity，支持并行执行和继续追问。点击聊天中的子智能体卡片可查看委派消息、执行过程和回复。")}
+          </p>
+          <p className="setting-note">
+            {msg("建议使用 Node.js 20.3 以上版本，并先登录 agy。委派内容会发送给 Antigravity 并使用其额度。在 Helm 的 Claude 主会话中开启全放行后，子代理也会自动批准工具调用。")}
+          </p>
+          <details className="text-ui-sm text-ink">
+            <summary className="cursor-pointer text-muted hover:text-ink">{msg("使用说明与源码")}</summary>
+            <div className="mt-3 space-y-2">
+              <p>
+                {msg("安装到对应的用户级技能目录后，在新会话中说明希望委派的工作。可以说「请让 Antigravity 独立审查这次改动，只分析，列出需要验证的风险」。")}
+              </p>
+              <p>
+                {msg("常规编码默认使用 High，简单分析使用 Medium，复杂调试和架构设计优先使用模型支持的最高档。也可以明确指定模型和推理强度。")}
+              </p>
+              <p>
+                {msg("主代理须独立复核每次委派的结果。发现问题时，可在原会话里要求子代理修正，再次验证。Helm 在本机保存脱敏后的委派消息、工具名称、公开进度和结果摘要。过长的消息会截断，请勿在任务中包含密钥等敏感信息。主代理只接收精简结果。安装不会添加 Hook，卸载后保留会话历史。")}
+              </p>
+              {(Object.keys(antigravitySources) as (keyof typeof antigravitySources)[]).map((file) => (
+                <SkillSource key={file} file={file} loader={antigravitySources[file]} />
+              ))}
+            </div>
+          </details>
         </div>
-      </details>
+        <SkillTarget skill="antigravity-subagent" host="claude" label="Claude Code" />
+        <SkillTarget skill="antigravity-subagent" host="codex" label="Codex" />
+      </section>
+      <AutomationSkillCard />
     </div>
-    <SkillTarget host="claude" />
-    <SkillTarget host="codex" />
-  </section>;
+  );
 }
