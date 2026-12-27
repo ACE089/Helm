@@ -87,6 +87,7 @@
   "插件异常": ["Plugin issue","プラグインの異常","플러그인 오류"],
   "插件需更新": ["Plugin update required","プラグインの更新が必要","플러그인 업데이트 필요"],
   "搜索": ["Search","検索","검색"],
+  "搜索工作区": ["Search workspaces","ワークスペースを検索","작업 공간 검색"],
   "搜索会话 ({shortcut})": ["Search sessions ({shortcut})","セッションを検索 ({shortcut})","세션 검색 ({shortcut})"],
   "搜索功能或打开新标签…": ["Search features or open a new tab…","機能を検索または新しいタブを開く…","기능 검색 또는 새 탭 열기…"],
   "搜索本机 Codex 历史": ["Search local Codex history","ローカルの Codex 履歴を検索","로컬 Codex 기록 검색"],

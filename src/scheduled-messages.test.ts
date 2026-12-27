@@ -22,7 +22,8 @@ import {
   saveSchedule,
   useSchedules,
 } from "./scheduled-messages";
-import { ScheduleEditor } from "./ui/ScheduleEditor";
+import { useRouter } from "./router/ledger";
+import { ScheduleEditor, initialScheduleCwd } from "./ui/ScheduleEditor";
 import { readAttachments } from "./schedule-images";
 import { scheduleRuntime } from "./ui/ScheduleRuntimePicker";
 import { SchedulesPage } from "./ui/SchedulesPage";
@@ -635,6 +636,18 @@ describe("scheduled messages store & lifecycle", () => {
       expect(agyHtml).toContain("全放行");
       expect(agyHtml).toContain("我允许此消息每次运行时使用完全访问权限");
       expect(agyHtml).toContain("自动发送到新的 Antigravity 会话");
+      expect(agyHtml).toContain("data-popover-bounds");
+      expect(agyHtml).toContain('id="schedule-workspace"');
+
+      // Opening from a Router workspace skips the internal router path and picks a real project.
+      const prevRouterPrefs = useRouter.getState().prefs;
+      useRouter.setState({ prefs: { ...prevRouterPrefs, roots: ["/Users/demo/.helm-router"] } });
+      try {
+        expect(initialScheduleCwd([undefined, undefined, "/Users/demo/.helm-router/workspace", "/Users/demo/app"])).toBe("/Users/demo/app");
+        expect(initialScheduleCwd(["/Users/demo/.helm-router/workspace"])).toBe("");
+      } finally {
+        useRouter.setState({ prefs: prevRouterPrefs });
+      }
     } finally {
       spy.mockRestore();
     }

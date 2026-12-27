@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { HoverHighlight } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 import { IconCheck, IconChevronDown } from "./Icons";
+import { useBoundedPopover } from "./use-bounded-popover";
 
 export const PILL_TRIGGER_CLASS = "inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px]";
 
@@ -44,6 +45,7 @@ export function PillMenu({
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (disabled && open) setOpen(false);
@@ -60,6 +62,7 @@ export function PillMenu({
         event.preventDefault();
         event.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("mousedown", onDown);
@@ -72,6 +75,14 @@ export function PillMenu({
 
   const hasDescriptions = options.some((option) => Boolean(option.description));
   const hasIcons = options.some((option) => Boolean(option.icon));
+  const panelRef = useBoundedPopover(
+    rootRef,
+    open,
+    () => setOpen(false),
+    hasDescriptions ? (hasIcons ? 316 : 236) : 196,
+    align,
+    placement,
+  );
   const menuWidthClass = hasDescriptions
     ? hasIcons
       ? "min-w-[316px] max-w-[calc(100vw-24px)]"
@@ -85,6 +96,7 @@ export function PillMenu({
   return (
     <div ref={rootRef} className="relative min-w-0">
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         title={title}
@@ -102,6 +114,7 @@ export function PillMenu({
       </button>
       {open && (
         <div
+          ref={panelRef}
           role="menu"
           className={`popover-panel absolute ${placementClass} ${
             align === "right" ? "right-0" : "left-0"

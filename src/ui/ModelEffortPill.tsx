@@ -7,6 +7,7 @@ import { IconChevronDown, IconChevronRight } from "./Icons";
 import { ModelEffortList, type ModelEffortOption } from "./ModelEffortList";
 import { isImeComposing } from "./ime";
 import { PILL_TRIGGER_CLASS } from "./PillMenu";
+import { useBoundedPopover } from "./use-bounded-popover";
 
 export { EFFORT_LABELS };
 
@@ -58,6 +59,15 @@ export function UnifiedModelEffortPill({
   const hasModels = modelOptions.length > 0 && Boolean(onModelChange);
   const [choosingModel, setChoosingModel] = useState(false);
   const showModels = !hasEffort || (hasModels && choosingModel);
+  const panelRef = useBoundedPopover(
+    rootRef,
+    open,
+    () => onOpenChange(false),
+    sideChat ? 248 : 304,
+    align,
+    "top",
+    { overflowY: showModels ? "hidden" : "auto" },
+  );
   const dismiss = () => {
     onOpenChange(false);
     rootRef.current?.querySelector("button")?.focus({ preventScroll: true });
@@ -141,9 +151,10 @@ export function UnifiedModelEffortPill({
 
       {open && (
         <div
+          ref={panelRef}
           role="dialog"
           aria-label={showModels ? msg("选择模型") : msg("模型与思考强度")}
-          className={`popover-panel absolute bottom-full z-30 mb-2 rounded-[14px] p-2 ${align === "left" ? "left-0" : "right-0"} ${sideChat ? "w-[248px]" : "w-[304px]"} max-w-[calc(100vw-24px)]`}
+          className={`popover-panel absolute bottom-full z-30 mb-2 flex flex-col rounded-[14px] p-2 ${align === "left" ? "left-0" : "right-0"} ${sideChat ? "w-[248px]" : "w-[304px]"} max-w-[calc(100vw-24px)]`}
         >
           {!showModels && onEffortChange ? (
             <EffortParticleSlider
@@ -160,7 +171,7 @@ export function UnifiedModelEffortPill({
           ) : (
             <>
               {(!sideChat || hasEffort) && (
-                <div className="mb-1 flex h-7 items-center gap-1.5 px-1 text-ui-sm font-medium text-muted">
+                <div className="mb-1 flex h-7 shrink-0 items-center gap-1.5 px-1 text-ui-sm font-medium text-muted">
                   {hasEffort && (
                     <button
                       type="button"

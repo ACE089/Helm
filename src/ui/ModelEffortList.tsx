@@ -41,7 +41,7 @@ export function ModelEffortList({
       ref={list}
       role="listbox"
       aria-label={label}
-      className={`relative space-y-0.5 overflow-y-auto overscroll-contain ${compact ? "max-h-[min(192px,32vh)]" : "max-h-[min(268px,40vh)]"}`}
+      className={`relative min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain ${compact ? "max-h-[min(192px,32vh)]" : "max-h-[min(268px,40vh)]"}`}
       onKeyDown={(event) => {
         if (isImeComposing(event)) return;
         const items = event.currentTarget.querySelectorAll("button");
