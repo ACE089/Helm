@@ -3,6 +3,7 @@ import type { SessionSummary } from "./bridge/types";
 import type { HarnessId } from "./harness";
 import type { SidebarSort, WorkspaceMeta } from "./settings";
 import { msg } from "./locale";
+import { groupOf } from "./tasks";
 import { nestWorktreeSpaces, validateSpaceName } from "./worktree/worktree-form";
 
 export type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
@@ -41,16 +42,32 @@ function firstUserText(tab: TabState): string | null {
 
 function resolveStatus(tab: TabState | undefined): EntryStatus {
   if (!tab) return "idle";
-  if (tab.chat.pending.length > 0) return "pending";
-  if (tab.chat.status === "running" || tab.chat.status === "starting") return "running";
-  if (tab.lastError) return "error";
-  if (tab.unread) return "unread";
+  const group = groupOf(tab);
+  if (group === "pending" || group === "running" || group === "error" || group === "unread") return group;
   if (tab.live) return "live";
   return "idle";
 }
 
 function tabActivityTime(tab: TabState): number {
   return tab.updatedAt ?? tab.task?.started ?? tab.lastActiveAt;
+}
+
+function sessionLookupKey(harness: HarnessId, id: string): string {
+  return `${harness}:${id}`;
+}
+
+function preferTab(candidate: TabState, current: TabState): boolean {
+  const priority = (tab: TabState) => {
+    const status = resolveStatus(tab);
+    return status === "pending" ? 2 : status === "running" ? 1 : 0;
+  };
+  const difference = priority(candidate) - priority(current);
+  if (difference) return difference > 0;
+  if (candidate.live !== current.live) return candidate.live;
+  const activity = tabActivityTime(candidate) - tabActivityTime(current);
+  if (activity) return activity > 0;
+  if (candidate.lastActiveAt !== current.lastActiveAt) return candidate.lastActiveAt > current.lastActiveAt;
+  return candidate.id < current.id;
 }
 
 export function buildEntries(
@@ -62,12 +79,16 @@ export function buildEntries(
   const archivedSet = new Set(workspace.archivedIds);
   const tabBySession = new Map<string, TabState>();
   for (const tab of tabs) {
-    if (tab.chat.sessionId) tabBySession.set(tab.chat.sessionId, tab);
+    if (!tab.chat.sessionId) continue;
+    const key = sessionLookupKey(tab.harness, tab.chat.sessionId);
+    const current = tabBySession.get(key);
+    if (!current || preferTab(tab, current)) tabBySession.set(key, tab);
   }
+  const summarized = new Set(sessions.map((summary) => sessionLookupKey(summary.harness, summary.id)));
 
   const result: Entry[] = [];
   for (const summary of sessions) {
-    const tab = tabBySession.get(summary.id);
+    const tab = tabBySession.get(sessionLookupKey(summary.harness, summary.id));
     const key = summary.id;
     const title =
       workspace.sessionAliases[key] ??
@@ -76,12 +97,9 @@ export function buildEntries(
       (tab ? firstUserText(tab) : null) ??
       msg("新会话");
     const status = resolveStatus(tab);
-    const time =
-      summary.modifiedAtMs === 0
-        ? 0
-        : tab && (status === "running" || status === "pending")
-          ? Math.max(summary.modifiedAtMs, tabActivityTime(tab))
-          : summary.modifiedAtMs;
+    const time = tab && (status === "running" || status === "pending")
+      ? Math.max(summary.modifiedAtMs, tabActivityTime(tab))
+      : summary.modifiedAtMs;
     result.push({
       harness: summary.harness,
       key,
@@ -100,8 +118,10 @@ export function buildEntries(
   }
 
   for (const tab of tabs) {
-    const hasSession = tab.chat.sessionId && sessions.some((item) => item.id === tab.chat.sessionId);
-    if (hasSession) continue;
+    if (tab.chat.sessionId) {
+      const lookup = sessionLookupKey(tab.harness, tab.chat.sessionId);
+      if (summarized.has(lookup) || tabBySession.get(lookup) !== tab) continue;
+    }
     const key = tab.chat.sessionId ?? tab.id;
     const title =
       workspace.sessionAliases[key] ??

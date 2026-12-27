@@ -11,6 +11,7 @@ import {
   unlinkKimi,
 } from "./kimi";
 import { useApp } from "./app-store";
+import { buildEntries } from "./sidebar-order";
 
 const mock = createMockBridge("codex");
 vi.mock("./bridge", () => ({
@@ -257,4 +258,124 @@ it("automatically links new and forked Kimi Code sessions created inside Helm", 
   await app().stopProcess(forkTab);
   await app().stopProcess(main);
   forkSpy.mockRestore();
+});
+
+it("keeps Kimi sidebar activity in sync through sending, confirmation, tab switches, cancellation and retry", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness("kimi");
+  app().newChat("/path/to/compatibility");
+  const id = app().activeTabId!;
+  const staleId = "stale-kimi-tab";
+  const entry = () => buildEntries(app().sessions, Object.values(app().tabs), app().workspace).find((item) => item.tabId === id);
+  let other: string | undefined;
+  try {
+    app().setDraft("run compatibility check");
+    const sending = app().send();
+    expect(entry()?.status).toBe("running");
+    await sending;
+    await vi.waitFor(() => expect(app().tabs[id].chat.pending).toHaveLength(1), { timeout: 3000 });
+    expect(entry()?.status).toBe("pending");
+
+    // A restored inactive tab must not hide the live tab's confirmation request.
+    useApp.setState((state) => ({ tabs: { ...state.tabs, [staleId]: {
+      ...state.tabs[id], id: staleId, live: false, updatedAt: Date.now() + 1000,
+      startingPrompt: null, injectedPrompts: [],
+      chat: { ...state.tabs[id].chat, status: "idle", pending: [] },
+    } } }));
+    app().newChat("/path/to/another-project");
+    other = app().activeTabId!;
+    expect(entry()?.status).toBe("pending");
+    await app().respondAcp(app().tabs[id].chat.pending[0].requestId, "allow", id);
+    await vi.waitFor(() => expect(entry()?.status).toBe("running"));
+    await vi.waitFor(() => expect(app().tabs[id].chat.status).toBe("idle"));
+    expect(entry()?.status).toBe("unread");
+    app().selectTab(id);
+    expect(entry()?.status).toBe("live");
+
+    app().setDraft("run cancellation check");
+    await app().send();
+    await vi.waitFor(() => expect(app().tabs[id].chat.pending).toHaveLength(1));
+    await app().stop(id);
+    await vi.waitFor(() => expect(app().tabs[id].chat.status).toBe("idle"));
+    expect(app().tabs[id].chat.pending).toEqual([]);
+    expect(app().tabs[id].chat.items.at(-1)).toMatchObject({ kind: "turn_end", interrupted: true });
+    expect(entry()?.status).toBe("live");
+
+    app().setDraft("hello again");
+    await app().send();
+    await vi.waitFor(() => expect(app().tabs[id].chat.items.filter((item) => item.kind === "turn_end")).toHaveLength(3));
+    expect(app().tabs[id].lastError).toBe(false);
+    expect(entry()?.status).toBe("live");
+  } finally {
+    useApp.setState((state) => {
+      const tabs = { ...state.tabs };
+      delete tabs[staleId];
+      if (other) delete tabs[other];
+      return { tabs, activeTabId: state.activeTabId === other ? null : state.activeTabId };
+    });
+    const sessionId = app().tabs[id]?.chat.sessionId;
+    await app().stopProcess(id);
+    if (sessionId) unlinkKimi(sessionId);
+  }
+});
+
+it("clears sidebar activity after a failed Kimi launch and preserves the draft for retry", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness("kimi");
+  app().newChat("/path/to/start-failure");
+  const id = app().activeTabId!;
+  const start = vi.spyOn(mock, "acpStart").mockRejectedValueOnce(new Error("Mock startup failure"));
+  try {
+    app().setDraft("hello after failure");
+    await app().send();
+    expect(app().tabs[id].draft).toBe("hello after failure");
+    const entries = buildEntries(app().sessions, Object.values(app().tabs), app().workspace);
+    expect(entries.find((entry) => entry.tabId === id)?.status).toBe("error");
+    expect(app().tabs[id].live).toBe(false);
+    await app().send();
+    await vi.waitFor(() => expect(app().tabs[id].chat.items.some((item) => item.kind === "turn_end")).toBe(true), { timeout: 3000 });
+    expect(app().tabs[id].lastError).toBe(false);
+  } finally {
+    start.mockRestore();
+    const sessionId = app().tabs[id]?.chat.sessionId;
+    await app().stopProcess(id);
+    if (sessionId) unlinkKimi(sessionId);
+  }
+});
+
+it("restores user images when reopening a linked Kimi conversation", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness("kimi");
+  app().newChat("/path/to/image-history");
+  const id = app().activeTabId!;
+  let reopened: string | undefined;
+  let sessionId: string | undefined;
+  try {
+    app().setDraft("Describe the picture");
+    app().addImages([{ id: "picture", mediaType: "image/png", data: "aW1hZ2U=" }]);
+    await app().send();
+    await vi.waitFor(() => expect(app().tabs[id].chat.status).toBe("idle"), { timeout: 3000 });
+    sessionId = app().tabs[id].chat.sessionId!;
+    expect(kimiIds()).toContain(sessionId);
+    await app().stopProcess(id);
+    useApp.setState((state) => {
+      const tabs = { ...state.tabs };
+      delete tabs[id];
+      return { tabs, activeTabId: null };
+    });
+    await app().openSession({ harness: "kimi", id: sessionId, cwd: "/path/to/image-history", path: "",
+      projectName: "image-history", title: "Picture conversation", modifiedAtMs: Date.now() });
+    reopened = app().activeTabId!;
+    await vi.waitFor(() => expect(app().tabs[reopened!].chat.status).toBe("idle"), { timeout: 3000 });
+    const users = app().tabs[reopened].chat.items.filter((item) => item.kind === "user");
+    expect(users).toHaveLength(1);
+    expect(users[0]).toMatchObject({ text: "Describe the picture", images: [{ mediaType: "image/png", data: "aW1hZ2U=" }] });
+  } finally {
+    if (app().tabs[id]) await app().stopProcess(id);
+    if (reopened) await app().stopProcess(reopened);
+    if (sessionId) unlinkKimi(sessionId);
+  }
 });

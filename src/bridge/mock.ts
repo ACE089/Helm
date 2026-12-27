@@ -3031,7 +3031,7 @@ export function createMockBridge(scenario: string): Bridge {
         acpUpdate(args.tabId, { sessionUpdate: "usage_update", used: 0, size: 1048576 });
       })();
     },
-    acpPrompt: async (tabId, text, _images, routerMode) => {
+    acpPrompt: async (tabId, text, images, routerMode) => {
       const state = acpRuns.get(tabId);
       if (!state) throw { code: "not_running", message: "session is not running" };
       await state.ready;
@@ -3040,6 +3040,9 @@ export function createMockBridge(scenario: string): Bridge {
       if (state.active) throw { code: "busy", message: "上一轮还在进行" };
       state.active = true;
       acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+      for (const image of images) {
+        acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: image.mediaType, data: image.data } });
+      }
       const generation = ++state.generation;
       const current = () => acpRuns.get(tabId) === state && state.generation === generation;
       void (async () => {

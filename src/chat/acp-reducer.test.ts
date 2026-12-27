@@ -208,6 +208,65 @@ describe("ACP reducer", () => {
     expect(assistant.blocks[0]).not.toHaveProperty("durationMs");
   });
 
+  it("restores mixed text and multiple user images without mutating earlier replay snapshots", () => {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAmkAAAAASUVORK5CYII=";
+    let state = reduce(createChatState({ harness: "kimi" }), { kind: "local_acp_replay" });
+    state = reduce(state, chunk("user_message_chunk", "Compare "));
+    const before = deepFreeze(state);
+    const image = update({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: "image/png", data: png } });
+    state = reduce(before, image);
+    expect(before.acp?.replay?.items).toMatchObject([{ text: "Compare ", images: [] }]);
+    state = reduce(state, image);
+    state = reduce(state, chunk("user_message_chunk", "these images"));
+    state = reduce(state, ready);
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toMatchObject({ kind: "user", text: "Compare these images", images: [
+      { mediaType: "image/png", data: png }, { mediaType: "image/png", data: png },
+    ] });
+    const user = state.items[0] as Extract<Item, { kind: "user" }>;
+    expect(new Set(user.images.map((image) => image.id)).size).toBe(2);
+  });
+
+  it("restores image-only turns and ignores invalid images and live user echoes", () => {
+    const image = update({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: "image/png", data: "aW1hZ2U=" } });
+    let state = reduce(createChatState({ harness: "kimi" }), { kind: "local_acp_replay" });
+    for (const content of [
+      { type: "image", mimeType: "text/html", data: "aW1hZ2U=" },
+      { type: "image", mimeType: "image/png", data: "" },
+      { type: "image", mimeType: "image/png", data: 1 },
+    ]) state = reduce(state, update({ sessionUpdate: "user_message_chunk", content }));
+    expect(state.acp?.replay?.items).toEqual([]);
+    state = reduce(state, image);
+    state = reduce(state, chunk("agent_message_chunk", "First reply"));
+    state = reduce(state, image);
+    state = reduce(state, ready);
+    const users = state.items.filter((item) => item.kind === "user");
+    expect(users).toHaveLength(2);
+    expect(users.map((user) => user.images.length)).toEqual([1, 1]);
+    expect(users[0].images[0].id).not.toBe(users[1].images[0].id);
+    const live = reduce(createChatState({ harness: "kimi" }), { kind: "local_user", text: "New message", images: [
+      { id: "local-image", mediaType: "image/png", data: "aW1hZ2U=" },
+    ] });
+    expect(reduce(live, image).items).toBe(live.items);
+  });
+
+  it.each(["end_turn", "cancelled", "error"])("settles unfinished Kimi tools on %s while preserving finished and background tools", (outcome) => {
+    let state = reduce(createChatState({ harness: "kimi" }), { kind: "local_user", text: "Run tools", images: [] });
+    state = reduce(state, update({ ...tool, toolCallId: "unfinished" }));
+    state = reduce(state, update({ ...tool, toolCallId: "finished", status: "completed", rawOutput: "Done" }));
+    state = reduce(state, update(daemon("background", "sleep 30")));
+    const before = deepFreeze(state);
+    state = outcome === "error"
+      ? reduce(before, { kind: "acp_error", during: "prompt", code: -1, message: "Prompt failed", authRequired: false })
+      : reduce(before, { kind: "acp_turn_end", stopReason: outcome, usage: null });
+    expect(state.status).toBe("idle");
+    const tools = state.items.flatMap((item) => item.kind === "assistant" ? item.blocks.filter((block) => block.kind === "tool") : []);
+    expect(tools.find((tool) => tool.id === "unfinished")?.status).toBe(outcome === "cancelled" ? "interrupted" : "error");
+    expect(tools.find((tool) => tool.id === "finished")?.status).toBe("done");
+    expect(tools.find((tool) => tool.id === "background")?.status).toBe("running");
+    expect(state.shellTasks).toMatchObject([{ id: "background", backgrounded: true }]);
+  });
+
   it("suppresses only clean ACP exits outside a running turn", () => {
     const base = createChatState({ harness: "antigravity" });
     for (const code of [null, 0]) {

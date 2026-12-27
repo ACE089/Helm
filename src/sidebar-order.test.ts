@@ -28,7 +28,7 @@ vi.mock("./bridge", () => ({
   }),
 }));
 
-import { useApp } from "./app-store";
+import { useApp, type TabState } from "./app-store";
 import { ProjectGroupHeader } from "./ui/Sidebar";
 
 const makeSummary = (
@@ -176,6 +176,70 @@ describe("sidebar-order pure helpers", () => {
     expect(applyPreviewOrder(list, 0, 2)).toEqual(["b", "c", "a", "d"]);
     expect(applyPreviewOrder(list, 1, 1)).toBe(list);
     expect(list).toEqual(["a", "b", "c", "d"]);
+  });
+});
+
+describe("sidebar session activity", () => {
+  const tab = (id: string, patch: Partial<TabState> = {}, chat: Partial<TabState["chat"]> = {}) => ({
+    id, harness: "kimi", cwd: "/path/to/project", projectName: "project", title: null,
+    live: true, unread: false, lastError: false, startingPrompt: null,
+    injectedPrompts: [], queuedPrompts: [], lastActiveAt: 20, updatedAt: 20,
+    ...patch,
+    chat: { sessionId: "kimi-session", status: "idle", pending: [], items: [], ...chat },
+  }) as TabState;
+
+  it("shows running throughout send preparation and injected follow-ups, with confirmation taking priority", () => {
+    for (const patch of [{ startingPrompt: "Send message" }, { injectedPrompts: ["Follow up"] }]) {
+      const active = tab("active", patch);
+      expect(buildEntries([], [active], DEFAULT_WORKSPACE_META)[0].status).toBe("running");
+      active.chat = { ...active.chat, pending: [{ requestId: "permission" } as TabState["chat"]["pending"][number]] };
+      expect(buildEntries([], [active], DEFAULT_WORKSPACE_META)[0].status).toBe("pending");
+    }
+    expect(buildEntries([], [tab("idle")], DEFAULT_WORKSPACE_META)[0].status).toBe("live");
+    expect(buildEntries([], [tab("stopped", { live: false })], DEFAULT_WORKSPACE_META)[0].status).toBe("idle");
+  });
+
+  it("keeps the busy tab associated with a session regardless of duplicate-tab order or history availability", () => {
+    const idle = tab("idle", { live: false, updatedAt: 100 });
+    const busyTabs = [
+      tab("running", {}, { status: "running" }),
+      tab("starting", {}, { status: "starting" }),
+      tab("preparing", { startingPrompt: "Send message" }),
+      tab("injected", { injectedPrompts: ["Follow up"] }),
+      tab("pending", {}, { pending: [{ requestId: "permission" } as TabState["chat"]["pending"][number]] }),
+    ];
+    for (const busy of busyTabs) {
+      for (const tabs of [[busy, idle], [idle, busy]]) {
+        for (const sessions of [[], [makeSummary("kimi-session", busy.cwd, 1, "kimi")]]) {
+          const entries = buildEntries(sessions, tabs, DEFAULT_WORKSPACE_META);
+          expect(entries).toHaveLength(1);
+          expect(entries[0]).toMatchObject({ tabId: busy.id, status: busy.id === "pending" ? "pending" : "running" });
+        }
+      }
+    }
+    const pending = busyTabs.at(-1)!;
+    for (const tabs of [[busyTabs[0], pending], [pending, busyTabs[0]]]) {
+      expect(buildEntries([], tabs, DEFAULT_WORKSPACE_META)[0]).toMatchObject({ tabId: "pending", status: "pending" });
+    }
+  });
+
+  it("matches native session IDs within their harness and retains an unlisted harness's tab", () => {
+    const kimi = tab("kimi", {}, { status: "running" });
+    const pi = tab("pi", { harness: "pi" });
+    const summary = makeSummary("kimi-session", kimi.cwd, 1, "kimi");
+    for (const sessions of [[summary], [summary, { ...summary, harness: "pi" as const }]]) {
+      const entries = buildEntries(sessions, [kimi, pi], DEFAULT_WORKSPACE_META);
+      expect(entries).toHaveLength(2);
+      expect(entries.find((entry) => entry.harness === "kimi")).toMatchObject({ tabId: "kimi", status: "running" });
+      expect(entries.find((entry) => entry.harness === "pi")).toMatchObject({ tabId: "pi", status: "live" });
+    }
+  });
+
+  it("uses current activity for an undated running session while leaving idle history undated", () => {
+    const active = tab("active", {}, { status: "running" });
+    const summary = makeSummary("kimi-session", active.cwd, 0, "kimi");
+    expect(buildEntries([summary], [active], DEFAULT_WORKSPACE_META)[0].time).toBe(20);
+    expect(buildEntries([summary], [tab("idle")], DEFAULT_WORKSPACE_META)[0].time).toBe(0);
   });
 });
 

@@ -321,7 +321,13 @@ function contentUpdate(
   }
   const content = object(update.content);
   if (kind === "user_message_chunk") {
-    if (!replay || content.type !== "text" || typeof content.text !== "string") return { items, seq };
+    if (!replay) return { items, seq };
+    const text = content.type === "text" && typeof content.text === "string" ? content.text : undefined;
+    const image = content.type === "image" && typeof content.mimeType === "string" &&
+      /^image\/[a-z0-9.+-]+$/i.test(content.mimeType) && typeof content.data === "string" && content.data.length > 0
+      ? { mediaType: content.mimeType, data: content.data }
+      : undefined;
+    if (text === undefined && !image) return { items, seq };
     const closed = closeStreamingText(closeThinking(items, now, replay, mutable), undefined, mutable);
     const next = mutable || closed !== items ? closed : closed.slice();
     const last = next.at(-1);
@@ -329,11 +335,14 @@ function contentUpdate(
     const separateMessage = typeof inlineReply === "boolean";
     const inline = inlineReply === true;
     if (last?.kind === "user" && !separateMessage && !last.inlineReply) {
-      if (mutable) last.text += content.text;
-      else next[next.length - 1] = { ...last, text: last.text + content.text };
+      const images = image ? [...last.images, { ...image, id: `hist-${last.id}-${last.images.length}` }] : last.images;
+      if (mutable) {
+        last.text += text ?? "";
+        last.images = images;
+      } else next[next.length - 1] = { ...last, text: last.text + (text ?? ""), images };
     } else {
       const id = `i${++seq}`;
-      next.push({ kind: "user", id, text: content.text, images: [], ...(inline ? { inlineReply: true } : {}) });
+      next.push({ kind: "user", id, text: text ?? "", images: image ? [{ ...image, id: `hist-${id}-0` }] : [], ...(inline ? { inlineReply: true } : {}) });
     }
     setItemsMeta(next, EMPTY_INDICES, EMPTY_INDICES);
     return { items: next, seq };
@@ -1300,7 +1309,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const interrupted = event.stopReason === "cancelled";
       const subagents = interrupted ? settleRunningSubagents(state.subagents, "interrupted", now) : state.subagents;
       let next = append({ ...state,
-        items: interrupted ? settle(state.items, "interrupted", now, false, state.shellTasks) : closeStreamingText(closeThinking(state.items, now)),
+        items: settle(state.items, interrupted ? "interrupted" : "error", now, false, state.shellTasks),
         shellTasks: state.shellTasks.filter((task) => task.backgrounded),
         ...(subagents !== state.subagents ? { subagents } : {}),
         pending: [], status: "idle", interruptRequested: false,
