@@ -3750,6 +3750,7 @@ export function createMockBridge(scenario: string): Bridge {
       guardEnabled = saved === null ? initialMode : saved === "true";
       return guardEnabled;
     },
+    waitForScheduleMinute: () => new Promise(resolve => setTimeout(resolve, 60_000 - Date.now() % 60_000)),
     setClaudeGuardEnabled: async (enabled) => {
       if (enabled === guardEnabled) return;
       if ([...running.values()].some((state) => !state.stopped)) {

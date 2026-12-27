@@ -76,6 +76,7 @@ export function UnifiedModelEffortPill({
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (isImeComposing(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         if (showModels && hasEffort) {
           setChoosingModel(false);

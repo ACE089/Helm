@@ -2,7 +2,7 @@ import { useApp } from "../app-store";
 import { useAutomations } from "../automations-store";
 import { groupOf } from "../tasks";
 import { msg } from "../locale";
-import { IconAutomation, IconTasks, IconUsage } from "./Icons";
+import { IconAutomation, IconClock, IconTasks, IconUsage } from "./Icons";
 
 function entryClass(rail: boolean): string {
   return rail
@@ -62,6 +62,18 @@ export function TaskEntry({ rail = false }: { rail?: boolean }) {
           )}
         </>
       )}
+    </button>
+  );
+}
+
+export function ScheduleEntry({ rail = false }: { rail?: boolean }) {
+  const open = useApp(s => s.tasksOpen && s.globalPage === "schedules");
+  const label = msg("定时消息");
+  return (
+    <button type="button" title={label} aria-label={label} aria-pressed={open}
+      onClick={() => useApp.getState().showSchedules()} className={entryClass(rail)}>
+      <IconClock size={rail ? 16 : 15} />
+      {!rail && <span className="flex-1 truncate text-left">{label}</span>}
     </button>
   );
 }

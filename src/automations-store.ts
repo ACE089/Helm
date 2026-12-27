@@ -13,7 +13,6 @@ import { notifyAutomationRun } from "./task-notifications";
 
 const ORDER_STORAGE_KEY = "helm.automations.order";
 const PARAMS_STORAGE_KEY = "helm.automations.params";
-const SKILL_BANNER_DISMISSED_KEY = "helm.automations.skill-banner-dismissed";
 const HIGHLIGHT_DURATION_MS = 6000;
 
 export const AUTOMATION_SKILL_HOSTS: readonly { id: SkillTargetHost; label: string }[] = [
@@ -93,14 +92,6 @@ function writeJsonStorage(key: string, value: unknown): void {
     globalThis.localStorage?.setItem(key, JSON.stringify(value));
   } catch {
     // Ignore storage write errors.
-  }
-}
-
-function readBannerDismissed(): boolean {
-  try {
-    return globalThis.localStorage?.getItem(SKILL_BANNER_DISMISSED_KEY) === "1";
-  } catch {
-    return false;
   }
 }
 
@@ -211,7 +202,6 @@ export interface AutomationsState {
   groupOrder: GroupOrderMap;
   savedParams: StoredParamValues;
   skillStatuses: Partial<Record<SkillTargetHost, SkillInstallation>>;
-  skillBannerDismissed: boolean;
   projectTargetsByCwd: Record<string, AutomationProjectTarget[]>;
 
   refresh: (opts?: { highlightNew?: boolean }) => Promise<Automation[]>;
@@ -223,7 +213,6 @@ export interface AutomationsState {
   loadRuns: (automationId: string) => Promise<AutomationRun[]>;
   setParamValue: (automationId: string, key: string, value: string) => void;
   setGroupOrder: (groupKey: string, orderedIds: string[]) => void;
-  dismissSkillBanner: () => void;
   save: (input: AutomationSaveInput) => Promise<Automation>;
   remove: (id: string) => Promise<void>;
   trust: (id: string) => Promise<Automation>;
@@ -244,7 +233,6 @@ export const useAutomations = create<AutomationsState>((set, get) => ({
   groupOrder: readJsonStorage<GroupOrderMap>(ORDER_STORAGE_KEY, {}),
   savedParams: readJsonStorage<StoredParamValues>(PARAMS_STORAGE_KEY, {}),
   skillStatuses: {},
-  skillBannerDismissed: readBannerDismissed(),
   projectTargetsByCwd: {},
 
   refresh: async (opts) => {
@@ -421,15 +409,6 @@ export const useAutomations = create<AutomationsState>((set, get) => ({
       writeJsonStorage(ORDER_STORAGE_KEY, next);
       return { groupOrder: next };
     });
-  },
-
-  dismissSkillBanner: () => {
-    try {
-      globalThis.localStorage?.setItem(SKILL_BANNER_DISMISSED_KEY, "1");
-    } catch {
-      // ignore
-    }
-    set({ skillBannerDismissed: true });
   },
 
   save: async (input) => {

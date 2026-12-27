@@ -4,6 +4,8 @@ import { applyTypography } from "./typography";
 import { applyTheme } from "./settings";
 import { bindFileDrag } from "./ui/file-drag";
 import { TaskCenter } from "./ui/TaskCenter";
+import { SchedulesPage } from "./ui/SchedulesPage";
+import { installSchedules } from "./scheduled-messages";
 import { UsageDashboard } from "./ui/UsageDashboard";
 import { AutomationsPage } from "./ui/AutomationsPage";
 import { installAutomationListeners } from "./automations-store";
@@ -149,6 +151,10 @@ export default function App() {
   }, [boot]);
 
   useEffect(() => bindPersistenceFlushListeners(), []);
+
+  useEffect(() => {
+    if (booted) return installSchedules();
+  }, [booted]);
 
   useEffect(() => {
     if (!booted) return;
@@ -387,6 +393,11 @@ export default function App() {
           <RetainedView visible={tasksOpen && globalPage === "tasks"}>
             <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
               <TaskCenter />
+            </div>
+          </RetainedView>
+          <RetainedView visible={tasksOpen && globalPage === "schedules"}>
+            <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
+              <SchedulesPage />
             </div>
           </RetainedView>
           <RetainedView visible={tasksOpen && globalPage === "usage"}>

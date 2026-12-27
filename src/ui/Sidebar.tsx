@@ -1,5 +1,5 @@
 import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
-import { AutomationEntry, TaskEntry, UsageEntry } from "./TaskEntry";
+import { AutomationEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 import {
   useEffect,
   useLayoutEffect,
@@ -1527,6 +1527,7 @@ export function Sidebar() {
         </div>
 
         <TaskEntry />
+        <ScheduleEntry />
         <UsageEntry />
         <AutomationEntry />
         {/* Seamless search row */}

@@ -16,7 +16,8 @@ import {
   saveMainDraft,
   type StorageLike,
 } from "./persistence";
-import { TASK_STORAGE } from "./tasks";
+import { loadWorkspaceMeta, saveWorkspaceMeta } from "./settings";
+import { readTasks, TASK_STORAGE } from "./tasks";
 
 const { mockBridge } = vi.hoisted(() => ({
   mockBridge: {
@@ -133,6 +134,7 @@ beforeEach(() => {
   mem = createMemoryLocalStorage();
   vi.stubGlobal("localStorage", mem.storage);
   vi.stubGlobal("window", {
+    location: { search: "" },
     matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
     addEventListener: () => {},
     removeEventListener: () => {},
@@ -193,6 +195,39 @@ afterEach(() => {
 });
 
 describe("persistence integration across simulated app restarts", () => {
+  it("retires stale unread reminders on restart without losing summaries or queued messages", async () => {
+    const saved = (id: string, harness = "claude") => ({
+      id, sessionId: "session-" + id, harness, cwd: "/project", title: id,
+      lastActiveAt: 100, unread: true, queuedPrompts: [],
+      task: { completed: [{ at: 100, summary: "Done", turnIndex: 0 }] },
+    });
+    saveWorkspaceMeta({ ...loadWorkspaceMeta(), archivedIds: ["session-archived", "local"] });
+    mem.storage.setItem(TASK_STORAGE, JSON.stringify([
+      saved("archived", "codex"),
+      { ...saved("local"), sessionId: undefined },
+      saved("missing"),
+      { ...saved("queued"), queuedPrompts: ["later"] },
+      saved("available"),
+    ]));
+    mockBridge.listSessions.mockRejectedValueOnce(new Error("offline")).mockResolvedValue([{
+      id: "session-available", path: "/project/available.jsonl", cwd: "/project", title: "available",
+      projectName: "project", modifiedAtMs: 100,
+    }]);
+    vi.resetModules();
+    const { useApp: restarted } = await import("./app-store");
+    await restarted.getState().boot();
+    expect(readTasks().map((t) => t.id)).toEqual(["missing", "queued", "available"]);
+    await restarted.getState().refreshSessions();
+    expect(Object.keys(restarted.getState().tabs)).toEqual(["queued", "available"]);
+    expect(readTasks()).toMatchObject([
+      { id: "queued", unread: false, queuedPrompts: ["later"] },
+      { id: "available", unread: true },
+    ]);
+    expect(Object.keys(restarted.getState().completedTasks)).toHaveLength(5);
+    expect(mockBridge.loadSession).not.toHaveBeenCalled();
+    expect(mockBridge.acpStart).not.toHaveBeenCalled();
+  });
+
   it("persists and restores main composer draft with quote, mention, file-backed image, strips clipboard image, and clears on send", async () => {
     const cwd = "/path/to/workspace";
     const sessionId = "sess-claude-1";

@@ -1,0 +1,136 @@
+import type { UiMode } from "./bridge/types";
+import { isHarnessId, type HarnessId } from "./harness";
+
+export type ScheduleRule =
+  | { frequency: "once"; at: number }
+  | { frequency: "daily"; time: string }
+  | { frequency: "weekly"; time: string; weekdays: number[] }
+  | { frequency: "monthly"; time: string; day: number };
+
+export interface ScheduleRuntime {
+  harness: HarnessId;
+  mode: UiMode;
+  model: string | null;
+  effort: string | null;
+  acpConfig: Record<string, string>;
+}
+
+export interface ScheduleInput {
+  title: string;
+  message: string;
+  cwd: string;
+  runtime: ScheduleRuntime;
+  rule: ScheduleRule;
+}
+
+export interface ScheduleRun {
+  at: number;
+  tabId: string;
+  cwd: string;
+  harness: HarnessId;
+  sessionId?: string;
+  status: "running" | "completed" | "failed" | "interrupted";
+  error?: string;
+}
+
+export interface ScheduledMessage extends ScheduleInput {
+  id: string;
+  status: "active" | "paused" | "completed";
+  // The last activation or claimed occurrence. Calculate recurring times in
+  // the current local time zone, including after a restart or clock change.
+  cursor: number;
+  runs: ScheduleRun[];
+}
+
+export const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0];
+
+export function dateInput(date: Date): string {
+  return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
+}
+
+export function timeInput(date: Date): string {
+  return [date.getHours(), date.getMinutes()].map(n => String(n).padStart(2, "0")).join(":");
+}
+
+export function localTime(date: string, time: string): number {
+  const value = new Date(`${date}T${time}:00`);
+  // Reject invalid dates and times in a spring-forward gap for one-off sends.
+  return dateInput(value) === date && timeInput(value) === time ? value.getTime() : NaN;
+}
+
+function timestamp(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 8.64e15;
+}
+
+export function validRule(rule: ScheduleRule): boolean {
+  if (!rule) return false;
+  if (rule.frequency === "once") return timestamp(rule.at);
+  if (typeof rule.time !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(rule.time)) return false;
+  switch (rule.frequency) {
+    case "daily": return true;
+    case "weekly": return Array.isArray(rule.weekdays) && rule.weekdays.length > 0 &&
+      rule.weekdays.every(day => WEEKDAYS.includes(day));
+    case "monthly": return Number.isInteger(rule.day) && rule.day >= 1 && rule.day <= 31;
+    default: return false;
+  }
+}
+
+/** First occurrence strictly after the cursor. Calendar arithmetic keeps the
+ * chosen wall time across DST and never lets a short month shift the next one. */
+export function nextOccurrence(rule: ScheduleRule, after: number): number | null {
+  if (!validRule(rule) || !timestamp(after)) return null;
+  if (rule.frequency === "once") return rule.at > after ? rule.at : null;
+  const [hour, minute] = rule.time.split(":").map(Number);
+  const now = new Date(after);
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  if (rule.frequency === "monthly") {
+    for (const m of [month, month + 1]) {
+      const day = Math.min(rule.day, new Date(year, m + 1, 0).getDate());
+      const candidate = new Date(year, m, day, hour, minute).getTime();
+      if (candidate > after) return candidate;
+    }
+  } else {
+    for (let delta = 0; delta <= 7; delta++) {
+      const candidate = new Date(year, month, now.getDate() + delta, hour, minute);
+      if (rule.frequency === "weekly" && !rule.weekdays.includes(candidate.getDay())) continue;
+      if (candidate.getTime() > after) return candidate.getTime();
+    }
+  }
+  return null;
+}
+
+export function dueAt(plan: ScheduledMessage): number | null {
+  return plan.status === "active" ? nextOccurrence(plan.rule, plan.cursor) : null;
+}
+
+export function supportsScheduling(harness: unknown): harness is HarnessId {
+  // Antigravity requires a direct user action for every prompt.
+  return isHarnessId(harness) && harness !== "antigravity";
+}
+
+export function validInput(input: ScheduleInput): boolean {
+  const runtime = input?.runtime;
+  return !!runtime && supportsScheduling(runtime.harness) &&
+    ["default", "acceptEdits", "plan", "auto", "bypass"].includes(runtime.mode) &&
+    (runtime.model === null || typeof runtime.model === "string") &&
+    (runtime.effort === null || typeof runtime.effort === "string") &&
+    !!runtime.acpConfig && typeof runtime.acpConfig === "object" && !Array.isArray(runtime.acpConfig) &&
+    Object.values(runtime.acpConfig).every(value => typeof value === "string") &&
+    typeof input.title === "string" && !!input.title.trim() &&
+    typeof input.message === "string" && !!input.message.trim() &&
+    !/^\/(btw|compact|usage|fork|rewind)(\s|$)/i.test(input.message.trim()) &&
+    typeof input.cwd === "string" && input.cwd.startsWith("/") && !input.cwd.includes("\0") &&
+    validRule(input.rule);
+}
+
+export function validPlan(plan: ScheduledMessage): boolean {
+  return validInput(plan) && typeof plan.id === "string" && !!plan.id &&
+    ["active", "paused", "completed"].includes(plan.status) && timestamp(plan.cursor) &&
+    (plan.status !== "active" || dueAt(plan) !== null) &&
+    Array.isArray(plan.runs) && plan.runs.every(run =>
+      run && timestamp(run.at) && typeof run.tabId === "string" && typeof run.cwd === "string" &&
+      supportsScheduling(run.harness) && (!run.sessionId || typeof run.sessionId === "string") &&
+      (!run.error || typeof run.error === "string") &&
+      ["running", "completed", "failed", "interrupted"].includes(run.status));
+}

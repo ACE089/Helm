@@ -1,0 +1,262 @@
+{
+  "定时消息配置无效": [
+    "Invalid scheduled message configuration",
+    "スケジュールメッセージの設定が無効です",
+    "예약 메시지 설정이 올바르지 않습니다"
+  ],
+  "无法读写定时消息，已停止自动发送": [
+    "Unable to read or save scheduled messages. Automatic sending has stopped.",
+    "スケジュールメッセージを読み書きできないため、自動送信を停止しました",
+    "예약 메시지를 읽거나 저장할 수 없어 자동 전송을 중지했습니다"
+  ],
+  "发送时间已过，请重新设置时间": [
+    "The scheduled time has passed. Choose a new time.",
+    "送信時刻を過ぎています。新しい時刻を設定してください",
+    "전송 시간이 지났습니다. 새 시간을 설정하세요"
+  ],
+  "定时消息「{title}」发送失败，请查看运行历史": [
+    "Scheduled message \"{title}\" failed to send. Check run history.",
+    "スケジュールメッセージ「{title}」の送信に失敗しました。実行履歴を確認してください",
+    "예약 메시지 \"{title}\" 전송에 실패했습니다. 실행 기록을 확인하세요"
+  ],
+  "定时发送": [
+    "Schedule send",
+    "予約送信",
+    "예약 전송"
+  ],
+  "在新会话中按时发送这条消息": [
+    "Send this message on schedule in a new chat",
+    "新しいチャットで予定時刻にこのメッセージを送信します",
+    "새 대화에서 예약된 시간에 이 메시지를 보냅니다"
+  ],
+  "定时消息仅支持文本和本地文件引用": [
+    "Scheduled messages only support text and local file references",
+    "スケジュールメッセージはテキストとローカルファイル参照のみ対応しています",
+    "예약 메시지는 텍스트와 로컬 파일 참조만 지원합니다"
+  ],
+  "已添加到定时消息": [
+    "Added to scheduled messages",
+    "スケジュールメッセージに追加しました",
+    "예약 메시지에 추가되었습니다"
+  ],
+  "仅一次": [
+    "Once",
+    "1 回のみ",
+    "한 번만"
+  ],
+  "每天": [
+    "Daily",
+    "毎日",
+    "매일"
+  ],
+  "工作日": [
+    "Weekdays",
+    "平日",
+    "평일"
+  ],
+  "每月 {day} 日": [
+    "Day {day} of each month",
+    "毎月 {day} 日",
+    "매월 {day}일"
+  ],
+  "请至少选择一天": [
+    "Select at least one day",
+    "少なくとも 1 日選択してください",
+    "최소 하루 이상 선택하세요"
+  ],
+  "请选择有效的未来时间": [
+    "Choose a valid future time",
+    "有効な将来の日時を選択してください",
+    "유효한 미래 시간을 선택하세요"
+  ],
+  "此命令需要在会话中手动执行": [
+    "This command must be run manually inside a chat",
+    "このコマンドはチャット内で手動実行する必要があります",
+    "이 명령은 대화에서 직접 실행해야 합니다"
+  ],
+  "无法保存，请检查发送时间和本地存储空间": [
+    "Could not save. Check the scheduled time and local storage space.",
+    "保存できませんでした。送信時刻とローカルストレージ容量を確認してください",
+    "저장할 수 없습니다. 전송 시간과 로컬 저장 공간을 확인하세요"
+  ],
+  "每月": [
+    "Monthly",
+    "毎月",
+    "매월"
+  ],
+  "编辑定时消息": [
+    "Edit scheduled message",
+    "スケジュールメッセージを編集",
+    "예약 메시지 편집"
+  ],
+  "新建定时消息": [
+    "New scheduled message",
+    "新しいスケジュールメッセージ",
+    "새 예약 메시지"
+  ],
+  "标题": [
+    "Title",
+    "タイトル",
+    "제목"
+  ],
+  "可选，默认使用消息首行": [
+    "Optional; defaults to the first line of the message",
+    "任意。未入力の場合はメッセージの 1 行目を使用します",
+    "선택 사항(비워 두면 메시지의 첫 줄 사용)"
+  ],
+  "发送时间": [
+    "Schedule",
+    "送信スケジュール",
+    "전송 시간"
+  ],
+  "日期": [
+    "Date",
+    "日付",
+    "날짜"
+  ],
+  "每月发送日期": [
+    "Day of month",
+    "毎月の送信日",
+    "매월 전송일"
+  ],
+  "时间": [
+    "Time",
+    "時刻",
+    "시간"
+  ],
+  "当月没有这一天时，在当月最后一天发送。": [
+    "If a month has fewer days, it sends on the last day of that month.",
+    "該当する日がない月は、その月の最終日に送信されます。",
+    "해당 날짜가 없는 달에는 그 달의 마지막 날에 전송됩니다."
+  ],
+  "消息内容": [
+    "Message",
+    "メッセージ内容",
+    "메시지 내용"
+  ],
+  "例如，检查最近 24 小时的提交，列出潜在问题和修复建议。": [
+    "e.g. Check commits from the last 24 hours and list potential issues with suggested fixes.",
+    "例: 過去 24 時間のコミットを確認し、潜在的な問題と修正案をまとめてください。",
+    "예: 최근 24시간 동안의 커밋을 확인하고 잠재적인 문제와 수정 제안을 정리해 주세요."
+  ],
+  "我允许此消息每次运行时使用完全访问权限": [
+    "I allow this message to run with full access permissions each time",
+    "このメッセージの実行ごとにフルアクセス権限の使用を許可します",
+    "이 메시지가 실행될 때마다 전체 접근 권한을 사용하는 것을 허용합니다"
+  ],
+  "保存后仍保持暂停": [
+    "Will remain paused after saving",
+    "保存後も一時停止のままになります",
+    "저장 후에도 일시 중지 상태가 유지됩니다"
+  ],
+  "下次发送：{time}": [
+    "Next send: {time}",
+    "次回送信: {time}",
+    "다음 전송: {time}"
+  ],
+  "按本机时间在新会话中发送。请保持 Helm 运行，错过多次只补发一次。": [
+    "Sends in a new chat using local time. Keep Helm running; multiple missed runs catch up once.",
+    "ローカル時刻に合わせて新しいチャットで送信されます。Helm を起動したままにしてください。複数回逃しても補完送信は 1 回のみです。",
+    "로컬 시간을 기준으로 새 대화에서 전송됩니다. Helm을 실행 상태로 유지하세요. 여러 번 놓쳐도 한 번만 보충 전송됩니다."
+  ],
+  "工作日晨报": [
+    "Weekday morning briefing",
+    "平日モーニングレポート",
+    "평일 아침 브리핑"
+  ],
+  "总结上一个工作日以来的提交，按功能归类，标出需要我关注的改动。": [
+    "Summarize commits since the last workday, group by feature, and highlight changes that need my attention.",
+    "前営業日以降のコミットを機能別にまとめ、注意が必要な変更点を挙げてください。",
+    "이전 영업일 이후의 커밋을 기능별로 요약하고 주의가 필요한 변경 사항을 표시해 주세요."
+  ],
+  "每周代码审查": [
+    "Weekly code review",
+    "週次コードレビュー",
+    "주간 코드 리뷰"
+  ],
+  "审查过去一周的改动，按风险排序，列出相关文件、潜在问题和建议补充的测试。": [
+    "Review changes from the past week, rank by risk, and list relevant files, potential issues, and suggested tests.",
+    "過去 1 週間の変更をリスク順にレビューし、関連ファイル、潜在的な問題、追加すべきテストを挙げてください。",
+    "지난 일주일간의 변경 사항을 위험도순으로 검토하고 관련 파일, 잠재적 문제, 추가할 테스트를 정리해 주세요."
+  ],
+  "每月更新日志": [
+    "Monthly changelog",
+    "月次チェンジログ",
+    "월간 변경 로그"
+  ],
+  "整理上个月的提交，按新功能、改进和修复分类，起草一份面向用户的更新日志。": [
+    "Organize last month's commits into features, improvements, and fixes, and draft a user-facing changelog.",
+    "先月のコミットを新機能・改善・修正に分類し、ユーザー向けのリリースノート下書きを作成してください。",
+    "지난달 커밋을 새 기능, 개선, 수정으로 분류해 사용자용 변경 로그 초안을 작성해 주세요."
+  ],
+  "打开会话": [
+    "Open chat",
+    "チャットを開く",
+    "대화 열기"
+  ],
+  "等待发送": [
+    "Waiting to send",
+    "送信待ち",
+    "전송 대기 중"
+  ],
+  "已暂停": [
+    "Paused",
+    "一時停止中",
+    "일시 중지됨"
+  ],
+  "恢复定时发送": [
+    "Resume schedule",
+    "スケジュールを再開",
+    "예약 전송 재개"
+  ],
+  "暂停定时发送": [
+    "Pause schedule",
+    "スケジュールを一時停止",
+    "예약 전송 일시 중지"
+  ],
+  "运行历史": [
+    "Run history",
+    "実行履歴",
+    "실행 기록"
+  ],
+  "删除定时消息": [
+    "Delete scheduled message",
+    "スケジュールメッセージを削除",
+    "예약 메시지 삭제"
+  ],
+  "删除这条定时消息？已创建的会话会保留。": [
+    "Delete this scheduled message? Existing chats will be kept.",
+    "このスケジュールメッセージを削除しますか？作成済みのチャットは残ります。",
+    "이 예약 메시지를 삭제할까요? 이미 생성된 대화는 유지됩니다."
+  ],
+  "暂无运行记录": [
+    "No runs yet",
+    "実行履歴はまだありません",
+    "아직 실행 기록이 없습니다"
+  ],
+  "已开启": [
+    "Active",
+    "有効",
+    "활성"
+  ],
+  "定时消息": [
+    "Scheduled",
+    "スケジュール",
+    "예약 메시지"
+  ],
+  "搜索定时消息": [
+    "Search scheduled messages",
+    "スケジュールメッセージを検索",
+    "예약 메시지 검색"
+  ],
+  "没有匹配的定时消息": [
+    "No matching scheduled messages",
+    "一致するスケジュールメッセージがありません",
+    "일치하는 예약 메시지가 없습니다"
+  ],
+  "从示例开始": [
+    "Start from an example",
+    "サンプルから始める",
+    "예시로 시작하기"
+  ]
+}

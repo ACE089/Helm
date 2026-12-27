@@ -29,11 +29,13 @@ function SkillTarget({
   host,
   label,
   highlighted = false,
+  compact = false,
 }: {
   skill: BuiltinSkillId;
   host: SkillTargetHost;
   label: string;
   highlighted?: boolean;
+  compact?: boolean;
 }) {
   const [info, setInfo] = useState<SkillInstallation>();
   const [error, setError] = useState("");
@@ -91,11 +93,11 @@ function SkillTarget({
   return (
     <div
       className={`flex flex-wrap items-center gap-x-4 gap-y-2 py-3 ${
-        highlighted ? "-mx-2 rounded-lg bg-active/70 px-2" : ""
+        highlighted ? "-mx-2 rounded-lg bg-hover px-2" : ""
       }`}
     >
-      <div className="min-w-[min(100%,12rem)] flex-1">
-        <div className="flex flex-wrap items-center gap-2 text-ui-sm text-ink">
+      <div className="min-w-[min(100%,12rem)] flex-1" title={compact ? info?.path : undefined}>
+        <div className={`flex flex-wrap items-center gap-2 text-ink ${compact ? "text-ui" : "text-ui-sm"}`}>
           <HarnessIcon id={host} size={15} />
           <span className="font-medium">{label}</span>
           <span
@@ -108,7 +110,7 @@ function SkillTarget({
             {busy ? msg("处理中…") : info ? statusLabel(info.state) : !error && msg("检测中…")}
           </span>
         </div>
-        {info && (
+        {info && (!compact || info.state === "conflict") && (
           <div className="mt-0.5 select-text break-all font-mono text-code-sm text-subtle">
             {info.path}
           </div>
@@ -141,11 +143,9 @@ function SkillTarget({
                 ? msg("更新 {label} 技能", { label })
                 : msg("安装 {label} 技能", { label })
             }
-            className={`rounded-lg px-3 py-1.5 font-medium transition-colors disabled:opacity-50 ${
-              highlighted
-                ? "bg-accent text-accent-ink hover:opacity-90"
-                : "border border-line-default bg-canvas text-ink hover:border-line-strong hover:bg-hover"
-            }`}
+            className={compact
+              ? highlighted ? "automation-primary" : "automation-action text-blue"
+              : "rounded-lg border border-line-default bg-canvas px-3 py-1.5 font-medium text-ink transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50"}
           >
             {installed ? msg("更新") : msg("安装")}
           </button>
@@ -213,6 +213,7 @@ export function AutomationSkillCard({
   highlightHost?: SkillTargetHost | null;
   embedded?: boolean;
 }) {
+  const target = AUTOMATION_SKILL_HOSTS.find(({ id }) => id === highlightHost);
   return (
     <section
       className={
@@ -222,12 +223,16 @@ export function AutomationSkillCard({
       }
     >
       <div className={embedded ? "space-y-2 pb-3.5" : "space-y-2 py-4"}>
-        <h3 className="setting-label flex items-center gap-2 text-ink">
-          <IconTerminal size={16} className="text-muted" />
-          Helm Automation
-        </h3>
-        <p className="setting-note">
-          {msg("在对话里让 AI 帮你创建或修改自动化脚本。创建后会出现在 Helm「自动化」页，由你确认信任后点击运行，AI 不会自行执行脚本。")}
+        {!embedded && (
+          <h3 className="setting-label flex items-center gap-2 text-ink">
+            <IconTerminal size={16} className="text-muted" />
+            Helm Automation
+          </h3>
+        )}
+        <p className={embedded ? "text-ui text-ink" : "setting-note"}>
+          {target
+            ? msg("为 {host} 安装 Helm Automation 后即可继续。", { host: target.label })
+            : msg("在对话中创建和修改脚本，审阅后手动运行。")}
         </p>
         <details className="text-ui-sm text-ink">
           <summary className="cursor-pointer text-ui-xs text-muted hover:text-ink">
@@ -235,7 +240,7 @@ export function AutomationSkillCard({
           </summary>
           <div className="mt-3 space-y-2 text-ui-xs text-muted">
             <p>
-              {msg("勾选下方需要使用的运行环境并安装后，在任意会话里描述要沉淀的流程。例如：「帮我把项目的打包流程做成自动化：先运行类型检查和测试，再执行 tauri build，产物是 .app 包」。")}
+              {msg("安装 Helm Automation 后，在对话中描述脚本。新脚本会出现在「自动化」中，审阅后才能运行。")}
             </p>
             <p>
               {msg("技能只会读取项目配置并写入自动化定义文件（默认仅保存在本机应用数据目录，不污染 Git 仓库），不会提供运行接口，也不会读取历史运行输出。")}
@@ -252,6 +257,7 @@ export function AutomationSkillCard({
           skill="helm-automation"
           host={host.id}
           label={host.label}
+          compact={embedded}
           highlighted={highlightHost === host.id}
         />
       ))}

@@ -68,7 +68,10 @@ afterAll(() => {
 });
 beforeEach(() => {
   vi.clearAllMocks();
-  useApp.setState({ completedTasks: {}, tabs: { a: tab("a"), b: tab("b") }, activeTabId: "a", tasksOpen: true });
+  useApp.setState({
+    completedTasks: {}, tabs: { a: tab("a"), b: tab("b") }, activeTabId: "a", tasksOpen: true,
+    workspace: { ...state().workspace, archivedIds: [] },
+  });
 });
 it("groups each session once and sorts by the start of the turn, not streaming activity", () => {
   const a = state().tabs.a,
@@ -157,6 +160,68 @@ it("retains failed tasks until dismissed and preserves queued work", async () =>
   expect(groupOf(target())).toBe("error");
   state().ignoreTaskError("b");
   expect(groupOf(target())).toBe("queued");
+});
+it("ignores unread results without opening the session, losing queued work or muting future results", async () => {
+  emit(result);
+  await flush();
+  const completed = state().completedTasks["claude:sb"];
+  state().enqueuePrompt("later", "b");
+  expect(groupOf(target())).toBe("unread");
+  state().markTaskRead("b");
+  expect(state().tasksOpen).toBe(true);
+  expect(state().activeTabId).toBe("a");
+  expect(groupOf(target())).toBe("queued");
+  expect(readTasks().find((t) => t.id === "b")).toMatchObject({ unread: false, queuedPrompts: ["later"] });
+  expect(state().completedTasks["claude:sb"]).toBe(completed);
+  expect(mock.sendUserMessage).not.toHaveBeenCalled();
+  state().removeQueuedPrompt(0, "b");
+  expect(readTasks().some((t) => t.id === "b")).toBe(false);
+  emit(result);
+  await flush();
+  expect(groupOf(target())).toBe("unread");
+  expect(target().task?.completed).toHaveLength(1);
+});
+it("clears only archived reminders on bulk archive and does not revive them on unarchive", async () => {
+  emit(result, "a");
+  emit(result);
+  await flush();
+  state().archiveSessions(["sb"]);
+  expect(groupOf(target())).toBeUndefined();
+  expect(groupOf(state().tabs.a)).toBe("unread");
+  expect(readTasks().map((t) => t.id)).toEqual(["a"]);
+  state().toggleArchive("sb");
+  expect(target().unread).toBe(false);
+  expect(state().completedTasks["claude:sb"]).toBeDefined();
+});
+it("keeps a running session visible but does not flag its result after archiving by tab ID", async () => {
+  state().toggleArchive("b");
+  expect(groupOf(target())).toBe("running");
+  emit(result);
+  await flush();
+  expect(groupOf(target())).toBeUndefined();
+  expect(state().completedTasks["claude:sb"]).toBeDefined();
+});
+it("does not revive a reminder archived while its history was loading", async () => {
+  const history = vi.spyOn(mock, "loadSession").mockRejectedValueOnce(new Error("read failed"));
+  try {
+    const b = {
+      ...target(), live: false, unread: true, task: { restored: true },
+      chat: createChatState({ cwd: "/demo", sessionId: "sb", harness: "claude" }),
+    };
+    useApp.setState({
+      tabs: { ...state().tabs, b },
+      sessions: [{ id: "sb", path: "/demo/b.jsonl", cwd: "/demo", projectName: "demo", title: "B", harness: "claude", modifiedAtMs: 1 }],
+    });
+    state().selectTab("b");
+    state().toggleArchive("sb");
+    await flush();
+    expect(history).toHaveBeenCalledOnce();
+    expect(target().unread).toBe(false);
+    expect(readTasks().some((t) => t.id === "b")).toBe(false);
+  } finally {
+    history.mockRestore();
+    state().dismissToast();
+  }
 });
 it("stores queues and interruptions without serializing live approvals, drafts or command input", async () => {
   state().enqueuePrompt("later", "b");
@@ -414,6 +479,8 @@ it("retains archived completions and removes only the session that was deleted",
   emit(result);
   await flush();
   state().toggleArchive("sb");
+  expect(groupOf(target())).toBeUndefined();
+  expect(readTasks().some((t) => t.id === "b")).toBe(false);
   expect(state().completedTasks["claude:sb"]).toBeDefined();
   const remove = vi.spyOn(mock, "deleteSession").mockRejectedValueOnce(new Error("failed")).mockResolvedValueOnce(true);
   expect(await state().deleteArchivedSession("sb")).toBe(false);

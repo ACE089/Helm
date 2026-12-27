@@ -1,4 +1,5 @@
 import type { SessionSearchHit } from "./search/session-search";
+import { validInput, type ScheduleInput } from "./schedule";
 import type { MessageTarget } from "./search/message-target";
 import { setDirectToolStatus, restoreExternal } from "./chat/external-subagents";
 import { completedTask, loadCompleted, saveCompleted, type CompletedTask } from "./completed-tasks";
@@ -563,6 +564,7 @@ export interface AppState {
   acpDefaults: AcpDefaults;
   acpModelThoughts: AcpModelThoughts;
   plugins: PluginInfo[];
+  pluginsLoaded: boolean;
   managePlugins: (request?: PluginRequest) => Promise<void>;
   harnessStatuses: Partial<Record<HarnessId, HarnessStatus>>;
   harnessUsage: Partial<Record<HarnessId, HarnessQuota>>;
@@ -604,10 +606,11 @@ export interface AppState {
   completedTasks: Record<string, CompletedTask>;
   tasksOpen: boolean;
   taskTarget?: string;
-  globalPage: 'tasks' | 'usage' | 'automations';
+  globalPage: 'tasks' | 'usage' | 'automations' | 'schedules';
   automationTarget?: string;
   showTasks: (target?:string) => void;
   showUsage: () => void;
+  showSchedules: () => void;
   showAutomations: (target?: string) => void;
   leaveTasks: () => void;
   setTaskDraft: (tabId:string, draft:string) => void;
@@ -616,6 +619,7 @@ export interface AppState {
   removeTaskDraftImage: (tabId: string, imageId: string) => void;
   addTaskImagePaths: (tabId: string, paths: string[]) => Promise<void>;
   ignoreTaskError: (tabId:string) => void;
+  markTaskRead: (tabId: string) => void;
   continueQueue: (tabId:string) => Promise<void>;
 
   boot: () => Promise<void>;
@@ -1545,6 +1549,10 @@ function scheduleFlush() {
   }
 }
 
+function isArchived(archivedIds: string[], tabId: string, sessionId?: string) {
+  return archivedIds.includes(tabId) || (!!sessionId && archivedIds.includes(sessionId));
+}
+
 function flushEvents() {
   const batch = eventQueue;
   eventQueue = [];
@@ -1778,7 +1786,8 @@ function flushEvents() {
       const ended = cliTurnFinished || isAcpEnd;
       const stopped = ended && (turnEnd?.interrupted || tab.chat.interruptRequested);
       const unexpectedInterruption = ended && turnEnd?.interrupted && !tab.chat.interruptRequested && !tab.task?.paused;
-      const unseen = state.tasksOpen || tabId !== state.activeTabId || document.hasFocus?.() === false;
+      const unseen = ended && (state.tasksOpen || tabId !== state.activeTabId || document.hasFocus?.() === false)
+        && !isArchived(state.workspace.archivedIds, tabId, chat.sessionId);
       let task = trackTask(tab,chat,now,ended ? turnEnd : null,unseen,ended ? resolveLatestRealUserTurn(chat.items).turnIndex : 0);
       if (event.kind==="cli" && event.value.type==="system" && event.value.subtype==="api_retry") {
         task = {...task,activity:now,retry:event.value.attempt ? msg("正在重试请求 · 第 {count} 次", { count: String(event.value.attempt) }) : msg("正在重试请求")};
@@ -3069,6 +3078,7 @@ export const useApp = create<AppState>((set, get) => {
     }
     set({
       plugins,
+      pluginsLoaded: true,
       harnessStatuses: statuses,
       ...(nextUpdates !== state.harnessUpdates ? { harnessUpdates: nextUpdates } : {}),
       ...(nextResults !== state.harnessUpdateResults ? { harnessUpdateResults: nextResults } : {}),
@@ -3080,8 +3090,10 @@ export const useApp = create<AppState>((set, get) => {
     }
     if (state.booted) chooseWelcomeHarness();
   }, message => get().showToast(message, "warn"));
-  const refreshPlugins = () => void managePlugins().catch(error =>
-    get().showToast(msg("运行环境插件检测失败：") + errorText(error), "warn"));
+  const refreshPlugins = () => void managePlugins().catch(error => {
+    set({ pluginsLoaded: true });
+    get().showToast(msg("运行环境插件检测失败：") + errorText(error), "warn");
+  });
   const maybeCheckClaudeUpdateOnGuardReady = (wasReady: boolean, status: GuardStatus) => {
     if (get().guardEnabled !== true || wasReady || !status.canLaunch) return;
     const existing = get().harnessUpdates.claude;
@@ -3093,7 +3105,10 @@ export const useApp = create<AppState>((set, get) => {
     set((state) => {
       const next = updater(state.workspace);
       saveWorkspaceMeta(next);
-      return { workspace: next };
+      return {
+        workspace: next,
+        ...(next.archivedIds !== state.workspace.archivedIds && { tabs: clearArchivedUnread(state, next.archivedIds) }),
+      };
     });
   };
 
@@ -3333,6 +3348,28 @@ export const useApp = create<AppState>((set, get) => {
       chat:createChatState({cwd:saved.cwd, sessionId, harness:saved.harness}),
     },initialSettings);
   }
+
+  function clearUnreadTasks(state: AppState, matches: (tab: TabState) => boolean) {
+    let tabs = state.tabs;
+    for (const tab of Object.values(state.tabs)) {
+      if (!tab.unread || !matches(tab)) continue;
+      if (tabs === state.tabs) tabs = { ...tabs };
+      const read = { ...tab, unread: false };
+      // Drop only untouched placeholders restored solely for a reminder. Keep the
+      // original snapshot for completion history, and never close an opened tab.
+      if (tab === restoredTabs[tab.id] && tab.id !== state.activeTabId && !groupOf(read)) {
+        delete tabs[tab.id];
+      } else {
+        tabs[tab.id] = read;
+      }
+    }
+    return tabs;
+  }
+
+  function clearArchivedUnread(state: AppState, archivedIds: string[]) {
+    return clearUnreadTasks(state, (tab) => isArchived(archivedIds, tab.id, tab.chat.sessionId));
+  }
+
   for (const id of initialWorkspace.acpSideSessionIds) knownSideSessionIds.add(id);
   const initialRecentProjects = loadRecentProjects();
   const initialInitModelCache = loadInitModelCache();
@@ -3368,6 +3405,7 @@ export const useApp = create<AppState>((set, get) => {
     acpModelThoughts: loadAcpModelThoughts(),
     harnessStatuses: {},
     plugins: [],
+    pluginsLoaded: false,
     managePlugins,
     harnessUsage: loadHarnessUsage(),
     harnessUpdates: {},
@@ -3418,6 +3456,10 @@ export const useApp = create<AppState>((set, get) => {
     showUsage: () => {
       blurActiveElementOnPageSwitch();
       set({tasksOpen:true,globalPage:'usage',taskTarget:undefined,automationTarget:undefined});
+    },
+    showSchedules: () => {
+      blurActiveElementOnPageSwitch();
+      set({tasksOpen:true,globalPage:'schedules',taskTarget:undefined,automationTarget:undefined});
     },
     showAutomations: (automationTarget) => {
       blurActiveElementOnPageSwitch();
@@ -3491,6 +3533,7 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
     ignoreTaskError: id => set(s=>withTab(s,id,t=>({...t,lastError:false,task:{...t.task,error:undefined,failedAt:undefined}}))),
+    markTaskRead: (id) => set((state) => withTab(state, id, (tab) => ({ ...tab, unread: false }))),
     continueQueue: async id => {
       flushEvents();
       const tab = get().tabs[id];
@@ -3518,6 +3561,8 @@ export const useApp = create<AppState>((set, get) => {
       const savedWorkspace = loadWorkspaceState();
       suppressWorkspaceSave = true;
       try {
+        // Older task snapshots can still contain unread results for archived sessions.
+        set((state) => ({ tabs: clearArchivedUnread(state, state.workspace.archivedIds) }));
         try {
           const saved = await loadCompleted();
           const completedTasks = Object.fromEntries(saved.map(row => [row.key, row]));
@@ -3980,6 +4025,11 @@ export const useApp = create<AppState>((set, get) => {
             : "";
           return {
             sessions: [...sessions, ...state.sessions.filter((item) => isAcp(item.harness))],
+            // Only restored Claude history requires a matching local session. ACP can resume by ID.
+            tabs: clearUnreadTasks(state, (tab) =>
+              tab.harness === "claude" && !!tab.task?.restored && !tab.live && !!tab.chat.sessionId &&
+              !tab.chat.items.length && !sessions.some((session) => session.id === tab.chat.sessionId)
+            ),
             sessionsLoaded: state.sessionsLoaded.claude
               ? state.sessionsLoaded
               : { ...state.sessionsLoaded, claude: true },
@@ -5359,8 +5409,10 @@ export const useApp = create<AppState>((set, get) => {
       const target = get().tabs[tabId];
       if (!target) return;
       if (target.task?.restored) {
-        void restoreHistory(tabId).then(ok=>{
-          if (!ok && target.unread) set(s=>withTab(s,tabId,t=>({...t,unread:true})));
+        // A late read failure must not bring back a reminder that was ignored or archived.
+        void restoreHistory(tabId).then((ok) => {
+          const current = get().tabs[tabId];
+          if (ok && current?.unread && current.task?.completed === target.task?.completed) get().markTaskRead(tabId);
         });
       }
       freezeManualProjectOrder([target.cwd]);
@@ -5371,7 +5423,7 @@ export const useApp = create<AppState>((set, get) => {
         return {
           tasksOpen:false,
           activeTabId: tabId,
-          ...withTab(state, tabId, (tab) => ({ ...tab, lastActiveAt: Date.now(), unread: false })),
+          ...withTab(state, tabId, (tab) => ({ ...tab, lastActiveAt: Date.now(), unread: tab.task?.restored ? tab.unread : false })),
           ...(isAlreadyActive && isFullscreen
             ? withPanels(state, tabId, (sidePanel, rightPanel) => ({
                 sidePanel,
@@ -9506,6 +9558,45 @@ function reclaimable(state:AppState, tabId:string) {
 function canReserve(state:AppState, tabId:string) {
   return state.tabs[tabId]?.live ||
     liveTabs(state).length - reclaimable(state,tabId).length < state.settings.maxLiveProcesses;
+}
+
+export function hasScheduleSlot(): boolean {
+  const state = useApp.getState();
+  return state.booted && !state.switchingGuard && canReserve(state, "");
+}
+
+export function isScheduleRuntimePending(harness: HarnessId): boolean {
+  const state = useApp.getState();
+  if (!state.booted || state.switchingGuard) return true;
+  if (harness === "claude") {
+    if (state.guardEnabled === null) return true;
+    if (state.guardEnabled === false) return state.localClaudeBin === undefined;
+    return state.guard === null;
+  }
+  if (isPluginId(harness)) {
+    const plugin = state.plugins.find((p) => p.id === harness);
+    return plugin ? plugin.status === "checking" : !state.pluginsLoaded;
+  }
+  return state.detectingHarnesses && state.harnessStatuses[harness] === undefined;
+}
+
+// Keep the foreground tab, unsent drafts and model defaults untouched. The
+// ordinary queue path owns process startup, permissions, Review and retries.
+export async function sendScheduledMessage(tabId: string, input: ScheduleInput): Promise<void> {
+  flushEvents();
+  const state = useApp.getState();
+  const { cwd, runtime, title, message } = input;
+  if (!validInput(input) || routerPath(cwd) || state.tabs[tabId]) {
+    throw new Error(msg("定时消息配置无效"));
+  }
+  const tab = makeTab({
+    id: tabId, cwd, title, harness: runtime.harness, mode: runtime.mode,
+    model: runtime.model, effort: runtime.effort, acpConfig: { ...runtime.acpConfig },
+    modelTouched: true, effortTouched: !!runtime.effort,
+  }, state.settings);
+  if (!canLaunchTab(state, tab)) throw new Error(tabUnavailableReason(state, tab));
+  useApp.setState(s => ({ tabs: { ...s.tabs, [tabId]: tab } }));
+  await sendQueuedPrompt(tabId, message);
 }
 
 async function ensureFreshAuthBeforeSend(tabId: string): Promise<void> {

@@ -75,7 +75,6 @@ export interface AutomationDefinitionDraft {
 
 export interface AutomationTemplatePreset {
   name: string;
-  description: string;
   command: string;
   cwd?: string;
   confirm?: boolean;
@@ -572,7 +571,7 @@ export function AutomationEditDrawer({
   onClose,
 }: {
   seed: AutomationEditSeed;
-  onClose: () => void;
+  onClose: (saved?: Automation) => void;
 }) {
   const src = seed.source;
   const tpl = seed.template;
@@ -592,7 +591,7 @@ export function AutomationEditDrawer({
       ? `${src.name} (${msg("副本")})`
       : (src?.name ?? tpl?.name ?? ""),
   );
-  const [description, setDescription] = useState(() => src?.description ?? tpl?.description ?? "");
+  const [description, setDescription] = useState(() => src?.description ?? "");
   const [location, setLocation] = useState<AutomationLocation>(initialLocation);
   const [projectPath, setProjectPath] = useState<string>(initialProject);
   const [cwd, setCwd] = useState(() => src?.cwd ?? tpl?.cwd ?? ".");
@@ -846,13 +845,13 @@ export function AutomationEditDrawer({
     setSaving(true);
     setErrors({});
     try {
-      await saveAutomation({
+      const saved = await saveAutomation({
         ...(seed.mode === "edit" && src ? { id: src.id } : {}),
         location,
         ...(location !== "global" ? { projectPath: normalizePath(projectPath) } : {}),
         definition: def,
       });
-      onClose();
+      onClose(saved);
     } catch (err) {
       const message =
         err && typeof err === "object" && "message" in err
@@ -896,7 +895,7 @@ export function AutomationEditDrawer({
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose, projectMenuOpen, saving]);
 
-  const inputCls = "drawer-field w-full px-2.5 py-1.5 text-ui-sm outline-none placeholder:text-subtle";
+  const inputCls = "drawer-field min-w-0 w-full px-3 py-2 text-ui outline-none placeholder:text-subtle";
 
   const drawerNode = (
     <div
@@ -908,38 +907,37 @@ export function AutomationEditDrawer({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={seed.mode === "edit" ? msg("编辑自动化") : msg("新建自动化")}
+        aria-label={seed.mode === "edit" ? msg("编辑脚本") : msg("新建脚本")}
         onMouseDown={(e) => e.stopPropagation()}
         className="helm-drawer-panel flex h-full w-[min(560px,94vw)] flex-col text-ink outline-none"
       >
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-line px-5 py-3.5">
-          <h2 className="text-[15px] font-semibold tracking-tight text-ink">
-            {seed.mode === "edit" ? msg("编辑自动化") : msg("新建自动化")}
+        <div className="flex shrink-0 items-center justify-between border-b border-line px-6 py-3.5">
+          <h2 className="text-[16px] font-semibold tracking-tight text-ink">
+            {seed.mode === "edit" ? msg("编辑脚本") : msg("新建脚本")}
           </h2>
           <button
             type="button"
             disabled={saving}
-            onClick={onClose}
+            onClick={() => onClose()}
             aria-label={msg("关闭")}
             title={msg("关闭 (Esc)")}
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+            className="automation-icon"
           >
             <IconX size={15} />
           </button>
         </div>
 
         {/* Body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {/* Section 1: Save location & target project */}
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
           <section className="space-y-2.5">
-            <label className="block text-ui-xs font-medium text-muted">{msg("保存到")}</label>
+            <label className="block text-ui font-medium">{msg("保存到")}</label>
             <div className="seg-track grid w-full grid-cols-3 p-[3px]">
               <SelectionThumb value={location} />
               {(
                 [
-                  { id: "project-local", label: msg("本项目 · 仅本机") },
-                  { id: "project-shared", label: msg("本项目 · 随仓库共享") },
+                  { id: "project-local", label: msg("仅本机") },
+                  { id: "project-shared", label: msg("随仓库共享") },
                   { id: "global", label: msg("全局") },
                 ] as const
               ).map((opt) => {
@@ -953,7 +951,7 @@ export function AutomationEditDrawer({
                       setLocation(opt.id);
                       setProjectMenuOpen(false);
                     }}
-                    className={`rounded-[7px] px-2 py-1.5 text-center text-ui-xs transition-colors ${
+                    className={`rounded-[7px] px-2 py-1.5 text-center text-ui transition-colors ${
                       active
                         ? "seg-thumb font-medium text-ink-strong"
                         : "text-muted hover:text-ink"
@@ -975,7 +973,8 @@ export function AutomationEditDrawer({
                       aria-expanded={projectMenuOpen}
                       aria-label={msg("归属项目")}
                       onClick={() => setProjectMenuOpen((v) => !v)}
-                      className="drawer-field flex h-9 w-full items-center justify-between gap-2 px-3 text-left text-ui-sm"
+                      className="drawer-field flex h-9 w-full items-center justify-between gap-2 px-3 text-left text-ui"
+                      title={projectPath}
                     >
                       <span className="flex min-w-0 flex-1 items-center gap-2">
                         {selectedProjectOption?.isSubRepo ? (
@@ -983,12 +982,12 @@ export function AutomationEditDrawer({
                         ) : (
                           <IconFolder size={13.5} className="shrink-0 text-muted" />
                         )}
-                        <span className="shrink-0 font-medium text-ink">
+                        <span className="max-w-[70%] truncate font-medium text-ink">
                           {selectedProjectOption?.label ??
                             (projectPath.split("/").filter(Boolean).pop() || msg("请选择归属项目"))}
                         </span>
                         {projectPath && (
-                          <span className="min-w-0 truncate font-mono text-code-sm text-subtle">
+                          <span className="min-w-0 truncate font-mono text-ui-sm text-muted">
                             {projectPath}
                           </span>
                         )}
@@ -1034,7 +1033,7 @@ export function AutomationEditDrawer({
                                   )}
                                   <span className="truncate font-medium">{opt.label}</span>
                                 </span>
-                                <span className="truncate pl-5 font-mono text-code-sm text-subtle">
+                                <span className="truncate pl-5 font-mono text-ui-sm text-subtle">
                                   {opt.path}
                                 </span>
                               </span>
@@ -1057,7 +1056,7 @@ export function AutomationEditDrawer({
                     )}
                   </div>
                 ) : (
-                  <div className="drawer-group flex items-center justify-between gap-2 px-3 py-2 text-ui-xs text-muted">
+                  <div className="drawer-group flex items-center justify-between gap-2 px-3 py-2 text-ui-sm text-muted">
                     <span>{msg("尚未打开任何项目")}</span>
                     <button
                       type="button"
@@ -1070,7 +1069,7 @@ export function AutomationEditDrawer({
                   </div>
                 )}
                 {errors.projectPath && (
-                  <p className="text-ui-xs text-danger">{errors.projectPath}</p>
+                  <p className="text-ui-sm text-danger">{errors.projectPath}</p>
                 )}
               </div>
             )}
@@ -1085,10 +1084,11 @@ export function AutomationEditDrawer({
 
           {jsonMode ? (
             <section className="space-y-1.5">
-              <label className="block text-ui-xs font-medium text-muted">
+              <label htmlFor="automation-json" className="block text-ui font-medium">
                 {msg("定义 JSON（schema 1）")}
               </label>
               <textarea
+                id="automation-json"
                 value={jsonText}
                 onChange={(e) => {
                   setJsonText(e.target.value);
@@ -1098,24 +1098,24 @@ export function AutomationEditDrawer({
                 rows={18}
                 className={`${inputCls} font-mono text-code leading-[1.55]`}
               />
-              {errors.json && <p className="text-ui-xs text-danger">{errors.json}</p>}
+              {errors.json && <p className="text-ui-sm text-danger">{errors.json}</p>}
               {Object.entries(errors)
                 .filter(([k, v]) => Boolean(v) && k !== "json" && k !== "submit" && k !== "projectPath")
                 .map(([k, v]) => (
-                  <p key={k} className="text-ui-xs text-danger">
+                  <p key={k} className="text-ui-sm text-danger">
                     {v}
                   </p>
                 ))}
             </section>
           ) : (
             <>
-              {/* Section 2: Core definition */}
               <section className="space-y-3.5">
                 <div className="space-y-1.5">
-                  <label className="block text-ui-xs font-medium text-muted">{msg("名称")}</label>
+                  <label htmlFor="automation-name" className="block text-ui font-medium">{msg("名称")}</label>
                   <input
                     ref={nameInputRef}
                     type="text"
+                    id="automation-name"
                     value={name}
                     onChange={(e) => {
                       setName(e.target.value);
@@ -1124,13 +1124,14 @@ export function AutomationEditDrawer({
                     placeholder={msg("例如：打包桌面应用")}
                     className={inputCls}
                   />
-                  {errors.name && <p className="text-ui-xs text-danger">{errors.name}</p>}
+                  {errors.name && <p className="text-ui-sm text-danger">{errors.name}</p>}
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-ui-xs font-medium text-muted">{msg("说明")}</label>
+                  <label htmlFor="automation-description" className="block text-ui font-medium">{msg("说明")}</label>
                   <input
                     type="text"
+                    id="automation-description"
                     value={description}
                     onChange={(e) => {
                       setDescription(e.target.value);
@@ -1138,17 +1139,18 @@ export function AutomationEditDrawer({
                         setErrors((prev) => ({ ...prev, description: undefined }));
                       }
                     }}
-                    placeholder={msg("简要说明脚本用途（可选）")}
+                    placeholder={msg("可选")}
                     className={inputCls}
                   />
                   {errors.description && (
-                    <p className="text-ui-xs text-danger">{errors.description}</p>
+                    <p className="text-ui-sm text-danger">{errors.description}</p>
                   )}
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-ui-xs font-medium text-muted">{msg("命令")}</label>
+                  <label htmlFor="automation-command" className="block text-ui font-medium">{msg("命令")}</label>
                   <textarea
+                    id="automation-command"
                     value={command}
                     onChange={(e) => {
                       setCommand(e.target.value);
@@ -1156,50 +1158,41 @@ export function AutomationEditDrawer({
                     }}
                     spellCheck={false}
                     rows={3}
-                    placeholder="pnpm typecheck && pnpm test && pnpm tauri build"
-                    className={`${inputCls} resize-y py-2 font-mono text-code leading-[1.55]`}
+                    placeholder="pnpm test"
+                    className="drawer-field w-full resize-y px-3 py-2.5 font-mono text-code leading-relaxed outline-none placeholder:text-subtle"
                   />
-                  {errors.command && <p className="text-ui-xs text-danger">{errors.command}</p>}
+                  {errors.command && <p className="text-ui-sm text-danger">{errors.command}</p>}
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-ui-xs font-medium text-muted">{msg("工作目录")}</label>
+                  <label htmlFor="automation-cwd" className="block text-ui font-medium">{msg("工作目录")}</label>
                   <input
                     type="text"
+                    id="automation-cwd"
                     value={cwd}
                     onChange={(e) => {
                       setCwd(e.target.value);
                       if (errors.cwd) setErrors((prev) => ({ ...prev, cwd: undefined }));
                     }}
                     placeholder={location === "global" ? msg("默认用户主目录（. 或绝对路径）") : "."}
-                    className={`${inputCls} font-mono text-code-sm`}
+                    className={`${inputCls} font-mono`}
                   />
-                  {errors.cwd && <p className="text-ui-xs text-danger">{errors.cwd}</p>}
+                  {errors.cwd && <p className="text-ui-sm text-danger">{errors.cwd}</p>}
                 </div>
               </section>
 
-              {/* Section 3: Execution policy (clean unified group card) */}
-              <section className="space-y-1.5">
-                <span className="block text-ui-xs font-medium text-muted">{msg("执行策略")}</span>
-                <div className="drawer-group divide-y divide-line px-3.5">
-                  <div className="flex items-center justify-between gap-4 py-2.5">
-                    <div className="min-w-0">
-                      <div className="text-ui-sm text-ink">{msg("运行前弹窗确认")}</div>
-                      <div className="text-ui-xs text-subtle">
-                        {msg("点击运行时先核对命令与参数再启动")}
-                      </div>
-                    </div>
+              <section className="space-y-2 border-y border-line py-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    <span className="text-ui">{msg("运行前确认")}</span>
                     <DrawerSwitch
                       checked={confirm}
-                      ariaLabel={msg("运行前弹窗确认")}
+                      ariaLabel={msg("运行前确认")}
                       onToggle={() => setConfirm((v) => !v)}
                     />
                   </div>
-                  <div className="flex items-center justify-between gap-4 py-2.5">
-                    <div className="min-w-0">
-                      <div className="text-ui-sm text-ink">{msg("超时限制")}</div>
-                      <div className="text-ui-xs text-subtle">{msg("超时后自动终止进程组（1–1440 分钟）")}</div>
-                    </div>
+                  <div className="flex items-center gap-3">
+                    <span className="text-ui">{msg("超时限制")}</span>
                     <label className="drawer-field inline-flex h-8 shrink-0 items-center gap-1.5 px-2.5">
                       <input
                         type="text"
@@ -1216,362 +1209,358 @@ export function AutomationEditDrawer({
                         placeholder="60"
                         className="w-11 bg-transparent text-right font-mono text-ui-sm tabular-nums text-ink outline-none placeholder:text-subtle"
                       />
-                      <span className="text-ui-xs text-muted">{msg("分钟")}</span>
+                      <span className="text-ui-sm text-muted">{msg("分钟")}</span>
                     </label>
                   </div>
                 </div>
                 {errors.timeoutMinutes && (
-                  <p className="text-ui-xs text-danger">{errors.timeoutMinutes}</p>
+                  <p className="text-ui-sm text-danger">{errors.timeoutMinutes}</p>
                 )}
               </section>
 
-              {/* Section 4: Parameters */}
-              <section ref={paramsSectionRef} className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-ui-xs font-medium text-muted">{msg("参数")}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setParams((prev) => [
-                        ...prev,
-                        {
-                          id: nextRowId(),
-                          key: "",
-                          label: "",
-                          type: "boolean",
-                          defaultText: "",
-                          defaultBool: false,
-                          options: [],
-                          required: false,
-                        },
-                      ]);
-                      if (errors.params) setErrors((prev) => ({ ...prev, params: undefined }));
-                      scrollSectionIntoView(paramsSectionRef);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-                  >
-                    <IconPlus size={12.5} />
-                    {msg("添加参数")}
-                  </button>
-                </div>
-                {params.length > 0 && (
-                  <p className="text-ui-xs text-subtle">
+              <div className="-mx-2.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setParams((prev) => [
+                      ...prev,
+                      {
+                        id: nextRowId(),
+                        key: "",
+                        label: "",
+                        type: "boolean",
+                        defaultText: "",
+                        defaultBool: false,
+                        options: [],
+                        required: false,
+                      },
+                    ]);
+                    if (errors.params) setErrors((prev) => ({ ...prev, params: undefined }));
+                    scrollSectionIntoView(paramsSectionRef);
+                  }}
+                  className="automation-action"
+                >
+                  <IconPlus size={15} />
+                  {msg("添加参数")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEnvRows((prev) => [...prev, { id: nextRowId(), key: "", value: "" }]);
+                    if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
+                    scrollSectionIntoView(envSectionRef);
+                  }}
+                  className="automation-action"
+                >
+                  <IconPlus size={15} />
+                  {msg("添加变量")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setArtifacts((prev) => [...prev, { id: nextRowId(), path: "" }]);
+                    if (errors.artifacts) {
+                      setErrors((prev) => ({ ...prev, artifacts: undefined }));
+                    }
+                    scrollSectionIntoView(artifactsSectionRef);
+                  }}
+                  className="automation-action"
+                >
+                  <IconPlus size={15} />
+                  {msg("添加产物")}
+                </button>
+              </div>
+
+              {(params.length > 0 || errors.params) && (
+                <section ref={paramsSectionRef} className="space-y-2">
+                  <h3 className="text-ui font-medium">{msg("参数")}</h3>
+                  <p className="text-ui-sm text-muted">
                     {msg("脚本中通过环境变量 $HELM_PARAM_<变量名> 读取（开关勾选时值为 1，未勾选不设置）。")}
                   </p>
-                )}
-                {params.map((row, idx) => (
-                  <div key={row.id} className="drawer-group space-y-2.5 p-3">
-                    <div className="flex flex-wrap items-center gap-2">
+                  {params.map((row, idx) => (
+                    <div key={row.id} className="drawer-group space-y-2.5 p-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={row.key}
+                          onChange={(e) => {
+                            const upper = e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "");
+                            setParams((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, key: upper } : item)),
+                            );
+                            if (errors.params) setErrors((prev) => ({ ...prev, params: undefined }));
+                          }}
+                          placeholder="SKIP_TESTS"
+                          className={`${inputCls} min-w-[120px] flex-1 font-mono text-ui-sm`}
+                        />
+                        <input
+                          type="text"
+                          value={row.label}
+                          onChange={(e) =>
+                            setParams((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, label: e.target.value } : item,
+                              ),
+                            )
+                          }
+                          placeholder={msg("显示名称")}
+                          className={`${inputCls} min-w-[120px] flex-1`}
+                        />
+                        <div className="seg-track shrink-0 p-0.5">
+                          {(
+                            [
+                              { id: "boolean", label: msg("开关") },
+                              { id: "text", label: msg("文本") },
+                              { id: "select", label: msg("下拉") },
+                            ] as const
+                          ).map((tOpt) => (
+                            <button
+                              key={tOpt.id}
+                              type="button"
+                              aria-pressed={row.type === tOpt.id}
+                              onClick={() => {
+                                setParams((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? {
+                                          ...item,
+                                          type: tOpt.id,
+                                          options:
+                                            tOpt.id === "select" && item.options.length === 0
+                                              ? [""]
+                                              : item.options,
+                                        }
+                                      : item,
+                                  ),
+                                );
+                              }}
+                              className={`rounded-[6px] px-2 py-1 text-ui-sm transition-colors ${
+                                row.type === tOpt.id
+                                  ? "seg-thumb font-medium text-ink-strong"
+                                  : "text-muted hover:text-ink"
+                              }`}
+                            >
+                              {tOpt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setParams((prev) => prev.filter((_, i) => i !== idx));
+                            if (errors.params) setErrors((prev) => ({ ...prev, params: undefined }));
+                          }}
+                          aria-label={msg("移除参数")}
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
+                        >
+                          <IconTrash size={13.5} />
+                        </button>
+                      </div>
+
+                      {row.type === "boolean" ? (
+                        <div className="flex items-center justify-between pt-0.5">
+                          <span className="text-ui-sm text-muted">{msg("默认开启")}</span>
+                          <DrawerSwitch
+                            checked={row.defaultBool}
+                            ariaLabel={msg("默认开启")}
+                            onToggle={() =>
+                              setParams((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, defaultBool: !item.defaultBool } : item,
+                                ),
+                              )
+                            }
+                          />
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {row.type === "select" && (
+                            <div className="space-y-1.5">
+                              {row.options.map((opt, optIdx) => (
+                                <div key={optIdx} className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={opt}
+                                    onChange={(e) =>
+                                      setParams((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx
+                                            ? {
+                                                ...item,
+                                                options: item.options.map((v, j) =>
+                                                  j === optIdx ? e.target.value : v,
+                                                ),
+                                              }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    placeholder={msg("选项值（如 debug）")}
+                                    className={`${inputCls} flex-1`}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setParams((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx
+                                            ? {
+                                                ...item,
+                                                options: item.options.filter((_, j) => j !== optIdx),
+                                              }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    aria-label={msg("移除选项")}
+                                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
+                                  >
+                                    <IconX size={13} />
+                                  </button>
+                                </div>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setParams((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, options: [...item.options, ""] } : item,
+                                    ),
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+                              >
+                                <IconPlus size={12} />
+                                {msg("添加选项")}
+                              </button>
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-center gap-3">
+                            <input
+                              type="text"
+                              value={row.defaultText}
+                              onChange={(e) =>
+                                setParams((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, defaultText: e.target.value } : item,
+                                  ),
+                                )
+                              }
+                              placeholder={msg("默认值（可选）")}
+                              className={`${inputCls} flex-1`}
+                            />
+                            <div className="flex shrink-0 items-center gap-2">
+                              <span className="text-ui-sm text-muted">{msg("必填")}</span>
+                              <DrawerSwitch
+                                checked={row.required}
+                                ariaLabel={msg("必填")}
+                                onToggle={() =>
+                                  setParams((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, required: !item.required } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {errors.params && <p className="text-ui-sm text-danger">{errors.params}</p>}
+                </section>
+              )}
+
+              {(envRows.length > 0 || errors.env) && (
+                <section ref={envSectionRef} className="space-y-2">
+                  <h3 className="text-ui font-medium">{msg("环境变量（非密钥）")}</h3>
+                  {envRows.map((row, idx) => (
+                    <div key={row.id} className="flex items-center gap-2">
                       <input
                         type="text"
                         value={row.key}
                         onChange={(e) => {
-                          const upper = e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, "");
-                          setParams((prev) =>
-                            prev.map((item, i) => (i === idx ? { ...item, key: upper } : item)),
+                          setEnvRows((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, key: e.target.value } : item,
+                            ),
                           );
-                          if (errors.params) setErrors((prev) => ({ ...prev, params: undefined }));
+                          if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
                         }}
-                        placeholder="SKIP_TESTS"
-                        className={`${inputCls} min-w-[120px] flex-1 font-mono text-code-sm`}
+                        placeholder="RUST_LOG"
+                        className={`${inputCls} max-w-[40%] font-mono text-ui-sm`}
                       />
                       <input
                         type="text"
-                        value={row.label}
-                        onChange={(e) =>
-                          setParams((prev) =>
+                        value={row.value}
+                        onChange={(e) => {
+                          setEnvRows((prev) =>
                             prev.map((item, i) =>
-                              i === idx ? { ...item, label: e.target.value } : item,
+                              i === idx ? { ...item, value: e.target.value } : item,
                             ),
-                          )
-                        }
-                        placeholder={msg("显示名称")}
-                        className={`${inputCls} min-w-[120px] flex-1`}
+                          );
+                          if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
+                        }}
+                        placeholder="info"
+                        className={`${inputCls} flex-1 font-mono text-ui-sm`}
                       />
-                      <div className="seg-track shrink-0 p-0.5">
-                        {(
-                          [
-                            { id: "boolean", label: msg("开关") },
-                            { id: "text", label: msg("文本") },
-                            { id: "select", label: msg("下拉") },
-                          ] as const
-                        ).map((tOpt) => (
-                          <button
-                            key={tOpt.id}
-                            type="button"
-                            aria-pressed={row.type === tOpt.id}
-                            onClick={() => {
-                              setParams((prev) =>
-                                prev.map((item, i) =>
-                                  i === idx
-                                    ? {
-                                        ...item,
-                                        type: tOpt.id,
-                                        options:
-                                          tOpt.id === "select" && item.options.length === 0
-                                            ? [""]
-                                            : item.options,
-                                      }
-                                    : item,
-                                ),
-                              );
-                            }}
-                            className={`rounded-[6px] px-2 py-1 text-ui-xs transition-colors ${
-                              row.type === tOpt.id
-                                ? "seg-thumb font-medium text-ink-strong"
-                                : "text-muted hover:text-ink"
-                            }`}
-                          >
-                            {tOpt.label}
-                          </button>
-                        ))}
-                      </div>
                       <button
                         type="button"
                         onClick={() => {
-                          setParams((prev) => prev.filter((_, i) => i !== idx));
-                          if (errors.params) setErrors((prev) => ({ ...prev, params: undefined }));
+                          setEnvRows((prev) => prev.filter((_, i) => i !== idx));
+                          if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
                         }}
-                        aria-label={msg("移除参数")}
+                        aria-label={msg("移除环境变量")}
                         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
                       >
                         <IconTrash size={13.5} />
                       </button>
                     </div>
+                  ))}
+                  {errors.env && <p className="text-ui-sm text-danger">{errors.env}</p>}
+                </section>
+              )}
 
-                    {row.type === "boolean" ? (
-                      <div className="flex items-center justify-between pt-0.5">
-                        <span className="text-ui-xs text-muted">{msg("默认开启")}</span>
-                        <DrawerSwitch
-                          checked={row.defaultBool}
-                          ariaLabel={msg("默认开启")}
-                          onToggle={() =>
-                            setParams((prev) =>
-                              prev.map((item, i) =>
-                                i === idx ? { ...item, defaultBool: !item.defaultBool } : item,
-                              ),
-                            )
+              {(artifacts.length > 0 || errors.artifacts) && (
+                <section ref={artifactsSectionRef} className="space-y-2">
+                  <h3 className="text-ui font-medium">{msg("产物路径")}</h3>
+                  {artifacts.map((art, idx) => (
+                    <div key={art.id} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={art.path}
+                        onChange={(e) => {
+                          setArtifacts((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, path: e.target.value } : item,
+                            ),
+                          );
+                          if (errors.artifacts) {
+                            setErrors((prev) => ({ ...prev, artifacts: undefined }));
                           }
-                        />
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {row.type === "select" && (
-                          <div className="space-y-1.5">
-                            {row.options.map((opt, optIdx) => (
-                              <div key={optIdx} className="flex items-center gap-1.5">
-                                <input
-                                  type="text"
-                                  value={opt}
-                                  onChange={(e) =>
-                                    setParams((prev) =>
-                                      prev.map((item, i) =>
-                                        i === idx
-                                          ? {
-                                              ...item,
-                                              options: item.options.map((v, j) =>
-                                                j === optIdx ? e.target.value : v,
-                                              ),
-                                            }
-                                          : item,
-                                      ),
-                                    )
-                                  }
-                                  placeholder={msg("选项值（如 debug）")}
-                                  className={`${inputCls} flex-1`}
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setParams((prev) =>
-                                      prev.map((item, i) =>
-                                        i === idx
-                                          ? {
-                                              ...item,
-                                              options: item.options.filter((_, j) => j !== optIdx),
-                                            }
-                                          : item,
-                                      ),
-                                    )
-                                  }
-                                  aria-label={msg("移除选项")}
-                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
-                                >
-                                  <IconX size={13} />
-                                </button>
-                              </div>
-                            ))}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setParams((prev) =>
-                                  prev.map((item, i) =>
-                                    i === idx ? { ...item, options: [...item.options, ""] } : item,
-                                  ),
-                                )
-                              }
-                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-                            >
-                              <IconPlus size={12} />
-                              {msg("添加选项")}
-                            </button>
-                          </div>
-                        )}
-                        <div className="flex flex-wrap items-center gap-3">
-                          <input
-                            type="text"
-                            value={row.defaultText}
-                            onChange={(e) =>
-                              setParams((prev) =>
-                                prev.map((item, i) =>
-                                  i === idx ? { ...item, defaultText: e.target.value } : item,
-                                ),
-                              )
-                            }
-                            placeholder={msg("默认值（可选）")}
-                            className={`${inputCls} flex-1`}
-                          />
-                          <div className="flex shrink-0 items-center gap-2">
-                            <span className="text-ui-xs text-muted">{msg("必填")}</span>
-                            <DrawerSwitch
-                              checked={row.required}
-                              ariaLabel={msg("必填")}
-                              onToggle={() =>
-                                setParams((prev) =>
-                                  prev.map((item, i) =>
-                                    i === idx ? { ...item, required: !item.required } : item,
-                                  ),
-                                )
-                              }
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
-                {errors.params && <p className="text-ui-xs text-danger">{errors.params}</p>}
-              </section>
-
-              {/* Section 5: Non-Secret Environment Variables */}
-              <section ref={envSectionRef} className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-ui-xs font-medium text-muted">
-                    {msg("环境变量（非密钥）")}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEnvRows((prev) => [...prev, { id: nextRowId(), key: "", value: "" }]);
-                      if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
-                      scrollSectionIntoView(envSectionRef);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-                  >
-                    <IconPlus size={12.5} />
-                    {msg("添加变量")}
-                  </button>
-                </div>
-                {envRows.map((row, idx) => (
-                  <div key={row.id} className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={row.key}
-                      onChange={(e) => {
-                        setEnvRows((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, key: e.target.value } : item,
-                          ),
-                        );
-                        if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
-                      }}
-                      placeholder="RUST_LOG"
-                      className={`${inputCls} w-44 font-mono text-code-sm`}
-                    />
-                    <input
-                      type="text"
-                      value={row.value}
-                      onChange={(e) => {
-                        setEnvRows((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, value: e.target.value } : item,
-                          ),
-                        );
-                        if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
-                      }}
-                      placeholder="info"
-                      className={`${inputCls} flex-1 font-mono text-code-sm`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEnvRows((prev) => prev.filter((_, i) => i !== idx));
-                        if (errors.env) setErrors((prev) => ({ ...prev, env: undefined }));
-                      }}
-                      aria-label={msg("移除环境变量")}
-                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
-                    >
-                      <IconTrash size={13.5} />
-                    </button>
-                  </div>
-                ))}
-                {errors.env && <p className="text-ui-xs text-danger">{errors.env}</p>}
-              </section>
-
-              {/* Section 6: Artifact paths */}
-              <section ref={artifactsSectionRef} className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-ui-xs font-medium text-muted">{msg("产物路径")}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setArtifacts((prev) => [...prev, { id: nextRowId(), path: "" }]);
-                      if (errors.artifacts) {
-                        setErrors((prev) => ({ ...prev, artifacts: undefined }));
-                      }
-                      scrollSectionIntoView(artifactsSectionRef);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-                  >
-                    <IconPlus size={12.5} />
-                    {msg("添加产物")}
-                  </button>
-                </div>
-                {artifacts.map((art, idx) => (
-                  <div key={art.id} className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={art.path}
-                      onChange={(e) => {
-                        setArtifacts((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, path: e.target.value } : item,
-                          ),
-                        );
-                        if (errors.artifacts) {
-                          setErrors((prev) => ({ ...prev, artifacts: undefined }));
-                        }
-                      }}
-                      placeholder="src-tauri/target/release/bundle/macos/Helm.app"
-                      className={`${inputCls} flex-1 font-mono text-code-sm`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setArtifacts((prev) => prev.filter((_, i) => i !== idx));
-                        if (errors.artifacts) {
-                          setErrors((prev) => ({ ...prev, artifacts: undefined }));
-                        }
-                      }}
-                      aria-label={msg("移除产物路径")}
-                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
-                    >
-                      <IconTrash size={13.5} />
-                    </button>
-                  </div>
-                ))}
-                {errors.artifacts && <p className="text-ui-xs text-danger">{errors.artifacts}</p>}
-              </section>
+                        }}
+                        placeholder="dist/"
+                        className={`${inputCls} flex-1 font-mono text-ui-sm`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setArtifacts((prev) => prev.filter((_, i) => i !== idx));
+                          if (errors.artifacts) {
+                            setErrors((prev) => ({ ...prev, artifacts: undefined }));
+                          }
+                        }}
+                        aria-label={msg("移除产物路径")}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
+                      >
+                        <IconTrash size={13.5} />
+                      </button>
+                    </div>
+                  ))}
+                  {errors.artifacts && <p className="text-ui-sm text-danger">{errors.artifacts}</p>}
+                </section>
+              )}
             </>
           )}
 
@@ -1586,20 +1575,20 @@ export function AutomationEditDrawer({
         </div>
 
         {/* Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-line px-5 py-3.5">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line px-6 py-3">
           <button
             type="button"
             onClick={toggleJsonMode}
-            className="rounded-lg px-2.5 py-1.5 text-ui-xs font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+            className="automation-action -ml-2.5"
           >
             {jsonMode ? msg("切换为表单编辑") : msg("以 JSON 编辑")}
           </button>
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex items-center gap-2">
             <button
               type="button"
               disabled={saving}
-              onClick={onClose}
-              className="rounded-lg px-3 py-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+              onClick={() => onClose()}
+              className="automation-action"
             >
               {msg("取消")}
             </button>
@@ -1607,7 +1596,7 @@ export function AutomationEditDrawer({
               type="button"
               disabled={saving}
               onClick={() => void handleSave()}
-              className="rounded-lg bg-accent px-4 py-1.5 text-ui-sm font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="automation-primary min-w-20"
             >
               {saving ? msg("保存中…") : msg("保存")}
             </button>

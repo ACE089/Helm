@@ -206,6 +206,14 @@ export function IconAutomation(props: IconProps) {
   );
 }
 
+export function IconPause(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8.5 5.5v13M15.5 5.5v13" strokeWidth="3" />
+    </Svg>
+  );
+}
+
 export function IconPlay(props: IconProps) {
   return (
     <Svg {...props}>

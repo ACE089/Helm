@@ -130,6 +130,17 @@ fn spawn_auth_watcher(app: AppHandle) {
     });
 }
 
+// Hidden webviews may throttle JS timers. Keep one native wait outstanding
+// only while a schedule is enabled, realigning to wall time on every tick.
+#[tauri::command]
+async fn wait_for_schedule_minute() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let delay = 60_000 - (now.as_millis() % 60_000) as u64 + 25;
+    tokio::time::sleep(Duration::from_millis(delay)).await;
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -255,6 +266,7 @@ pub fn run() {
         });
     #[cfg(debug_assertions)]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        wait_for_schedule_minute,
         app_update::check_app_update,
         app_update::install_app_update,
         app_update::restart_after_update,
@@ -414,6 +426,7 @@ pub fn run() {
     ]);
     #[cfg(not(debug_assertions))]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        wait_for_schedule_minute,
         app_update::check_app_update,
         app_update::install_app_update,
         app_update::restart_after_update,

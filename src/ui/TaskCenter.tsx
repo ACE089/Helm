@@ -562,7 +562,7 @@ function TaskRow({
   const compact = density === "compact";
   const detailed = density === "detailed";
   const show = expanded ?? detailed;
-  const { selectTab, stop, ignoreTaskError, openFileInWorkbench } = useApp.getState();
+  const { selectTab, stop, ignoreTaskError, markTaskRead, openFileInWorkbench } = useApp.getState();
   const { task, chat } = tab;
   const busy = group === "pending" || group === "running";
   const req = chat.pending[0];
@@ -674,14 +674,14 @@ function TaskRow({
               {msg("查看会话")}
             </button>
           )}
-          {group === "error" && (
-            <button className={action} onClick={() => ignoreTaskError(tab.id)}>
-              {msg("忽略")}
-            </button>
-          )}
           {group === "unread" && (
             <button className={action} onClick={() => onReview(turn?.key)}>
               {msg("审查")}
+            </button>
+          )}
+          {(group === "error" || group === "unread") && (
+            <button className={action} onClick={() => group === "error" ? ignoreTaskError(tab.id) : markTaskRead(tab.id)}>
+              {msg("忽略")}
             </button>
           )}
           </div>

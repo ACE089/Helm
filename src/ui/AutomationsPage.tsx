@@ -34,23 +34,27 @@ import {
   type AutomationEditSeed,
   type AutomationTemplatePreset,
 } from "./AutomationEditDrawer";
+import { AutomationTemplateIcon, type AutomationTemplateKind } from "./AutomationTemplateIcon";
 import { AutomationSkillCard } from "./BuiltinSkills";
 import { writeClipboardText } from "./clipboard";
 import {
   IconAlertCircle,
   IconAlertTriangle,
   IconArrowLeft,
-  IconArrowRight,
   IconCheck,
   IconCheckCircle,
+  IconChevronRight,
+  IconClock,
   IconCompose,
   IconCopy,
+  IconFile,
   IconFolder,
   IconMoreHorizontal,
   IconPencil,
   IconPlay,
   IconPlus,
   IconSearch,
+  IconShieldQuestion,
   IconSliders,
   IconStop,
   IconTerminal,
@@ -127,6 +131,13 @@ function statusTone(status: AutomationRunStatus): string {
   }
 }
 
+function RunIcon({ status }: { status: AutomationRunStatus }) {
+  const Icon = status === "succeeded" ? IconCheckCircle
+    : status === "failed" || status === "timeout" ? IconAlertCircle
+    : IconClock;
+  return <Icon className={statusTone(status)} />;
+}
+
 function AnsiOutputView({ text }: { text: string }) {
   const spans = useMemo(() => parseAnsi(text), [text]);
   if (spans.length === 0) {
@@ -152,26 +163,144 @@ function AnsiOutputView({ text }: { text: string }) {
   );
 }
 
-function ParamSwitch({
-  checked,
-  ariaLabel,
-  onToggle,
-}: {
-  checked: boolean;
-  ariaLabel: string;
-  onToggle: () => void;
-}) {
+function CopyButton({ getText, label }: { getText: () => string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
   return (
     <button
       type="button"
-      role="switch"
-      aria-label={ariaLabel}
-      aria-checked={checked}
-      onClick={onToggle}
-      className="setting-switch focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60"
+      aria-label={copied ? msg("已复制") : label}
+      title={copied ? msg("已复制") : label}
+      onClick={async () => {
+        setCopied(await writeClipboardText(getText()));
+      }}
+      className="automation-icon size-7"
     >
-      <span aria-hidden="true" />
+      {copied ? <IconCheck className="text-ok" /> : <IconCopy />}
     </button>
+  );
+}
+
+function workingDirectory(item: Automation) {
+  const cwd = item.cwd.trim();
+  if (item.location === "global" && /^(?:\/|~(?:\/|$))/.test(cwd)) return cwd;
+  const base = item.location === "global" ? "~" : item.projectPath || ".";
+  return !cwd || cwd === "." ? base : `${base.replace(/\/$/, "")}/${cwd}`;
+}
+
+function CommandPreview({ item, onOpenFile }: { item: Automation; onOpenFile?: () => void }) {
+  const directory = workingDirectory(item);
+  const env = Object.entries(item.env ?? {});
+  return (
+    <div className="automation-console overflow-hidden">
+      <div className="flex items-center gap-2 border-b border-line py-1.5 pl-4 pr-2 text-muted">
+        <IconFolder />
+        <span
+          className="min-w-0 flex-1 break-all font-mono text-ui-sm select-text"
+          title={directory}
+        >
+          <span className="sr-only">{msg("工作目录")} </span>
+          {directory}
+        </span>
+        {onOpenFile && (
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={onOpenFile}
+              title={msg("打开定义文件")}
+              aria-label={msg("打开定义文件")}
+              className="automation-icon size-7"
+            >
+              <IconFile />
+            </button>
+            <CopyButton getText={() => item.command} label={msg("复制命令")} />
+          </div>
+        )}
+      </div>
+      {env.length > 0 && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 border-b border-line px-4 py-2 font-mono text-ui-sm select-text">
+          {env.map(([key, value]) => (
+            <span key={key} className="whitespace-pre-wrap break-all">
+              <span className="text-muted">{key}=</span>{value}
+            </span>
+          ))}
+        </div>
+      )}
+      <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words px-4 py-3.5 text-code leading-relaxed select-text">
+        {item.command}
+      </pre>
+    </div>
+  );
+}
+
+function RunParameters({
+  item,
+  values,
+  onSubmit,
+}: {
+  item: Automation;
+  values: Record<string, string>;
+  onSubmit?: () => void;
+}) {
+  return (
+    <div className="divide-y divide-line">
+      {item.params.map((param) => {
+        const value = values[param.key] ?? "";
+        const variable = `$HELM_PARAM_${param.key}`;
+        const update = (next: string) => useAutomations.getState().setParamValue(item.id, param.key, next);
+        return (
+          <div key={param.key} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+            <span className="min-w-0 break-all text-ui" title={variable}>
+              {param.label}
+              {param.required && param.type !== "boolean" && <span className="ml-1 text-danger">*</span>}
+              {item.trust !== "trusted" && <span className="ml-2 font-mono text-ui-sm text-muted">{variable}</span>}
+            </span>
+            {param.type === "boolean" ? (
+              <button
+                type="button"
+                role="switch"
+                aria-label={param.label}
+                aria-checked={value === "1"}
+                onClick={() => update(value === "1" ? "" : "1")}
+                className="setting-switch"
+              >
+                <span aria-hidden="true" />
+              </button>
+            ) : param.type === "select" ? (
+              <SettingSelect
+                ariaLabel={param.label}
+                value={value}
+                options={[
+                  ...(param.required ? [{ value: "", label: msg("请选择…") }] : []),
+                  ...(param.options ?? []).map((opt) => ({ value: opt, label: opt })),
+                ]}
+                onChange={update}
+              />
+            ) : (
+              <input
+                type="text"
+                aria-label={param.label}
+                autoFocus={Boolean(onSubmit && param.required && !value)}
+                value={value}
+                onKeyDown={(e) => {
+                  if (onSubmit && !isImeComposing(e) && e.key === "Enter") {
+                    e.preventDefault();
+                    onSubmit();
+                  }
+                }}
+                onChange={(e) => update(e.target.value)}
+                placeholder={typeof param.default === "string" ? param.default : ""}
+                className="drawer-field h-8 w-[220px] max-w-full px-2.5 text-ui outline-none placeholder:text-subtle"
+              />
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -186,13 +315,12 @@ interface RunPromptState {
   trustFirst?: boolean;
 }
 
-function starterTemplates(): { id: string; preset: AutomationTemplatePreset }[] {
+function starterTemplates(): { id: AutomationTemplateKind; preset: AutomationTemplatePreset }[] {
   return [
     {
       id: "verify",
       preset: {
         name: msg("类型检查与测试"),
-        description: msg("一键运行静态类型检查与单元测试"),
         command: "pnpm typecheck && pnpm test",
         cwd: ".",
         timeoutMinutes: 20,
@@ -201,8 +329,7 @@ function starterTemplates(): { id: string; preset: AutomationTemplatePreset }[] 
     {
       id: "package",
       preset: {
-        name: msg("构建发布产物"),
-        description: msg("执行校验并构建正式发行包"),
+        name: msg("构建项目"),
         command: "pnpm typecheck && pnpm build",
         cwd: ".",
         confirm: true,
@@ -213,7 +340,6 @@ function starterTemplates(): { id: string; preset: AutomationTemplatePreset }[] 
       id: "clean",
       preset: {
         name: msg("清理构建缓存"),
-        description: msg("清理本地构建产物与临时缓存"),
         command: "rm -rf dist .vite",
         cwd: ".",
         confirm: true,
@@ -224,7 +350,7 @@ function starterTemplates(): { id: string; preset: AutomationTemplatePreset }[] 
 }
 
 export function AutomationsPage() {
-  useUiLanguage();
+  const language = useUiLanguage();
   const isPageActive = useApp((s) => s.tasksOpen && s.globalPage === "automations");
   const items = useAutomations((s) => s.items);
   const loaded = useAutomations((s) => s.loaded);
@@ -235,19 +361,16 @@ export function AutomationsPage() {
   const groupOrder = useAutomations((s) => s.groupOrder);
   const savedParams = useAutomations((s) => s.savedParams);
   const skillStatuses = useAutomations((s) => s.skillStatuses);
-  const skillBannerDismissed = useAutomations((s) => s.skillBannerDismissed);
   const projectTargetsByCwd = useAutomations((s) => s.projectTargetsByCwd);
 
   const automationTarget = useApp((s) => s.automationTarget);
   const activeTabCwd = useApp((s) => (s.activeTabId ? s.tabs[s.activeTabId]?.cwd : s.welcomeTab?.cwd));
-  const activeTabHarness = useApp((s) => (s.activeTabId ? s.tabs[s.activeTabId]?.harness : undefined));
-  const defaultHarnessPref = useApp((s) => s.settings.defaultHarness);
 
   const [scope, setScope] = useState<ScopeFilter>("all");
   const [query, setQuery] = useState("");
   const [editSeed, setEditSeed] = useState<AutomationEditSeed | null>(null);
   const [skillModalHost, setSkillModalHost] = useState<SkillTargetHost | null | "open">(null);
-  const [pendingAiCreateAfterInstall, setPendingAiCreateAfterInstall] = useState(false);
+  const installForChat = skillModalHost === "open" ? null : skillModalHost;
   const [cardMenu, setCardMenu] = useState<CardMenuState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Automation | null>(null);
   const [runPrompt, setRunPrompt] = useState<RunPromptState | null>(null);
@@ -255,8 +378,6 @@ export function AutomationsPage() {
   const [viewingRunId, setViewingRunId] = useState<string | null>(null);
   const [outputText, setOutputText] = useState("");
   const [outputTruncated, setOutputTruncated] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
-  const [copiedOut, setCopiedOut] = useState(false);
   const [cardDrag, setCardDrag] = useState<{
     groupKey: string;
     item: Automation;
@@ -278,8 +399,6 @@ export function AutomationsPage() {
   const outputScrollRef = useRef<HTMLDivElement>(null);
   const outputPinnedRef = useRef(true);
   const outputStateRef = useRef<{ runId: string | null; offset: number }>({ runId: null, offset: 0 });
-  const copyCmdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const copyOutTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Clean up transient portaled overlays if AutomationsPage goes into <Activity mode="hidden">.
   useEffect(() => {
@@ -288,19 +407,10 @@ export function AutomationsPage() {
       setRunPrompt(null);
       setDeleteTarget(null);
       setSkillModalHost(null);
-      setPendingAiCreateAfterInstall(false);
       setEditSeed(null);
       cancelDragRef.current?.();
     }
   }, [isPageActive]);
-
-  useEffect(
-    () => () => {
-      if (copyCmdTimerRef.current) clearTimeout(copyCmdTimerRef.current);
-      if (copyOutTimerRef.current) clearTimeout(copyOutTimerRef.current);
-    },
-    [],
-  );
 
   // Jump to notification / inline chat card target when requested.
   useEffect(() => {
@@ -359,10 +469,7 @@ export function AutomationsPage() {
         event.stopPropagation();
         if (runPrompt) setRunPrompt(null);
         else if (deleteTarget) setDeleteTarget(null);
-        else if (skillModalHost !== null) {
-          setSkillModalHost(null);
-          setPendingAiCreateAfterInstall(false);
-        }
+        else setSkillModalHost(null);
       }
     };
     document.addEventListener("keydown", onKey);
@@ -399,11 +506,6 @@ export function AutomationsPage() {
     [skillStatuses],
   );
 
-  const targetNewChatHarness = useMemo(() => {
-    void activeTabHarness;
-    return defaultHarnessPref === "recent" ? loadRecentHarness() : defaultHarnessPref;
-  }, [activeTabHarness, defaultHarnessPref]);
-
   const startAiCreateFlow = useCallback(async () => {
     const pref = useApp.getState().settings.defaultHarness;
     const harness = pref === "recent" ? loadRecentHarness() : pref;
@@ -411,7 +513,6 @@ export function AutomationsPage() {
       const fresh = await useAutomations.getState().refreshSkillHost(harness);
       const st = fresh?.state ?? useAutomations.getState().skillStatuses[harness]?.state;
       if (st !== "installed" && st !== "updateAvailable") {
-        setPendingAiCreateAfterInstall(true);
         setSkillModalHost(harness);
         return;
       }
@@ -424,30 +525,18 @@ export function AutomationsPage() {
     useApp.getState().newChat(cwd, msg("用 helm-automation 技能帮我创建一个自动化："));
   }, [currentWorkspaceCwd]);
 
-  const modalTargetHost =
-    skillModalHost && skillModalHost !== "open" ? skillModalHost : targetNewChatHarness;
-  const targetHarnessInstalled = isSupportedSkillHost(modalTargetHost)
-    ? skillStatuses[modalTargetHost]?.state === "installed" ||
-      skillStatuses[modalTargetHost]?.state === "updateAvailable"
-    : installedHosts.length > 0;
+  const targetHarnessInstalled = installedHosts.some((h) => h.id === installForChat);
 
-  const filteredItems = useMemo(() => {
+  const matchesFilter = useCallback((item: Automation) => {
+    if (scope === "global" && item.location !== "global") return false;
+    if (scope === "project" && (
+      item.location === "global" || !item.projectPath || !isInCurrentWorkspace(item.projectPath)
+    )) return false;
     const q = query.trim().toLowerCase();
-    return items.filter((item) => {
-      if (scope === "global" && item.location !== "global") return false;
-      if (scope === "project") {
-        if (item.location === "global" || !item.projectPath) return false;
-        if (!isInCurrentWorkspace(item.projectPath)) return false;
-      }
-      if (!q) return true;
-      return (
-        item.name.toLowerCase().includes(q) ||
-        item.description.toLowerCase().includes(q) ||
-        item.command.toLowerCase().includes(q) ||
-        item.slug.toLowerCase().includes(q)
-      );
-    });
-  }, [isInCurrentWorkspace, items, query, scope]);
+    return !q || [item.name, item.description, item.command, item.slug].some((v) => v.toLowerCase().includes(q));
+  }, [isInCurrentWorkspace, query, scope]);
+
+  const filteredItems = useMemo(() => items.filter(matchesFilter), [items, matchesFilter]);
 
   const groups = useMemo(() => {
     const globalList: Automation[] = [];
@@ -501,14 +590,6 @@ export function AutomationsPage() {
     () => resolveSelectedAutomation(filteredItems, selectedId),
     [filteredItems, selectedId],
   );
-
-  // Reset copy feedback badges when switching scripts.
-  useEffect(() => {
-    if (copyCmdTimerRef.current) clearTimeout(copyCmdTimerRef.current);
-    if (copyOutTimerRef.current) clearTimeout(copyOutTimerRef.current);
-    setCopiedCmd(false);
-    setCopiedOut(false);
-  }, [selected?.id]);
 
   // Load run history when selected automation changes.
   useEffect(() => {
@@ -714,7 +795,7 @@ export function AutomationsPage() {
   ) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || groupItems.length < 2 || query.trim()) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest("button, input, select, a")) return;
+    if (target?.closest(".sidebar-row-actions")) return;
     const sourceEl = cardRefs.current.get(item.id) ?? null;
     if (!sourceEl) return;
     cancelDragRef.current?.();
@@ -760,608 +841,385 @@ export function AutomationsPage() {
     });
   };
 
-  const isEmptyState = loaded && items.length === 0;
-  const showSkillBanner =
-    loaded && items.length > 0 && installedHosts.length === 0 && !skillBannerDismissed;
-  const templates = useMemo(() => starterTemplates(), []);
-  const selectedEnvEntries = selected ? Object.entries(selected.env ?? {}) : [];
+  const hasScripts = items.length > 0;
+  const showDetail = mobileDetailOpen && selected !== null;
+  const startScript = (template?: AutomationTemplatePreset) =>
+    setEditSeed({ mode: "create", defaultProjectPath: currentWorkspaceCwd, template });
+  const clearFilters = () => {
+    setScope("all");
+    setQuery("");
+  };
 
   return (
     <div className="@container relative flex min-h-0 flex-1 flex-col overflow-hidden text-ink">
-      {/* Top Workbench Header Bar */}
       <header
         data-tauri-drag-region
-        className="flex min-h-[48px] shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-1.5"
+        className="flex min-h-12 shrink-0 items-center gap-2 border-b border-line px-4 py-1.5"
       >
         <button
           type="button"
           onClick={() => useApp.getState().leaveTasks()}
           aria-label={msg("返回")}
           title={msg("返回会话")}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+          className={`automation-icon ${showDetail ? "@max-[720px]:hidden" : ""}`}
         >
-          <IconArrowLeft size={16} />
+          <IconArrowLeft />
         </button>
-        <h1 className="text-[15px] font-semibold tracking-tight text-ink" data-tauri-drag-region>
+        {showDetail && (
+          <button
+            type="button"
+            onClick={() => setMobileDetailOpen(false)}
+            title={msg("返回列表")}
+            aria-label={msg("返回列表")}
+            className="automation-icon @min-[720px]:hidden"
+          >
+            <IconArrowLeft />
+          </button>
+        )}
+        <h1 className="shrink-0 text-[15px] font-semibold tracking-tight" data-tauri-drag-region>
           {msg("自动化")}
         </h1>
 
-        {!isEmptyState && (
-          /* Native Sliding Segmented Scope Filter */
-          <div className="seg-track ml-2 p-0.5">
-            <SelectionThumb value={scope} />
-            {(
-              [
-                { id: "all", label: msg("全部") },
-                { id: "project", label: msg("当前项目") },
-                { id: "global", label: msg("全局") },
-              ] as const
-            ).map((tab) => {
-              const active = scope === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setScope(tab.id)}
-                  className={`rounded-[6px] px-2.5 py-1 text-ui-xs transition-colors ${
-                    active
-                      ? "seg-thumb font-medium text-ink-strong"
-                      : "text-muted hover:text-ink"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="ml-auto flex items-center gap-1.5">
-          {!isEmptyState && (
-            /* Search Input */
-            <label className="settings-search flex h-8 w-48 items-center gap-1.5 rounded-lg px-2.5">
-              <IconSearch size={13.5} className="shrink-0 text-subtle" />
-              <input
-                type="text"
-                autoCorrect="off"
-                autoCapitalize="off"
-                spellCheck={false}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={msg("搜索名称、命令…")}
-                className="min-w-0 flex-1 bg-transparent text-ui-xs text-ink outline-none placeholder:text-subtle"
-              />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => setQuery("")}
-                  aria-label={msg("清除搜索")}
-                  className="flex h-4 w-4 items-center justify-center rounded text-muted transition-colors hover:text-ink"
-                >
-                  <IconX size={11.5} />
-                </button>
-              )}
-            </label>
+        <div className="ml-auto flex items-center gap-1">
+          {hasScripts && (
+            <>
+              <button
+                type="button"
+                onClick={() => void startAiCreateFlow()}
+                aria-label={msg("在对话中创建")}
+                title={msg("在对话中创建")}
+                className="automation-action @max-[500px]:px-2"
+              >
+                <IconCompose />
+                <span className="@max-[500px]:hidden">{msg("在对话中创建")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => startScript()}
+                className="automation-action text-ink @max-[380px]:px-2"
+                aria-label={msg("新建脚本")}
+                title={msg("新建脚本")}
+              >
+                <IconPlus />
+                <span className="@max-[380px]:hidden">{msg("新建脚本")}</span>
+              </button>
+              <span className="mx-1 h-4 w-px bg-line" />
+            </>
           )}
-
-          {/* Skill Configuration Button (quiet borderless tool button) */}
           <button
             type="button"
-            onClick={() => {
-              setPendingAiCreateAfterInstall(false);
-              setSkillModalHost("open");
-            }}
+            onClick={() => setSkillModalHost("open")}
             title={
               installedHosts.length > 0
                 ? msg("AI 技能：已安装到 {hosts}", {
                     hosts: installedHosts.map((h) => h.label).join(", "),
                   })
-                : msg("AI 技能：未安装（点击配置）")
+                : msg("管理对话技能")
             }
             aria-label={msg("管理对话技能")}
-            className="relative inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+            className="automation-icon"
           >
-            <IconSliders size={14} />
-            {installedHosts.length > 0 && (
-              <span
-                aria-hidden="true"
-                className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-ok"
-              />
-            )}
+            <IconSliders size={17} />
           </button>
-
-          {!isEmptyState && (
-            <>
-              {/* Quiet Secondary Chat-Create Action */}
-              <button
-                type="button"
-                onClick={() => void startAiCreateFlow()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-ui-xs font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
-              >
-                <IconCompose size={13.5} />
-                <span>{msg("在对话中生成")}</span>
-              </button>
-
-              {/* Direct Single-Click Primary Create Button */}
-              <button
-                type="button"
-                onClick={() =>
-                  setEditSeed({ mode: "create", defaultProjectPath: currentWorkspaceCwd })
-                }
-                className="inline-flex h-8 items-center gap-1 rounded-lg bg-accent px-3 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-90"
-              >
-                <IconPlus size={13.5} />
-                <span>{msg("新建脚本")}</span>
-              </button>
-            </>
-          )}
         </div>
       </header>
 
-      {/* First-Time Empty State — Calm Editorial Workbench */}
-      {isEmptyState ? (
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-10">
-          <div className="mx-auto flex max-w-[660px] flex-col">
-            <div className="flex flex-col items-start">
-              <div className="mb-3.5 flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-surface-2 text-muted">
-                <IconTerminal size={18} />
-              </div>
-              <h2 className="text-[16px] font-semibold tracking-tight text-ink">
-                {msg("还没有自动化脚本")}
-              </h2>
-              <p className="mt-1 max-w-lg text-ui-sm leading-relaxed text-muted">
-                {msg("把打包、发布、检查这类重复操作存成脚本，以后点一下就能运行。")}
-              </p>
-              <div className="mt-4 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEditSeed({ mode: "create", defaultProjectPath: currentWorkspaceCwd })
-                  }
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 text-ui-sm font-medium text-accent-ink transition-opacity hover:opacity-90"
-                >
-                  <IconPlus size={13.5} />
-                  {msg("新建脚本")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void startAiCreateFlow()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-default bg-surface-2 px-3.5 text-ui-sm font-medium text-ink transition-colors hover:border-line-strong hover:bg-hover"
-                >
-                  <IconCompose size={13.5} className="text-muted" />
-                  {msg("在对话中生成")}
-                </button>
-              </div>
-            </div>
-
-            {/* Quick Starter Templates */}
-            <div className="mt-8 space-y-2.5">
-              <div className="text-ui-xs font-medium text-muted">{msg("常用模板")}</div>
-              <div className="grid grid-cols-3 gap-2.5 @max-[640px]:grid-cols-1">
-                {templates.map(({ id, preset }) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() =>
-                      setEditSeed({
-                        mode: "create",
-                        defaultProjectPath: currentWorkspaceCwd,
-                        template: preset,
-                      })
-                    }
-                    className="automation-panel-card group flex flex-col justify-between p-3.5 text-left transition-colors hover:border-line-strong hover:bg-hover/55"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-ui-sm font-medium text-ink">{preset.name}</span>
-                        <IconArrowRight
-                          size={13}
-                          className="shrink-0 text-subtle opacity-0 transition-all group-hover:translate-x-0.5 group-hover:text-ink group-hover:opacity-100"
-                        />
-                      </div>
-                      <p className="mt-1 line-clamp-2 text-ui-xs leading-relaxed text-muted">
-                        {preset.description}
-                      </p>
-                    </div>
-                    <div className="mt-3 truncate rounded-md bg-code-block px-2 py-1 font-mono text-code-sm text-muted">
-                      $ {preset.command}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Quiet Compact Skill Status Bar (replaces the noisy 6-row installer wall) */}
-            <div className="automation-panel-card mt-5 flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <span
-                  aria-hidden="true"
-                  className={`h-2 w-2 shrink-0 rounded-full ${
-                    installedHosts.length > 0 ? "bg-ok" : "bg-subtle/60"
-                  }`}
-                />
-                <div className="min-w-0">
-                  <div className="truncate text-ui-xs font-medium text-ink">
-                    {installedHosts.length > 0
-                      ? msg("AI 技能：已安装到 {hosts}", {
-                          hosts: installedHosts.map((h) => h.label).join(", "),
-                        })
-                      : msg("对话创建技能尚未安装")}
-                  </div>
-                  <div className="truncate text-ui-xs text-muted">
-                    {msg("安装后可在任意会话中描述流程并保存为脚本，由你审阅确认后再运行。")}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setPendingAiCreateAfterInstall(false);
-                  setSkillModalHost("open");
-                }}
-                className="shrink-0 rounded-lg border border-line-default bg-canvas px-3 py-1 text-ui-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-hover"
-              >
-                {installedHosts.length > 0 ? msg("管理技能") : msg("配置技能")}
+      {!loaded ? (
+        <div className="flex-1" aria-busy="true" />
+      ) : !hasScripts ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-10">
+          <div className="my-auto w-full max-w-[588px] self-center pb-[min(10vh,96px)]">
+            <h2 className="mb-5 text-[22px] font-semibold tracking-tight">{msg("新建脚本")}</h2>
+            <div className="grid grid-cols-2 gap-3 @max-[460px]:grid-cols-1">
+              <button type="button" onClick={() => startScript()} className="automation-start">
+                <IconPlus size={19} className="text-blue" />
+                {msg("空白脚本")}
               </button>
+              <button type="button" onClick={() => void startAiCreateFlow()} className="automation-start">
+                <IconCompose size={18} className="text-muted" />
+                {msg("在对话中创建")}
+              </button>
+            </div>
+
+            <h3 className="mb-2.5 mt-8 text-ui font-medium text-muted">{msg("常用模板")}</h3>
+            <div className="automation-templates">
+              {starterTemplates().map(({ id, preset }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => startScript(preset)}
+                  className="group flex w-full items-center gap-3 px-4 py-3.5 text-left transition-colors hover:bg-hover"
+                >
+                  <AutomationTemplateIcon kind={id} />
+                  <span className="flex min-w-0 flex-1 items-center justify-between gap-4 @max-[540px]:flex-col @max-[540px]:items-start @max-[540px]:gap-1">
+                    <span className="text-[14px] font-medium">{preset.name}</span>
+                    <code className="break-words text-ui-sm text-muted">{preset.command}</code>
+                  </span>
+                  <IconChevronRight size={15} className="text-subtle group-hover:text-ink" />
+                </button>
+              ))}
             </div>
           </div>
         </div>
       ) : (
-        /* Split Master-Detail Workbench Body */
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          {/* Left Script List */}
           <aside
-            ref={leftListRef}
-            className="flex w-[300px] shrink-0 flex-col overflow-y-auto border-r border-line px-2.5 py-3 @max-[720px]:w-full @max-[720px]:border-r-0"
+            className={`flex w-[clamp(256px,24cqw,300px)] shrink-0 flex-col gap-4 border-r border-line pt-4 @max-[720px]:w-full @max-[720px]:border-r-0 ${
+              showDetail ? "@max-[720px]:hidden" : ""
+            }`}
           >
-            {showSkillBanner && (
-              <div className="automation-panel-card mb-3 flex items-center gap-2 px-3 py-2 text-ui-xs">
-                <IconTerminal size={13.5} className="shrink-0 text-muted" />
-                <span className="min-w-0 flex-1 truncate text-muted">
-                  {msg("支持在对话中生成脚本")}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPendingAiCreateAfterInstall(false);
-                    setSkillModalHost("open");
-                  }}
-                  className="shrink-0 font-medium text-ink underline-offset-2 hover:underline"
-                >
-                  {msg("配置")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => useAutomations.getState().dismissSkillBanner()}
-                  aria-label={msg("关闭提示")}
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink"
-                >
-                  <IconX size={11.5} />
-                </button>
-              </div>
-            )}
-
-            {groups.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center px-4 py-12 text-center">
-                <p className="text-ui-sm text-muted">{msg("没有匹配的自动化脚本")}</p>
-                {(scope !== "all" || query.trim()) && (
+            <div className="space-y-2.5 px-3">
+              <div className="settings-search flex h-8 items-center gap-2 rounded-lg px-2.5">
+                <IconSearch size={15} className="text-muted" />
+                <input
+                  type="text"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  aria-label={msg("搜索脚本")}
+                  placeholder={msg("搜索脚本")}
+                  className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-muted"
+                />
+                {query && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setScope("all");
-                      setQuery("");
-                    }}
-                    className="mt-2 rounded-lg px-2.5 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
+                    onClick={() => setQuery("")}
+                    aria-label={msg("清除搜索")}
+                    className="flex h-5 w-5 items-center justify-center rounded text-muted hover:text-ink"
                   >
-                    {msg("查看全部脚本")}
+                    <IconX size={13} />
                   </button>
                 )}
               </div>
-            ) : (
-              <div className="space-y-4">
-                {groups.map((group) => (
-                  <section key={group.key} className="space-y-1">
-                    <div className="flex items-center justify-between gap-1.5 px-2 pb-0.5 text-ui-xs font-medium text-muted">
-                      <div className="flex min-w-0 items-baseline gap-1.5">
+              <div className="seg-track flex w-full p-[3px]">
+                <SelectionThumb value={scope} />
+                {(
+                  [
+                    { id: "all", label: msg("全部") },
+                    { id: "project", label: msg("当前项目") },
+                    { id: "global", label: msg("全局") },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-pressed={scope === tab.id}
+                    onClick={() => setScope(tab.id)}
+                    className={`grow rounded-md px-1.5 py-1 text-ui-sm transition-colors ${
+                      scope === tab.id ? "seg-thumb font-medium text-ink-strong" : "text-muted hover:text-ink"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div ref={leftListRef} className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4">
+              {groups.length === 0 ? (
+                <div className="px-3 py-10 text-center text-ui text-muted">
+                  <p>{msg("没有匹配的自动化脚本")}</p>
+                  <button type="button" onClick={clearFilters} className="automation-action mt-2">
+                    {msg("查看全部脚本")}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {groups.map((group) => (
+                    <section key={group.key}>
+                      <h2 className="mb-1 flex items-baseline gap-1.5 px-2.5 text-ui-sm font-medium text-muted">
                         <span className="truncate">{group.title}</span>
-                        {group.subtitle && (
-                          <span className="truncate text-[11px] font-normal text-subtle">
-                            {group.subtitle}
-                          </span>
-                        )}
-                      </div>
-                      <span className="shrink-0 tabular-nums text-[11px] font-normal text-subtle">
-                        {group.items.length}
-                      </span>
-                    </div>
-
-                    <div className="space-y-1">
+                        {group.subtitle && <span className="truncate font-normal">{group.subtitle}</span>}
+                      </h2>
                       {(cardDrag?.groupKey === group.key
                         ? applyPreviewOrder(group.items, cardDrag.from, cardDrag.to)
                         : group.items
                       ).map((item, idx) => {
-                        const isSelected = selected?.id === item.id;
                         const live = liveRuns[item.id];
                         const last = live ?? item.lastRun;
-                        const highlighted = Boolean(highlightedIds[item.id]);
-                        const isBeingDragged = cardDrag?.item.id === item.id;
+                        const needsReview = item.trust !== "trusted";
+                        const openDetail = () => {
+                          useAutomations.getState().select(item.id);
+                          setMobileDetailOpen(true);
+                        };
                         return (
                           <div
                             key={item.id}
                             data-automation-card={item.id}
                             data-automation-group={group.key}
-                            data-selected={isSelected || undefined}
+                            data-active={selected?.id === item.id || undefined}
+                            data-menu-open={cardMenu?.item.id === item.id || undefined}
                             ref={(el) => {
                               if (el) cardRefs.current.set(item.id, el);
                               else cardRefs.current.delete(item.id);
                             }}
                             onMouseDown={(e) => startCardDrag(e, group.key, group.items, item, idx)}
-                            onClick={(e) => {
-                              if (e.detail > 0 && didDragRef.current) {
-                                didDragRef.current = false;
-                                return;
-                              }
-                              useAutomations.getState().select(item.id);
-                              setMobileDetailOpen(true);
-                            }}
                             onContextMenu={(e) => {
                               e.preventDefault();
                               setCardMenu({ item, x: e.clientX, y: e.clientY });
                             }}
-                            className={`automation-list-item group/card relative cursor-pointer px-2.5 py-2 ${
-                              isBeingDragged
-                                ? "pointer-events-none border-dashed border-line-strong opacity-0"
-                                : highlighted
-                                  ? "ring-1 ring-ink/25 bg-active/55"
-                                  : ""
+                            className={`sidebar-row relative flex items-center gap-2 px-2.5 hover:bg-hover ${
+                              cardDrag?.item.id === item.id
+                                ? "pointer-events-none opacity-0"
+                                : highlightedIds[item.id] ? "ring-1 ring-inset ring-blue/35" : ""
                             }`}
                           >
-                            <div className="flex items-center gap-1">
-                              <span className="min-w-0 flex-1 truncate text-ui-sm font-medium text-ink">
-                                {item.name}
+                            <button
+                              type="button"
+                              aria-current={selected?.id === item.id ? "true" : undefined}
+                              title={item.error || [item.name, item.description].filter(Boolean).join("\n")}
+                              onClick={(e) => {
+                                if (e.detail > 0 && didDragRef.current) {
+                                  didDragRef.current = false;
+                                  return;
+                                }
+                                openDetail();
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-2 py-2.5 text-left text-ui after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-blue/60"
+                            >
+                              {item.error ? (
+                                <IconAlertCircle className="text-danger" />
+                              ) : live ? (
+                                <span className="flex w-4 shrink-0 justify-center"><span className="pulse-dot bg-blue" /></span>
+                              ) : needsReview ? (
+                                <IconShieldQuestion className="text-warn" />
+                              ) : last ? (
+                                <RunIcon status={last.status} />
+                              ) : (
+                                <IconTerminal className="text-muted" />
+                              )}
+                              <span className="sidebar-label truncate">{item.name}</span>
+                              <span className="sr-only">
+                                {item.error ? msg("无法读取") : needsReview ? msg("审阅") : last ? statusText(last.status) : msg("未运行")}
                               </span>
-
+                            </button>
+                            <span className="sidebar-row-meta shrink-0 text-ui-sm tabular-nums text-muted">
+                              {item.error ? (
+                                <span className="text-danger">{msg("无法读取")}</span>
+                              ) : live ? (
+                                <span className="text-blue">{formatElapsed(now - live.startedAt)}</span>
+                              ) : needsReview ? (
+                                <span className="text-warn">{msg("审阅")}</span>
+                              ) : last ? relativeTime(last.endedAt ?? last.startedAt) : null}
+                            </span>
+                            <div className="sidebar-row-actions absolute inset-y-0 right-1 flex items-center">
                               <button
                                 type="button"
                                 aria-label={msg("更多操作")}
                                 onClick={(e) => {
-                                  e.stopPropagation();
                                   const rect = e.currentTarget.getBoundingClientRect();
                                   setCardMenu({ item, x: rect.left, y: rect.bottom + 4 });
                                 }}
-                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/card:opacity-100 focus-visible:opacity-100"
+                                className="automation-icon size-6"
                               >
-                                <IconMoreHorizontal size={13.5} />
+                                <IconMoreHorizontal />
                               </button>
-
                               {item.error ? (
                                 <button
                                   type="button"
-                                  title={item.error}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openDefinitionFile(item);
-                                  }}
-                                  className="shrink-0 rounded-md px-1.5 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/10"
+                                  aria-label={msg("打开定义文件")}
+                                  onClick={() => openDefinitionFile(item)}
+                                  className="automation-icon size-6"
                                 >
-                                  {msg("无法读取")}
+                                  <IconFolder />
                                 </button>
                               ) : live ? (
                                 <button
                                   type="button"
                                   aria-label={msg("停止 {name}", { name: item.name })}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void useAutomations.getState().stop(live.runId);
-                                  }}
-                                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
+                                  onClick={() => void useAutomations.getState().stop(live.runId)}
+                                  className="automation-icon size-6 text-danger hover:bg-danger-soft hover:text-danger"
                                 >
-                                  <IconStop size={11} />
-                                  <span>{msg("停止")}</span>
+                                  <IconStop />
                                 </button>
-                              ) : item.trust !== "trusted" ? (
+                              ) : needsReview ? (
                                 <button
                                   type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    useAutomations.getState().select(item.id);
-                                    setMobileDetailOpen(true);
-                                  }}
-                                  className="shrink-0 rounded-md bg-warn-soft px-1.5 py-0.5 text-ui-xs font-medium text-warn transition-opacity hover:opacity-90"
+                                  onClick={openDetail}
+                                  aria-label={msg("审阅")}
+                                  className="automation-icon size-6"
                                 >
-                                  {msg("审阅")}
+                                  <IconChevronRight />
                                 </button>
                               ) : (
                                 <button
                                   type="button"
                                   title={msg("运行 {name}", { name: item.name })}
                                   aria-label={msg("运行 {name}", { name: item.name })}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    requestRun(item);
-                                  }}
-                                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                                  onClick={() => requestRun(item)}
+                                  className="automation-icon size-6 hover:text-blue"
                                 >
-                                  <IconPlay size={12} />
+                                  <IconPlay />
                                 </button>
-                              )}
-                            </div>
-
-                            <div className="mt-0.5 truncate font-mono text-code-sm text-muted">
-                              {item.command || item.file}
-                            </div>
-
-                            <div className="mt-1 flex items-center gap-1.5 text-ui-xs">
-                              {item.error ? (
-                                <span className="truncate text-danger" title={item.error}>
-                                  {item.error}
-                                </span>
-                              ) : live ? (
-                                <span className="inline-flex items-center gap-1.5 font-medium tabular-nums text-blue">
-                                  <span className="pulse-dot bg-blue" />
-                                  {msg("运行中")} {formatElapsed(now - live.startedAt)}
-                                </span>
-                              ) : last ? (
-                                <span className="inline-flex items-center gap-1 text-subtle">
-                                  <span className={statusTone(last.status)}>
-                                    {last.status === "succeeded"
-                                      ? "✓"
-                                      : last.status === "failed"
-                                        ? "✕"
-                                        : "•"}{" "}
-                                    {statusText(last.status)}
-                                  </span>
-                                  <span>· {relativeTime(last.endedAt ?? last.startedAt)}</span>
-                                  {last.endedAt && (
-                                    <span className="tabular-nums">
-                                      · {formatDurationShort(last.startedAt, last.endedAt)}
-                                    </span>
-                                  )}
-                                </span>
-                              ) : (
-                                <span className="text-subtle">{msg("未运行")}</span>
                               )}
                             </div>
                           </div>
                         );
                       })}
-                    </div>
-                  </section>
-                ))}
-              </div>
-            )}
+                    </section>
+                  ))}
+                </div>
+              )}
+            </div>
           </aside>
 
-          {/* Right Detail & Console Pane */}
           <section
-            className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-transparent @max-[720px]:absolute @max-[720px]:inset-0 @max-[720px]:z-20 @max-[720px]:bg-canvas ${
-              mobileDetailOpen ? "" : "@max-[720px]:hidden"
+            key={selected?.id}
+            className={`min-w-0 flex-1 overflow-y-auto px-6 py-6 @min-[960px]:px-10 @min-[960px]:py-8 ${
+              showDetail ? "" : "@max-[720px]:hidden"
             }`}
           >
-            {!selected ? (
-              <div className="flex flex-1 items-center justify-center px-6 text-center text-ui-sm text-muted">
-                {filteredItems.length === 0
-                  ? msg("没有匹配的自动化脚本")
-                  : msg("从左侧选择一个自动化脚本查看详情")}
-              </div>
-            ) : (
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5">
-                {/* Narrow-window back button */}
-                <div className="hidden @max-[720px]:block">
-                  <button
-                    type="button"
-                    onClick={() => setMobileDetailOpen(false)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
+            {selected && (
+              <div className="mx-auto max-w-[900px] space-y-6">
+                <div className="flex items-start justify-between gap-x-4 gap-y-2 @max-[425px]:flex-col">
+                  <h2
+                    className="min-w-0 flex-1 break-words text-[20px] font-semibold tracking-tight"
+                    title={selected.description || undefined}
                   >
-                    <IconArrowLeft size={13.5} />
-                    {msg("返回列表")}
-                  </button>
-                </div>
-
-                {/* Detail Header + Direct Primary Actions */}
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-[18px] font-semibold tracking-tight text-ink">
-                        {selected.name}
-                      </h2>
-                      {liveRuns[selected.id] && (
-                        <span className="inline-flex items-center gap-1.5 rounded-md bg-blue-soft px-2 py-0.5 text-ui-xs font-medium tabular-nums text-blue">
-                          <span className="pulse-dot bg-blue" />
-                          {msg("运行中")} {formatElapsed(now - liveRuns[selected.id].startedAt)}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-ui-xs text-muted">
-                      <span>
-                        {selected.location === "global"
-                          ? msg("全局")
-                          : `${selected.projectPath?.split("/").filter(Boolean).pop() ?? ""} · ${
-                              selected.location === "project-shared"
-                                ? msg("随仓库共享")
-                                : msg("仅本机")
-                            }`}
-                      </span>
-                      {selected.origin === "agent" && <span>· {msg("对话生成")}</span>}
-                      {selected.timeoutMinutes && (
-                        <span>· {msg("超时 {minutes} 分钟", { minutes: selected.timeoutMinutes })}</span>
-                      )}
-                      {selected.confirm && <span>· {msg("运行前弹窗确认")}</span>}
-                    </div>
-                    {selected.description && (
-                      <p className="mt-2 text-ui-sm leading-relaxed text-muted">
-                        {selected.description}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Top-Right Workbench Action Cluster */}
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {selected.error ? (
-                      <button
-                        type="button"
-                        onClick={() => openDefinitionFile(selected)}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-ui-xs font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
-                      >
-                        <IconFolder size={13.5} />
-                        {msg("打开文件")}
-                      </button>
-                    ) : (
+                    {selected.name}
+                  </h2>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {!selected.error && (
                       <button
                         type="button"
                         onClick={() => setEditSeed({ mode: "edit", source: selected })}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-ui-xs font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+                        title={msg("编辑脚本")}
+                        aria-label={msg("编辑脚本")}
+                        className="automation-icon"
                       >
-                        <IconPencil size={13.5} />
-                        {msg("编辑")}
+                        <IconPencil />
                       </button>
                     )}
                     <button
                       type="button"
                       aria-label={msg("更多操作")}
+                      title={msg("更多操作")}
                       onClick={(e) => {
                         const rect = e.currentTarget.getBoundingClientRect();
-                        setCardMenu({
-                          item: selected,
-                          x: rect.right - 192,
-                          y: rect.bottom + 6,
-                        });
+                        setCardMenu({ item: selected, x: rect.right - 192, y: rect.bottom + 6 });
                       }}
-                      className="flex h-8 w-8 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+                      className="automation-icon"
                     >
-                      <IconMoreHorizontal size={15} />
+                      <IconMoreHorizontal size={18} />
                     </button>
-
                     {liveRuns[selected.id] ? (
                       <button
                         type="button"
-                        onClick={() =>
-                          void useAutomations.getState().stop(liveRuns[selected.id].runId)
-                        }
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-danger px-3.5 text-ui-xs font-medium text-white transition-opacity hover:opacity-90"
+                        onClick={() => void useAutomations.getState().stop(liveRuns[selected.id].runId)}
+                        className="automation-action ml-1 bg-danger-soft text-danger hover:bg-danger/15 hover:text-danger"
                       >
-                        <IconStop size={12} />
+                        <IconStop size={14} />
                         {msg("停止")}
                       </button>
-                    ) : !selected.error && selected.trust !== "trusted" ? (
+                    ) : !selected.error && (
                       <button
                         type="button"
-                        onClick={() => requestRun(selected, { trustFirst: true })}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-90"
+                        onClick={() => requestRun(selected, { trustFirst: selected.trust !== "trusted" })}
+                        className="automation-primary ml-1"
                       >
-                        <IconPlay size={12} />
-                        {msg("信任并运行")}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={Boolean(selected.error)}
-                        onClick={() => requestRun(selected)}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3.5 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-45"
-                      >
-                        <IconPlay size={12} />
-                        {msg("运行")}
+                        <IconPlay size={15} />
+                        {selected.trust === "trusted" ? msg("运行") : msg("信任并运行")}
                       </button>
                     )}
                   </div>
@@ -1370,7 +1228,7 @@ export function AutomationsPage() {
                 {/* Trust Review Banner */}
                 {!selected.error && selected.trust !== "trusted" && (
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/30 bg-warn-soft/55 px-4 py-3">
-                    <div className="flex min-w-0 flex-1 items-start gap-2.5 text-ui-sm text-ink">
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5 text-ui text-ink">
                       <IconAlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
                       <div className="min-w-0">
                         <div className="font-medium">
@@ -1380,7 +1238,7 @@ export function AutomationsPage() {
                               ? msg("这个脚本由 AI 创建，运行前请确认命令")
                               : msg("这个脚本来自仓库或外部文件，运行前请确认命令")}
                         </div>
-                        <div className="mt-0.5 break-all font-mono text-code-sm text-muted">
+                        <div className="mt-0.5 break-all font-mono text-ui-sm text-muted">
                           {selected.file}
                         </div>
                       </div>
@@ -1389,7 +1247,7 @@ export function AutomationsPage() {
                       <button
                         type="button"
                         onClick={() => void useAutomations.getState().trust(selected.id)}
-                        className="rounded-lg border border-line-default bg-canvas px-3 py-1.5 text-ui-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-hover"
+                        className="automation-action bg-canvas text-ink"
                       >
                         {msg("信任")}
                       </button>
@@ -1400,12 +1258,12 @@ export function AutomationsPage() {
                 {/* Error Banner for Malformed File */}
                 {selected.error && (
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/10 px-4 py-3">
-                    <div className="flex min-w-0 flex-1 items-start gap-2.5 text-ui-sm text-danger">
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5 text-ui text-danger">
                       <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
                       <div className="min-w-0">
                         <div className="font-medium">{msg("定义文件无法读取")}</div>
-                        <div className="mt-0.5 text-ui-xs">{selected.error}</div>
-                        <div className="mt-0.5 break-all font-mono text-code-sm opacity-80">
+                        <div className="mt-0.5 break-words text-ui-sm">{selected.error}</div>
+                        <div className="mt-0.5 break-all font-mono text-ui-sm opacity-80">
                           {selected.file}
                         </div>
                       </div>
@@ -1413,221 +1271,78 @@ export function AutomationsPage() {
                     <button
                       type="button"
                       onClick={() => openDefinitionFile(selected)}
-                      className="shrink-0 rounded-lg border border-line-default bg-canvas px-3 py-1.5 text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
+                      className="automation-action bg-canvas text-ink"
                     >
                       {msg("打开文件")}
                     </button>
                   </div>
                 )}
 
-                {/* Command & Environment Inspector (always surfaces env overrides for trust review) */}
                 {selected.command && (
-                  <div className="automation-console overflow-hidden">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2 text-ui-xs text-muted">
-                      <span className="min-w-0 truncate font-mono">
-                        {msg("工作目录")}：{selected.cwd || "."}
-                        {selected.projectPath ? ` (${selected.projectPath})` : ""}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openDefinitionFile(selected)}
-                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-                        >
-                          <IconFolder size={12} />
-                          <span>{msg("定义文件")}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void writeClipboardText(selected.command);
-                            setCopiedCmd(true);
-                            if (copyCmdTimerRef.current) clearTimeout(copyCmdTimerRef.current);
-                            copyCmdTimerRef.current = setTimeout(() => setCopiedCmd(false), 1500);
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-                        >
-                          {copiedCmd ? (
-                            <IconCheck size={12} className="text-ok" />
-                          ) : (
-                            <IconCopy size={12} />
-                          )}
-                          <span>{copiedCmd ? msg("已复制") : msg("复制命令")}</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {selectedEnvEntries.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-3.5 py-2">
-                        <span className="text-[11px] font-medium text-muted">ENV</span>
-                        {selectedEnvEntries.map(([k, v]) => (
-                          <span
-                            key={k}
-                            className="rounded border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-code-sm text-ink select-text"
-                          >
-                            {k}={v}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words px-3.5 py-3 font-mono text-code leading-[1.55] text-ink select-text">
-                      $ {selected.command}
-                    </pre>
-                  </div>
+                  <CommandPreview item={selected} onOpenFile={() => openDefinitionFile(selected)} />
                 )}
 
-                {/* Runtime Parameters Card */}
                 {selected.params.length > 0 && (
-                  <div className="automation-panel-card p-3.5">
-                    <div className="mb-2.5 text-ui-xs font-medium text-muted">{msg("参数")}</div>
-                    <div className="space-y-2.5">
-                      {selected.params.map((param) => {
-                        const values = paramValuesFor(selected);
-                        const val = values[param.key] ?? "";
-                        return (
-                          <div
-                            key={param.key}
-                            className="flex flex-wrap items-center justify-between gap-3"
-                          >
-                            <div className="min-w-0">
-                              <span className="text-ui-sm text-ink">
-                                {param.label}
-                                {param.required && param.type !== "boolean" && (
-                                  <span className="ml-1 text-danger">*</span>
-                                )}
-                              </span>
-                              <span className="ml-2 font-mono text-code-sm text-subtle">
-                                $HELM_PARAM_{param.key}
-                              </span>
-                            </div>
-                            {param.type === "boolean" ? (
-                              <ParamSwitch
-                                checked={val === "1"}
-                                ariaLabel={param.label}
-                                onToggle={() =>
-                                  useAutomations
-                                    .getState()
-                                    .setParamValue(selected.id, param.key, val === "1" ? "" : "1")
-                                }
-                              />
-                            ) : param.type === "select" ? (
-                              <SettingSelect
-                                ariaLabel={param.label}
-                                value={val}
-                                options={[
-                                  ...(param.required
-                                    ? [{ value: "", label: msg("请选择…") }]
-                                    : []),
-                                  ...(param.options ?? []).map((opt) => ({
-                                    value: opt,
-                                    label: opt,
-                                  })),
-                                ]}
-                                onChange={(next) =>
-                                  useAutomations
-                                    .getState()
-                                    .setParamValue(selected.id, param.key, next)
-                                }
-                              />
-                            ) : (
-                              <input
-                                type="text"
-                                value={val}
-                                onChange={(e) =>
-                                  useAutomations
-                                    .getState()
-                                    .setParamValue(selected.id, param.key, e.target.value)
-                                }
-                                placeholder={typeof param.default === "string" ? param.default : ""}
-                                className="drawer-field h-8 w-56 px-2.5 text-ui-sm outline-none placeholder:text-subtle"
-                              />
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                  <div>
+                    <h3 className="text-ui font-medium">{msg("参数")}</h3>
+                    <RunParameters item={selected} values={paramValuesFor(selected)} />
                   </div>
                 )}
 
-                {/* Output Console */}
-                <div className="automation-console flex flex-col overflow-hidden">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2 text-ui-xs text-muted">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-ink">{msg("输出")}</span>
-                      {activeViewingRun && (
-                        <>
-                          <span className={`font-medium ${statusTone(activeViewingRun.status)}`}>
-                            {statusText(activeViewingRun.status)}
-                          </span>
-                          <span>· {relativeTime(activeViewingRun.endedAt ?? activeViewingRun.startedAt)}</span>
-                          {activeViewingRun.endedAt && (
-                            <span className="tabular-nums">
-                              · {formatDurationShort(activeViewingRun.startedAt, activeViewingRun.endedAt)}
-                            </span>
-                          )}
-                          {activeViewingRun.exitCode !== undefined && (
-                            <span className="font-mono">· exit {activeViewingRun.exitCode}</span>
-                          )}
-                        </>
+                {activeViewingRun && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-ui text-muted">
+                      <h3 className="font-medium text-ink">{msg("输出")}</h3>
+                      <span className={`inline-flex items-center gap-1 ${statusTone(activeViewingRun.status)}`}>
+                        <RunIcon status={activeViewingRun.status} />
+                        {statusText(activeViewingRun.status)}
+                      </span>
+                      <span className="tabular-nums">
+                        {activeViewingRun.status === "running"
+                          ? formatElapsed(now - activeViewingRun.startedAt)
+                          : formatDurationShort(activeViewingRun.startedAt, activeViewingRun.endedAt)}
+                      </span>
+                      <span title={new Date(activeViewingRun.startedAt).toLocaleString(language)}>
+                        {activeViewingRun.endedAt && relativeTime(activeViewingRun.endedAt)}
+                      </span>
+                      {activeViewingRun.exitCode !== undefined && activeViewingRun.exitCode !== 0 && (
+                        <span className="font-mono text-ui-sm">exit {activeViewingRun.exitCode}</span>
                       )}
-                      {outputTruncated && (
-                        <span className="text-subtle">{msg("（已截断开头，保留最近 2 MB）")}</span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1">
-                      {activeViewingRun &&
-                        (activeViewingRun.status === "failed" ||
-                          activeViewingRun.status === "timeout") && (
+                      {outputTruncated && <span>{msg("（已截断开头，保留最近 2 MB）")}</span>}
+                      <div className="ml-auto flex items-center gap-1">
+                        {(activeViewingRun.status === "failed" || activeViewingRun.status === "timeout") && (
                           <button
                             type="button"
                             onClick={() => void handleAskAiToFix(selected, activeViewingRun)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-ui-xs font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+                            className="automation-action"
                           >
-                            <IconCompose size={12} />
-                            <span>{msg("在对话中排查")}</span>
+                            <IconCompose />
+                            {msg("在对话中排查")}
                           </button>
                         )}
-                      {outputText && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void writeClipboardText(stripAnsi(outputText));
-                            setCopiedOut(true);
-                            if (copyOutTimerRef.current) clearTimeout(copyOutTimerRef.current);
-                            copyOutTimerRef.current = setTimeout(() => setCopiedOut(false), 1500);
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
-                        >
-                          {copiedOut ? (
-                            <IconCheck size={12} className="text-ok" />
-                          ) : (
-                            <IconCopy size={12} />
-                          )}
-                          <span>{copiedOut ? msg("已复制") : msg("复制")}</span>
-                        </button>
-                      )}
+                        {outputText && (
+                          <CopyButton key={activeViewingRun.runId} getText={() => stripAnsi(outputText)} label={msg("复制输出")} />
+                        )}
+                      </div>
+                    </div>
+                    <div
+                      ref={outputScrollRef}
+                      onScroll={(e) => {
+                        const el = e.currentTarget;
+                        outputPinnedRef.current =
+                          el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+                      }}
+                      className="automation-console max-h-[40vh] min-h-24 overflow-auto whitespace-pre-wrap break-words p-4 font-mono text-code leading-relaxed select-text"
+                    >
+                      <AnsiOutputView text={outputText} />
                     </div>
                   </div>
-                  <div
-                    ref={outputScrollRef}
-                    onScroll={(e) => {
-                      const el = e.currentTarget;
-                      outputPinnedRef.current =
-                        el.scrollHeight - el.scrollTop - el.clientHeight < 32;
-                    }}
-                    className={`max-h-80 overflow-y-auto whitespace-pre-wrap break-words p-3.5 font-mono text-code leading-[1.55] text-ink select-text ${
-                      activeViewingRun ? "min-h-36" : "min-h-24"
-                    }`}
-                  >
-                    <AnsiOutputView text={outputText} />
-                  </div>
-                </div>
+                )}
 
                 {/* Configured Artifacts Section */}
                 {selected.resolvedArtifacts.length > 0 && (
-                  <div className="automation-panel-card p-3.5">
-                    <div className="mb-2 text-ui-xs font-medium text-muted">{msg("产物")}</div>
+                  <div className="space-y-2">
+                    <h3 className="text-ui font-medium">{msg("产物")}</h3>
                     <div className="space-y-1.5">
                       {selected.resolvedArtifacts.map((art) => (
                         <div
@@ -1635,19 +1350,12 @@ export function AutomationsPage() {
                           className="flex items-center justify-between gap-3 text-ui-sm"
                         >
                           <div className="flex min-w-0 items-center gap-2">
-                            <IconFolder
-                              size={14}
-                              className={`shrink-0 ${art.exists ? "text-muted" : "text-subtle"}`}
-                            />
+                            <IconFolder className="text-muted" />
                             <span
-                              className={`truncate font-mono text-code-sm ${
-                                art.exists ? "text-ink" : "text-muted"
-                              }`}
+                              title={art.raw}
+                              className={`truncate text-ui ${art.exists ? "text-ink" : "text-muted"}`}
                             >
                               {art.raw.split("/").filter(Boolean).pop() || art.raw}
-                            </span>
-                            <span className="truncate font-mono text-code-sm text-subtle">
-                              {art.raw}
                             </span>
                           </div>
                           {art.exists ? (
@@ -1662,12 +1370,12 @@ export function AutomationsPage() {
                                   useApp.getState().showToast(message, "error");
                                 })
                               }
-                              className="shrink-0 rounded-lg px-2.5 py-1 text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
+                              className="automation-action"
                             >
                               {msg("在 Finder 中显示")}
                             </button>
                           ) : (
-                            <span className="shrink-0 text-ui-xs text-subtle">
+                            <span className="shrink-0 text-ui-sm text-muted">
                               {msg("尚未生成")}
                             </span>
                           )}
@@ -1677,54 +1385,52 @@ export function AutomationsPage() {
                   </div>
                 )}
 
-                {/* Run History */}
-                {selectedRuns.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-ui-xs font-medium text-muted">{msg("运行记录")}</div>
-                    <div className="automation-panel-card divide-y divide-line overflow-hidden">
+                {selectedRuns.length > 1 && (
+                  <div className="space-y-2">
+                    <h3 className="text-ui font-medium">{msg("运行记录")}</h3>
+                    <div className="-mx-2.5 space-y-0.5">
                       {selectedRuns.map((run) => {
                         const isViewing = activeViewingRun?.runId === run.runId;
                         const failed = run.status === "failed" || run.status === "timeout";
                         return (
                           <div
                             key={run.runId}
-                            onClick={() => setViewingRunId(run.runId)}
-                            className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-ui-xs transition-colors hover:bg-hover/65 ${
-                              isViewing ? "bg-active/65" : ""
+                            className={`flex flex-wrap items-center rounded-lg px-2.5 text-ui transition-colors ${
+                              isViewing ? "bg-active" : "hover:bg-hover"
                             }`}
                           >
-                            <div className="flex items-center gap-2.5">
-                              <span className={`font-medium ${statusTone(run.status)}`}>
-                                {run.status === "succeeded" ? (
-                                  <IconCheckCircle size={12.5} className="mr-1 inline align-[-2px]" />
-                                ) : failed ? (
-                                  <IconAlertCircle size={12.5} className="mr-1 inline align-[-2px]" />
-                                ) : null}
+                            <button
+                              type="button"
+                              aria-pressed={isViewing}
+                              onClick={() => {
+                                setViewingRunId(run.runId);
+                                outputScrollRef.current?.scrollIntoView({ block: "nearest" });
+                              }}
+                              className="flex flex-1 flex-wrap items-center gap-x-3 gap-y-1 py-2.5 text-left text-muted"
+                            >
+                              <span className={`flex items-center gap-1 ${statusTone(run.status)}`}>
+                                <RunIcon status={run.status} />
                                 {statusText(run.status)}
                               </span>
-                              <span className="text-muted">
-                                {relativeTime(run.endedAt ?? run.startedAt)}
+                              <span className="tabular-nums">
+                                {new Date(run.startedAt).toLocaleString(language, { dateStyle: "short", timeStyle: "medium" })}
                               </span>
-                              {run.endedAt && (
-                                <span className="tabular-nums text-subtle">
-                                  {formatDurationShort(run.startedAt, run.endedAt)}
-                                </span>
-                              )}
+                              <span className="tabular-nums">
+                                {formatDurationShort(run.startedAt, run.endedAt)}
+                              </span>
                               {run.exitCode !== undefined && run.exitCode !== 0 && (
-                                <span className="font-mono text-subtle">exit {run.exitCode}</span>
+                                <span className="font-mono text-ui-sm">exit {run.exitCode}</span>
                               )}
-                            </div>
+                            </button>
                             {failed && (
                               <button
                                 type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleAskAiToFix(selected, run);
-                                }}
-                                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+                                onClick={() => void handleAskAiToFix(selected, run)}
+                                className="automation-icon"
+                                title={msg("在对话中排查")}
+                                aria-label={msg("在对话中排查")}
                               >
-                                <IconCompose size={11.5} />
-                                {msg("在对话中排查")}
+                                <IconCompose />
                               </button>
                             )}
                           </div>
@@ -1834,10 +1540,10 @@ export function AutomationsPage() {
                   : msg("补充必填参数")
               }
               onMouseDown={(e) => e.stopPropagation()}
-              className="helm-modal-panel w-[min(460px,92vw)] space-y-3.5 rounded-2xl border border-line-strong bg-canvas p-5 text-ink shadow-2xl"
+              className="helm-modal-panel max-h-[85vh] w-[min(500px,92vw)] space-y-4 overflow-y-auto rounded-2xl border border-line-strong bg-canvas p-5 text-ink shadow-2xl"
             >
               <div className="flex items-center justify-between gap-3">
-                <h3 className="text-[15px] font-semibold text-ink">
+                <h3 className="min-w-0 break-words text-[16px] font-semibold text-ink">
                   {runPrompt.item.confirm
                     ? msg("确认运行「{name}」？", { name: runPrompt.item.name })
                     : msg("补充必填参数")}
@@ -1846,112 +1552,30 @@ export function AutomationsPage() {
                   type="button"
                   onClick={() => setRunPrompt(null)}
                   aria-label={msg("关闭")}
-                  className="flex h-7 w-7 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+                  className="automation-icon"
                 >
                   <IconX size={15} />
                 </button>
               </div>
 
+              {runPrompt.item.confirm && <CommandPreview item={runPrompt.item} />}
               {runPrompt.item.params.length > 0 && (
-                <div className="space-y-2.5">
-                  {runPrompt.item.params.map((param) => {
-                    const val = paramValuesFor(runPrompt.item)[param.key] ?? "";
-                    return (
-                      <div key={param.key} className="flex items-center justify-between gap-3">
-                        <label className="text-ui-sm text-ink">
-                          {param.label}
-                          {param.required && param.type !== "boolean" && (
-                            <span className="ml-1 text-danger">*</span>
-                          )}
-                        </label>
-                        {param.type === "boolean" ? (
-                          <ParamSwitch
-                            checked={val === "1"}
-                            ariaLabel={param.label}
-                            onToggle={() =>
-                              useAutomations
-                                .getState()
-                                .setParamValue(
-                                  runPrompt.item.id,
-                                  param.key,
-                                  val === "1" ? "" : "1",
-                                )
-                            }
-                          />
-                        ) : param.type === "select" ? (
-                          <SettingSelect
-                            ariaLabel={param.label}
-                            value={val}
-                            options={[
-                              ...(param.required
-                                ? [{ value: "", label: msg("请选择…") }]
-                                : []),
-                              ...(param.options ?? []).map((opt) => ({
-                                value: opt,
-                                label: opt,
-                              })),
-                            ]}
-                            onChange={(next) =>
-                              useAutomations
-                                .getState()
-                                .setParamValue(runPrompt.item.id, param.key, next)
-                            }
-                          />
-                        ) : (
-                          <input
-                            type="text"
-                            autoFocus={param.required && !val}
-                            value={val}
-                            onKeyDown={(e) => {
-                              if (
-                                !isImeComposing(e) &&
-                                e.key === "Enter" &&
-                                !hasMissingRequiredParams(runPrompt.item)
-                              ) {
-                                e.preventDefault();
-                                void executeRun(runPrompt.item, runPrompt.trustFirst);
-                              }
-                            }}
-                            onChange={(e) =>
-                              useAutomations
-                                .getState()
-                                .setParamValue(runPrompt.item.id, param.key, e.target.value)
-                            }
-                            className="drawer-field h-8 w-52 px-2.5 text-ui-sm outline-none"
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {runPrompt.item.confirm && (
-                <div className="automation-console overflow-hidden">
-                  {Object.keys(runPrompt.item.env ?? {}).length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-1.5">
-                      <span className="text-[11px] font-medium text-muted">ENV</span>
-                      {Object.entries(runPrompt.item.env ?? {}).map(([k, v]) => (
-                        <span
-                          key={k}
-                          className="rounded border border-line bg-surface-2 px-1.5 py-0.5 font-mono text-code-sm text-ink"
-                        >
-                          {k}={v}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-code-sm text-ink">
-                    $ {runPrompt.item.command}
-                  </pre>
-                </div>
+                <RunParameters
+                  item={runPrompt.item}
+                  values={paramValuesFor(runPrompt.item)}
+                  onSubmit={() => {
+                    if (!hasMissingRequiredParams(runPrompt.item)) {
+                      void executeRun(runPrompt.item, runPrompt.trustFirst);
+                    }
+                  }}
+                />
               )}
 
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => setRunPrompt(null)}
-                  className="rounded-lg px-3 py-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+                  className="automation-action"
                 >
                   {msg("取消")}
                 </button>
@@ -1959,10 +1583,10 @@ export function AutomationsPage() {
                   type="button"
                   disabled={hasMissingRequiredParams(runPrompt.item)}
                   onClick={() => void executeRun(runPrompt.item, runPrompt.trustFirst)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-ui-sm font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-45"
+                  className="automation-primary"
                 >
-                  <IconPlay size={12} />
-                  {msg("运行")}
+                  <IconPlay size={15} />
+                  {runPrompt.trustFirst ? msg("信任并运行") : msg("运行")}
                 </button>
               </div>
             </div>
@@ -1988,7 +1612,7 @@ export function AutomationsPage() {
               onMouseDown={(e) => e.stopPropagation()}
               className="helm-modal-panel w-[min(400px,92vw)] space-y-3 rounded-2xl border border-line-strong bg-canvas p-5 text-ink shadow-2xl"
             >
-              <h3 className="text-[15px] font-semibold text-ink">
+              <h3 className="min-w-0 break-words text-[16px] font-semibold text-ink">
                 {msg("删除「{name}」？", { name: deleteTarget.name })}
               </h3>
               <p className="text-ui-sm leading-relaxed text-muted">
@@ -1998,7 +1622,7 @@ export function AutomationsPage() {
                 <button
                   type="button"
                   onClick={() => setDeleteTarget(null)}
-                  className="rounded-lg px-3 py-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+                  className="automation-action"
                 >
                   {msg("取消")}
                 </button>
@@ -2017,7 +1641,7 @@ export function AutomationsPage() {
                       useApp.getState().showToast(message, "error");
                     }
                   }}
-                  className="rounded-lg bg-danger px-3.5 py-1.5 text-ui-sm font-medium text-white transition-opacity hover:opacity-90"
+                  className="automation-action bg-danger-soft text-danger hover:bg-danger/15 hover:text-danger"
                 >
                   {msg("删除")}
                 </button>
@@ -2034,10 +1658,7 @@ export function AutomationsPage() {
         createPortal(
           <div
             onMouseDown={(e) => {
-              if (e.target === e.currentTarget) {
-                setSkillModalHost(null);
-                setPendingAiCreateAfterInstall(false);
-              }
+              if (e.target === e.currentTarget) setSkillModalHost(null);
             }}
             className="helm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/32 p-4 backdrop-blur-[2px]"
           >
@@ -2049,44 +1670,32 @@ export function AutomationsPage() {
               className="helm-modal-panel flex max-h-[84vh] w-[min(580px,94vw)] flex-col overflow-hidden rounded-2xl border border-line-strong bg-canvas text-ink shadow-2xl"
             >
               <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
-                <h3 className="text-[15px] font-semibold text-ink">{msg("管理对话技能")}</h3>
+                <h3 className="min-w-0 break-words text-[16px] font-semibold text-ink">{msg("管理对话技能")}</h3>
                 <button
                   type="button"
-                  onClick={() => {
-                    setSkillModalHost(null);
-                    setPendingAiCreateAfterInstall(false);
-                  }}
+                  onClick={() => setSkillModalHost(null)}
                   aria-label={msg("关闭")}
-                  className="flex h-7 w-7 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+                  className="automation-icon"
                 >
                   <IconX size={15} />
                 </button>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-                {pendingAiCreateAfterInstall && (
-                  <div className="mb-3.5 rounded-lg border border-line bg-surface px-3.5 py-2.5 text-ui-xs text-muted">
-                    {msg("请先为当前默认对话环境安装 Helm Automation 技能，安装后即可在对话里让 AI 自动创建脚本。")}
-                  </div>
-                )}
-                <AutomationSkillCard
-                  embedded
-                  highlightHost={skillModalHost === "open" ? null : skillModalHost}
-                />
+                <AutomationSkillCard embedded highlightHost={installForChat} />
               </div>
-              {pendingAiCreateAfterInstall && (
+              {installForChat && (
                 <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
                   <button
                     type="button"
                     disabled={!targetHarnessInstalled}
                     onClick={() => {
                       setSkillModalHost(null);
-                      setPendingAiCreateAfterInstall(false);
                       void startAiCreateFlow();
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui-sm font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-45"
+                    className="automation-primary"
                   >
                     <IconCompose size={13.5} />
-                    {msg("继续创建对话")}
+                    {msg("继续对话")}
                   </button>
                 </div>
               )}
@@ -2104,19 +1713,25 @@ export function AutomationsPage() {
             ref={dragMotion.preview}
             aria-hidden="true"
             style={{ left: cardDrag.left, height: cardDrag.height, width: cardDrag.width }}
-            className="reorder-preview fixed top-0 z-[100] flex flex-col justify-center rounded-xl border border-line-strong bg-surface px-3 py-2 shadow-xl"
+            className="reorder-preview fixed top-0 z-[100] flex items-center gap-2 rounded-lg bg-surface-2 px-2.5 shadow-lg"
           >
-            <span className="truncate text-ui-sm font-medium text-ink">{cardDrag.item.name}</span>
-            <div className="mt-0.5 truncate font-mono text-code-sm text-muted">
-              {cardDrag.item.command || cardDrag.item.file}
-            </div>
+            <IconTerminal className="text-muted" />
+            <span className="truncate text-ui font-medium text-ink">{cardDrag.item.name}</span>
           </div>,
           document.body,
         )}
 
       {/* Portaled Create / Edit Slide-Over Drawer */}
       {isPageActive && editSeed && (
-        <AutomationEditDrawer seed={editSeed} onClose={() => setEditSeed(null)} />
+        <AutomationEditDrawer
+          seed={editSeed}
+          onClose={(saved) => {
+            setEditSeed(null);
+            if (!saved) return;
+            if (!matchesFilter(saved)) clearFilters();
+            setMobileDetailOpen(true);
+          }}
+        />
       )}
     </div>
   );

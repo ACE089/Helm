@@ -1,3 +1,6 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import * as automationStore from "../automations-store";
 import { describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../bridge/mock";
 import type { Automation, Bridge } from "../bridge";
@@ -18,10 +21,11 @@ import { useApp } from "../app-store";
 import { automationRunNotification } from "../task-notifications";
 import { normalizeCarriageReturns, parseAnsi, stripAnsi } from "./ansi";
 import {
+  AutomationEditDrawer,
   parseAutomationJsonDefinition,
   validateAutomationDraft,
 } from "./AutomationEditDrawer";
-import { resolveSelectedAutomation } from "./AutomationsPage";
+import { AutomationsPage, resolveSelectedAutomation } from "./AutomationsPage";
 import { detectAutomationToolChange } from "./ToolRow";
 
 type ToolBlock = Extract<Block, { kind: "tool" }>;
@@ -181,6 +185,86 @@ describe("automations store helpers & mock lifecycle", () => {
     origin: "user",
     trust: "trusted",
   };
+
+  function renderPage(state: Partial<automationStore.AutomationsState>) {
+    const snapshot = { ...useAutomations.getInitialState(), loaded: true, ...state };
+    // Server rendering normally reads the immutable initial store snapshot.
+    const hook = vi.spyOn(automationStore, "useAutomations")
+      .mockImplementation((select) => select(snapshot));
+    try {
+      return renderToStaticMarkup(createElement(AutomationsPage));
+    } finally {
+      hook.mockRestore();
+    }
+  }
+
+  it("separates loading from the two creation choices and shows complete template commands", () => {
+    expect(renderPage({ loaded: false })).not.toContain("空白脚本");
+    const html = renderPage({ items: [] });
+    expect(html).toContain("空白脚本");
+    expect(html).toContain("在对话中创建");
+    expect(html).toContain("管理对话技能");
+    expect(html).toContain("pnpm typecheck &amp;&amp; pnpm test");
+    expect(html).toContain("pnpm typecheck &amp;&amp; pnpm build");
+    expect(html).not.toContain("未安装");
+    expect(html).not.toContain("搜索脚本");
+  });
+
+  it("keeps execution settings in the editor and shows the working directory and command once", () => {
+    const script: Automation = {
+      ...sample, description: "Compile the workspace", confirm: true,
+      timeoutMinutes: 45, origin: "agent", cwd: "client",
+    };
+    const html = renderPage({ items: [script] });
+    expect(html).toContain("搜索脚本");
+    expect(html).toContain("/path/to/workspace/client");
+    expect(html.match(/pnpm build/g)).toHaveLength(1);
+    expect(html).toContain('title="Compile the workspace"');
+    expect(html).not.toContain(">Compile the workspace<");
+    expect(html).not.toContain("仅本机");
+    expect(html).not.toContain("运行前确认");
+    expect(html).not.toContain("对话生成");
+    expect(html).not.toContain("暂无输出");
+    expect(html).not.toContain("运行记录");
+    expect(html).toContain('aria-label="Skip tests"');
+    const editor = renderToStaticMarkup(createElement(AutomationEditDrawer, {
+      seed: { mode: "edit", source: script }, onClose: () => {},
+    }));
+    expect(editor).toContain("仅本机");
+    expect(editor).toContain('aria-label="运行前确认" aria-checked="true"');
+    expect(editor).toContain('value="45"');
+    expect(editor).toContain('value="Compile the workspace"');
+  });
+
+  it("keeps trust review, environment overrides and the definition visible before running", () => {
+    const script: Automation = {
+      ...sample, location: "project-shared", trust: "changed", env: { TARGET: "preview" },
+    };
+    const html = renderPage({ items: [script] });
+    expect(html).toContain("重新确认命令");
+    expect(html).toContain(script.file);
+    expect(html).toContain("TARGET=");
+    expect(html).toContain("preview");
+    expect(html).toContain("信任并运行");
+    expect(html).not.toContain('aria-label="运行 Build"');
+    expect(html).toContain("$HELM_PARAM_TAG");
+  });
+
+  it("offers diagnostics and history for previous runs and shows live stop controls", () => {
+    const run = { runId: "first", automationId: sample.id, params: {}, startedAt: 1 };
+    const failed = { ...run, status: "failed" as const, exitCode: 1, endedAt: 1000 };
+    const live = { ...run, runId: "second", status: "running" as const };
+    const script = { ...sample, lastRun: failed };
+    const html = renderPage({ items: [script] });
+    expect(html).toContain("在对话中排查");
+    expect(html).toContain("exit 1");
+    const running = renderPage({
+      items: [script], liveRuns: { [sample.id]: live }, runsByAutomation: { [sample.id]: [live, failed] },
+    });
+    expect(running).toContain("运行记录");
+    expect(running).toContain("运行中");
+    expect(running).toContain('aria-label="停止 Build"');
+  });
 
   it("computes default and remembered parameter values and sorts groups stably", () => {
     expect(defaultParamValues(sample)).toEqual({

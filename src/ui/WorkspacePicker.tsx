@@ -37,6 +37,8 @@ export interface WorkspacePickerProps {
   projects: string[];
   onSelect: (cwd: string) => void;
   onPickOther: () => void | Promise<void>;
+  align?: "left" | "right";
+  placement?: "top" | "bottom";
 }
 
 export function WorkspacePicker({
@@ -44,6 +46,8 @@ export function WorkspacePicker({
   projects,
   onSelect,
   onPickOther,
+  align = "left",
+  placement = "top",
 }: WorkspacePickerProps) {
   const [open, setOpen] = useState(false);
   const [menuMaxHeight, setMenuMaxHeight] = useState(320);
@@ -59,6 +63,7 @@ export function WorkspacePicker({
     const onKey = (event: KeyboardEvent) => {
       if (isImeComposing(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         setOpen(false);
       }
@@ -83,7 +88,9 @@ export function WorkspacePicker({
         title={selectedCwd ?? msg("选择一个本地项目文件夹")}
         onClick={() => {
           if (!open && rootRef.current) {
-            setMenuMaxHeight(Math.max(120, rootRef.current.getBoundingClientRect().top - 60));
+            const rect = rootRef.current.getBoundingClientRect();
+            const available = placement === "bottom" ? window.innerHeight - rect.bottom - 24 : rect.top - 60;
+            setMenuMaxHeight(Math.max(120, available));
           }
           setOpen((prev) => !prev);
         }}
@@ -108,7 +115,7 @@ export function WorkspacePicker({
           role="menu"
           aria-label={msg("选择工作区")}
           style={{ maxHeight: menuMaxHeight }}
-          className="popover-panel absolute bottom-full left-0 z-30 mb-1.5 w-[308px] max-w-[min(340px,calc(100vw-32px))] overflow-y-auto p-1.5"
+          className={`popover-panel absolute ${placement === "bottom" ? "top-full mt-1.5" : "bottom-full mb-1.5"} ${align === "right" ? "right-0" : "left-0"} z-30 w-[308px] max-w-[min(340px,calc(100vw-32px))] overflow-y-auto p-1.5`}
         >
           {projects.length > 0 ? (
             <>

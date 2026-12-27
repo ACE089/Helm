@@ -531,7 +531,7 @@
   background: rgb(255 255 255 / 0.045);
   border-color: rgb(255 255 255 / 0.08);
 }
-[data-material="glass"] .automation-panel-card {
+[data-material="glass"] :is(.automation-start, .automation-templates) {
   background: var(--glass-card-bg);
   border-color: transparent;
   box-shadow: var(--card-shadow);
@@ -546,10 +546,8 @@
   background: rgb(14 14 16 / 0.76);
   border-color: rgb(255 255 255 / 0.085);
 }
-[data-material="glass"] .automation-list-item[data-selected="true"] {
-  background: var(--nav-active);
-  border-color: transparent;
-  box-shadow: var(--nav-active-shadow);
+[data-material="glass"] .automation-start:hover {
+  background: color-mix(in srgb, var(--glass-card-bg) 94%, var(--ink));
 }
 [data-material="glass"]:not([data-theme="dark"]) :is(.git-modal-backdrop, .helm-modal-backdrop),
 [data-material="glass"]:not([data-theme="dark"]) .helm-modal-panel::backdrop {
@@ -713,7 +711,7 @@
   [data-material="glass"][data-theme="dark"] .helm-drawer-panel .drawer-group {
     background: var(--surface-2);
   }
-  [data-material="glass"] .automation-panel-card {
+  [data-material="glass"] :is(.automation-start, .automation-templates) {
     background: var(--surface-2);
     border-color: var(--line);
     -webkit-backdrop-filter: none;

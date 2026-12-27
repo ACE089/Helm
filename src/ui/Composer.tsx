@@ -1,4 +1,6 @@
 import { AcpOptionPill } from "./AcpOptionPill";
+import { ScheduleEditor } from "./ScheduleEditor";
+import { supportsScheduling } from "../schedule";
 import {
   useCallback,
   useEffect,
@@ -108,6 +110,7 @@ import {
   resolveComposerSubmitMode,
   segmentsStructurallyEqual,
   segmentsToPlainText,
+  serializeDraftForSend,
   shouldCollapsePastedText,
   textToSegments,
   type AttachmentItem,
@@ -158,6 +161,7 @@ import {
   IconAt,
   IconCheck,
   IconCheckCircle,
+  IconClock,
   IconChevronDown,
   IconChevronRight,
   IconCopy,
@@ -1074,6 +1078,7 @@ export function Composer({
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const [plusOpen, setPlusOpen] = useState(false);
+  const [scheduledDraft, setScheduledDraft] = useState<TabState | null>(null);
   const [plusView, setPlusView] = useState<"root" | "context" | "skills" | "plugins">("root");
   const [plusActiveIndex, setPlusActiveIndex] = useState(0);
   const [contextQuery, setContextQuery] = useState("");
@@ -3911,6 +3916,28 @@ export function Composer({
       });
     }
 
+    if (supportsScheduling(tab.harness)) {
+      actions.push({
+        id: "schedule",
+        tint: MENTION_DECK_TINTS.context,
+        icon: <IconClock size={15} />,
+        title: msg("定时发送"),
+        subtitle: msg("在新会话中按时发送这条消息"),
+        trailing: "return",
+        onSelect: () => {
+          flushPendingStoreSync();
+          setPlusOpen(false);
+          const state = useApp.getState();
+          const source = state.tabs[tab.id] ?? state.welcomeTab;
+          if (source.images.length || source.attachments.some(item => item.kind === "image" || !item.path)) {
+            showToast(msg("定时消息仅支持文本和本地文件引用"), "warn");
+            return;
+          }
+          setScheduledDraft(source);
+        },
+      });
+    }
+
     if (allowSide) {
       actions.push({
         id: "side",
@@ -3937,6 +3964,8 @@ export function Composer({
     tab,
     modeValue,
     handlePickFiles,
+    flushPendingStoreSync,
+    showToast,
     refreshExtensions,
     restoreEditorFocusAndCaret,
     setMode,
@@ -4949,6 +4978,24 @@ export function Composer({
           </div>
         </div>
       </div>
+
+      {scheduledDraft && (
+        <ScheduleEditor source={scheduledDraft} close={() => setScheduledDraft(null)}
+          seed={{ message: serializeDraftForSend(
+            scheduledDraft.segments.length ? scheduledDraft.segments : textToSegments(scheduledDraft.draft),
+            scheduledDraft.attachments, scheduledDraft.cwd,
+          ).text }}
+          onSaved={() => {
+            const state = useApp.getState();
+            const current = state.tabs[scheduledDraft.id] ?? state.welcomeTab;
+            if (current.id === scheduledDraft.id && current.segments === scheduledDraft.segments &&
+                current.attachments === scheduledDraft.attachments && current.draft === scheduledDraft.draft) {
+              mainComposerUndoRegistry.delete(current.id);
+              state.applyComposerUndoSnapshot(current.id, [], []);
+            }
+            showToast(msg("已添加到定时消息"));
+          }} />
+      )}
 
       {composerDrag &&
         createPortal(

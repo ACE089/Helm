@@ -1196,6 +1196,7 @@ export interface Bridge {
   ): Promise<LoadedSubagentSession>;
   getSwarmBoard?(sessionId: string): Promise<SwarmBoard | null>;
   initClaudeMode(existingInstall: boolean): Promise<boolean>;
+  waitForScheduleMinute(): Promise<void>;
   setClaudeGuardEnabled(enabled: boolean): Promise<void>;
   localClaudeBin(): Promise<string | null>;
   guardStatus(): Promise<GuardStatus>;

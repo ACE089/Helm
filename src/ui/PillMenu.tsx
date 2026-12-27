@@ -57,6 +57,7 @@ export function PillMenu({
     const onKey = (event: KeyboardEvent) => {
       if (isImeComposing(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         setOpen(false);
       }

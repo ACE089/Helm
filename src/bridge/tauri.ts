@@ -239,6 +239,7 @@ export function createTauriBridge(): Bridge {
       }),
     getSwarmBoard: (sessionId) => invoke<SwarmBoard | null>("get_swarm_board", { sessionId }),
     initClaudeMode: (existingInstall) => invoke("init_claude_mode", { existingInstall }),
+    waitForScheduleMinute: () => invoke("wait_for_schedule_minute"),
     setClaudeGuardEnabled: (enabled) => invoke("set_claude_guard_enabled", { enabled }),
     localClaudeBin: () => invoke("local_claude_bin"),
     guardStatus: () => invoke<GuardStatus>("guard_status").then(localizeGuardStatus),
