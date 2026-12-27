@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import type { TabState } from "../app-store";
+import type { AttachmentItem } from "../chat/composer-model";
 import type { HarnessId } from "../harness";
+import type { ScheduleRule } from "../schedule";
 import { msg } from "../locale";
 import type { ChatState } from "../chat/types";
 import type { TitleSuggestion } from "./titles";
@@ -33,6 +35,8 @@ export type DispatchProposal = {
   create: boolean;
   model?: string;
   effort?: string;
+  schedule?: ScheduleRule;
+  attachments?: AttachmentItem[];
 };
 export type Exchange = {
   id: string;
@@ -45,6 +49,7 @@ export type Exchange = {
   refs: Reference[];
   incompleteHistory?: number;
   proposals?: DispatchProposal[];
+  scheduledTitles?: string[];
   jobs: Job[];
   summaryOf?: string;
   path?: string;
@@ -58,6 +63,7 @@ type Preferences = {
   models: Partial<Record<HarnessId, string>>;
   efforts: Partial<Record<HarnessId, string>>;
   threads: Partial<Record<HarnessId, string>>;
+  codexToolsVersion?: number;
   bound?: Reference;
   memoryEnabled: boolean;
   lastActivity?: number;
@@ -91,6 +97,8 @@ export const useRouter = create<{
   entries: Exchange[];
   expanded: boolean;
   draft: string;
+  draftAttachments: AttachmentItem[];
+  turnAttachments?: AttachmentItem[];
   setup: boolean;
   busy?: string;
   chat?: ChatState;
@@ -102,7 +110,11 @@ export const useRouter = create<{
   hasMore: boolean;
   pageStart?: string;
   topicSince?: number;
-}>(() => ({ prefs: readPreferences(), entries: [], expanded: false, draft: "", setup: false, loaded: false, hasMore: false }));
+}>(() => ({ prefs: readPreferences(), entries: [], expanded: false, draft: "", draftAttachments: [], setup: false, loaded: false, hasMore: false }));
+
+export function updateDraftAttachments(change: (items: AttachmentItem[]) => AttachmentItem[]) {
+  useRouter.setState(s => ({ draftAttachments: change(s.draftAttachments) }));
+}
 
 // Unresolved jobs older than the paged stream stay in `entries` but are not part of the contiguous transcript.
 export function pagedEntries(state: { entries: Exchange[]; pageStart?: string }) {
@@ -198,7 +210,7 @@ function staleProposals(row: Exchange): Exchange {
 }
 
 function settle(row: Exchange, tabs: Record<string, TabState>) {
-  if (!row.finished) { row.error = "上次对话已中断"; row.finished = true; }
+  if (!row.finished) { row.error = "上次对话已中断"; row.finished = true; row.proposals = undefined; }
   for (const job of row.jobs) {
     if (!job.endedAt && job.status !== "removed") {
       if (job.tabId && tabs[job.tabId]?.task?.routerQueue?.includes(job.operation)) job.status = "queued";

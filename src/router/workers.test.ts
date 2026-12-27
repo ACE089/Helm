@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { Bridge, PluginInfo, RouterCall } from "../bridge/types";
 import { createMockBridge } from "../bridge/mock";
+import { dateInput, localTime } from "../schedule";
+import { useSchedules } from "../scheduled-messages";
 import { canRunWorker, prepareWorker, useApp } from "../app-store";
 import { hasCapability, registerPlugins, type HarnessId } from "../harness";
 import { catalog, workspaces } from "./catalog";
@@ -50,6 +52,59 @@ it("lists all ready Worker environments independently of Router eligibility", as
     expect(result.agents.some(h => h.id === harness)).toBe(true);
     expect(hasCapability(harness, "router")).toBe(false);
   }
+});
+
+it("stages each schedule once, with the requested workspace and Agent, without creating a Worker", async () => {
+  const id = request("在 app 每个工作日 09:00 让 Antigravity 总结昨天的提交");
+  const workspaceId = workspaces().find(w => w.cwd === cwd)!.workspaceId;
+  const args = { workspaceId, harness: "antigravity", message: "总结昨天的提交",
+    frequency: "weekly", time: "09:00", weekdays: "1,2,3,4,5" };
+  const calls = start.mock.calls.length;
+  const plans = useSchedules.getState().plans;
+  expect(await call(id, "list_workspaces", {})).toMatchObject({ localNow: expect.stringContaining(dateInput(new Date())) });
+  await expect(call(id, "create_worker", { workspaceId, harness: args.harness, message: args.message })).rejects.toThrow("schedule_message");
+  await expect(call(id, "schedule_message", args)).resolves.toMatchObject({ sent: false, status: "awaiting_confirmation" });
+  await call(id, "schedule_message", { ...args, weekdays: "5,4,3,2,1" });
+  expect(entry(id).proposals).toHaveLength(1);
+  expect(entry(id).proposals![0]).toMatchObject({
+    target: { cwd, harness: "antigravity" }, message: args.message,
+    schedule: { frequency: "weekly", time: "09:00", weekdays: [1, 2, 3, 4, 5] },
+  });
+  const daily = { workspaceId, harness: "kimi", message: "检查代码", frequency: "daily", time: "16:00" };
+  const date = dateInput(new Date(Date.now() + 86_400_000));
+  await call(id, "schedule_message", daily);
+  await call(id, "schedule_message", { ...daily, harness: "codex", frequency: "once", date });
+  await call(id, "schedule_message", { ...daily, harness: plugin.id, frequency: "monthly", day: "31" });
+  expect(entry(id).proposals!.slice(1).map(p => p.schedule)).toEqual([
+    { frequency: "daily", time: "16:00" }, { frequency: "once", at: localTime(date, "16:00") },
+    { frequency: "monthly", time: "16:00", day: 31 },
+  ]);
+  useRouter.setState({ busy: undefined });
+  decideProposal(id, true);
+  expect(entry(id).jobs).toEqual([]);
+  expect(start.mock.calls).toHaveLength(calls);
+  expect(useSchedules.getState().plans).toBe(plans);
+  decideProposal(id, false);
+  expect(entry(id).proposals).toBeUndefined();
+});
+
+it("rejects unavailable schedule targets, unsafe messages and inconsistent or past rules", async () => {
+  const id = request("每天 09:00 在 app 创建定时消息");
+  const workspaceId = workspaces().find(w => w.cwd === cwd)!.workspaceId;
+  const args = { workspaceId, harness: "antigravity", message: "总结", frequency: "daily", time: "09:00" };
+  const invalidArgs: Record<string, string>[] = [
+    { workspaceId: "missing" }, { harness: "" }, { harness: "plugin.missing" }, { model: "unavailable" },
+    { message: "/usage" }, { time: "12:78" }, { frequency: "weekly" }, { frequency: "weekly", weekdays: "7,8" },
+    { frequency: "once", date: "2000-01-01" }, { frequency: "monthly", day: "32" }, { day: "5" },
+  ];
+  for (const invalid of invalidArgs) {
+    await expect(call(id, "schedule_message", { ...args, ...invalid })).rejects.toThrow();
+  }
+  expect(entry(id).proposals).toBeUndefined();
+  const query = request("只查进度，不要创建定时消息");
+  await expect(call(query, "schedule_message", args)).rejects.toThrow("请勿派发");
+  await expect(call(id, "schedule_message", args)).rejects.toThrow("当前轮次");
+  useRouter.setState({ busy: undefined });
 });
 
 it.each(["pi", "opencode", "kimi", "plugin.worker"] as HarnessId[])("creates, observes and follows up a %s Worker without selecting it", async harness => {

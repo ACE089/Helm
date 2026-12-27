@@ -1,12 +1,13 @@
 import { useState, type ReactNode } from "react";
 import { useApp } from "../app-store";
+import { attachmentDisplayLabel } from "../chat/composer-model";
 import { harnessLabel } from "../harness";
 import { msg, useUiLanguage } from "../locale";
 import { dueAt, type ScheduledMessage, type ScheduleRun } from "../schedule";
 import { deleteSchedule, loadSchedules, openScheduledChat, pauseSchedule, useSchedules } from "../scheduled-messages";
 import {
   HarnessIcon, IconArrowLeft, IconArrowRight, IconClock, IconFileDiff,
-  IconGitBranch, IconGitCommit, IconHistory, IconPause, IconPlay, IconPlus, IconSearch, IconTrash, IconX,
+  IconGitBranch, IconGitCommit, IconHistory, IconPaperclip, IconPause, IconPlay, IconPlus, IconSearch, IconTrash, IconX,
 } from "./Icons";
 import { ScheduleEditor, ruleLabel, scheduleDate, type ScheduleSeed } from "./ScheduleEditor";
 import { SelectionThumb } from "./SelectionMotion";
@@ -123,7 +124,16 @@ function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number;
       )}
       {expanded && (
         <div className="mb-2 ml-3 space-y-1 border-l border-line pl-4">
-          <p className="whitespace-pre-wrap break-words px-2 py-1 text-ui-sm leading-relaxed text-muted">{plan.message}</p>
+          {plan.message && <p className="whitespace-pre-wrap break-words px-2 py-1 text-ui-sm leading-relaxed text-muted">{plan.message}</p>}
+          {!!plan.attachments?.length && (
+            <div className="flex flex-wrap gap-x-3 gap-y-1 px-2 py-1 text-ui-sm text-muted">
+              {plan.attachments.map(item => (
+                <span key={item.id} title={item.path || item.name} className="inline-flex min-w-0 items-center gap-1">
+                  <IconPaperclip size={12} /><span className="truncate">{attachmentDisplayLabel(item)}</span>
+                </span>
+              ))}
+            </div>
+          )}
           <div className="flex items-center gap-1.5 px-2 pt-1 text-ui-sm font-medium"><IconHistory size={13} />{msg("运行历史")}</div>
           {last ? <ul>{plan.runs.map(run => <RunRow key={run.tabId} run={run} />)}</ul>
             : <p className="px-2 py-2 text-ui-sm text-muted">{msg("暂无运行记录")}</p>}

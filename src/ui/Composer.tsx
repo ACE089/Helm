@@ -110,7 +110,7 @@ import {
   resolveComposerSubmitMode,
   segmentsStructurallyEqual,
   segmentsToPlainText,
-  serializeDraftForSend,
+  prepareDraftForQueue,
   shouldCollapsePastedText,
   textToSegments,
   type AttachmentItem,
@@ -409,6 +409,14 @@ function detectEditorTrigger(editor: HTMLElement): ActiveTrigger | null {
   }
 
   return null;
+}
+
+function scheduleSeed(tab: TabState) {
+  const { promptText, attachments } = prepareDraftForQueue(
+    tab.segments.length ? tab.segments : textToSegments(tab.draft),
+    normalizeAttachments(tab.attachments, imagesToAttachments(tab.images)), tab.cwd,
+  );
+  return { message: promptText, attachments };
 }
 
 function KindIcon({ kind, size = 14 }: { kind: AttachmentKind; size?: number }) {
@@ -3929,10 +3937,6 @@ export function Composer({
           setPlusOpen(false);
           const state = useApp.getState();
           const source = state.tabs[tab.id] ?? state.welcomeTab;
-          if (source.images.length || source.attachments.some(item => item.kind === "image" || !item.path)) {
-            showToast(msg("定时消息仅支持文本和本地文件引用"), "warn");
-            return;
-          }
           setScheduledDraft(source);
         },
       });
@@ -4981,15 +4985,13 @@ export function Composer({
 
       {scheduledDraft && (
         <ScheduleEditor source={scheduledDraft} close={() => setScheduledDraft(null)}
-          seed={{ message: serializeDraftForSend(
-            scheduledDraft.segments.length ? scheduledDraft.segments : textToSegments(scheduledDraft.draft),
-            scheduledDraft.attachments, scheduledDraft.cwd,
-          ).text }}
+          seed={scheduleSeed(scheduledDraft)}
           onSaved={() => {
             const state = useApp.getState();
             const current = state.tabs[scheduledDraft.id] ?? state.welcomeTab;
             if (current.id === scheduledDraft.id && current.segments === scheduledDraft.segments &&
-                current.attachments === scheduledDraft.attachments && current.draft === scheduledDraft.draft) {
+                current.attachments === scheduledDraft.attachments && current.images === scheduledDraft.images &&
+                current.draft === scheduledDraft.draft) {
               mainComposerUndoRegistry.delete(current.id);
               state.applyComposerUndoSnapshot(current.id, [], []);
             }

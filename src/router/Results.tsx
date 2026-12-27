@@ -1,25 +1,27 @@
 import { memo, useState } from "react";
-import { useApp } from "../app-store";
+import { canRunWorker, useApp } from "../app-store";
+import { attachmentDisplayLabel } from "../chat/composer-model";
 import { harnessLabel, type HarnessId } from "../harness";
 import { msg, useUiLanguage } from "../locale";
 import { useReviewStore } from "../review/store";
 import {
+  HarnessIcon,
   IconAlertCircle,
   IconArrowLeft,
   IconChevronDown,
   IconChevronRight,
-  IconHarnessAntigravity,
-  IconHarnessClaude,
-  IconHarnessCodex,
+  IconClock,
   IconRouter,
   IconSparkles,
   IconTarget,
 } from "../ui/Icons";
-import { findSummary, findTab, openReference, sameTarget } from "./catalog";
+import { ScheduleEditor, ruleLabel, scheduleDate, type ScheduleSeed } from "../ui/ScheduleEditor";
+import { scheduleRuntime } from "../ui/ScheduleRuntimePicker";
+import { findSummary, findTab, openReference, resolveWorkerSelection, sameTarget, workspaces } from "./catalog";
 import { sendRouter } from "./controller";
-import { configure, loadOlder, useRouter, type DispatchProposal, type Exchange, type Job, type Reference } from "./ledger";
+import { configure, loadOlder, updateRequest, useRouter, type DispatchProposal, type Exchange, type Job, type Reference } from "./ledger";
 import { RouterMarkdown } from "./RouterMarkdown";
-import { decideProposal } from "./tools";
+import { decideProposal, describeError } from "./tools";
 import { isAllStoppedBatch, summarizeBatchJobs } from "./ui-state";
 
 function jobStatusLabel(status: Job["status"]): string {
@@ -45,8 +47,7 @@ const bubble =
 const prose = "select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere]";
 
 export function AgentIcon({ id, size = 15, className = "shrink-0" }: { id: HarnessId; size?: number; className?: string }) {
-  const Icon = id === "codex" ? IconHarnessCodex : id === "claude" ? IconHarnessClaude : IconHarnessAntigravity;
-  return <Icon size={size} className={className} />;
+  return <HarnessIcon id={id} size={size} className={className} />;
 }
 
 const projectName = (cwd: string) => cwd.split("/").filter(Boolean).at(-1) || cwd;
@@ -459,6 +460,51 @@ export function Report({ row }: { row: Exchange }) {
   );
 }
 
+function ScheduleProposal({ id, proposal }: { id: string; proposal: DispatchProposal }) {
+  const { target, message, schedule, attachments } = proposal;
+  const busy = useRouter(s => !!s.busy);
+  const [seed, setSeed] = useState<ScheduleSeed>();
+  if (!schedule) return null;
+  const review = () => {
+    const state = useApp.getState();
+    try {
+      if (!workspaces(state).some(w => w.cwd === target.cwd)) throw new Error(msg("工作区已失效，请重新选择"));
+      if (!canRunWorker(state, target.harness)) throw new Error(msg("指定的 Agent 不可用，请检查其运行环境"));
+      const selection = resolveWorkerSelection(state, target.harness, proposal.model, proposal.effort);
+      setSeed({ title: target.title, cwd: target.cwd, message, rule: schedule, attachments,
+        runtime: scheduleRuntime(target.harness, target.cwd, undefined, selection) });
+      useRouter.setState({ issue: undefined });
+    } catch (error) {
+      useRouter.setState({ issue: describeError(error) });
+    }
+  };
+  const dismiss = (savedTitle?: string) => updateRequest(id, row => {
+    const remaining = row.proposals?.filter(p => p.target.id !== target.id);
+    return { ...row, proposals: remaining?.length ? remaining : undefined,
+      scheduledTitles: savedTitle ? [...(row.scheduledTitles ?? []), savedTitle] : row.scheduledTitles };
+  });
+  return (
+    <div className="router-proposal-card space-y-2 rounded-xl p-3.5 text-ui">
+      <div className="flex flex-wrap items-center gap-1.5 text-ui-sm font-medium">
+        <IconClock size={14} />
+        {msg("定时消息")} · {schedule.frequency === "once" ? scheduleDate(schedule.at) : ruleLabel(schedule)}
+      </div>
+      <div className="flex items-center gap-1.5 text-ui-xs text-muted" title={where(target)}>
+        <AgentIcon id={target.harness} size={13} />
+        <span className="shrink-0 text-ink">{harnessLabel(target.harness)}</span>
+        <span className="truncate">{[target.cwd, proposal.model, proposal.effort].filter(Boolean).join(" · ")}</span>
+      </div>
+      <p className={prose + " max-h-48 overflow-y-auto border-l-2 border-blue/50 pl-3 leading-relaxed"}>{message}</p>
+      {!!attachments?.length && <p className="truncate text-ui-sm text-muted">{attachments.map(attachmentDisplayLabel).join(" · ")}</p>}
+      <div className="flex items-center justify-end gap-1.5 pt-1">
+        <button type="button" disabled={busy} className={action} onClick={() => dismiss()}>{msg("取消")}</button>
+        <button type="button" disabled={busy} className={primary} onClick={review}>{msg("查看并确认")}</button>
+      </div>
+      {seed && <ScheduleEditor seed={seed} close={() => setSeed(undefined)} onSaved={input => dismiss(input.title)} />}
+    </div>
+  );
+}
+
 function ProposalItem({ proposal }: { proposal: DispatchProposal }) {
   const { target, message, create } = proposal;
   const title = useReferenceTitle(target);
@@ -478,6 +524,9 @@ function ProposalItem({ proposal }: { proposal: DispatchProposal }) {
 function Proposal({ id, proposals }: { id: string; proposals: DispatchProposal[] }) {
   useUiLanguage();
   const busy = useRouter((s) => !!s.busy);
+  if (proposals.some(p => p.schedule)) {
+    return proposals.map(p => <ScheduleProposal key={p.target.id} id={id} proposal={p} />);
+  }
   return (
     <div className="router-proposal-card rounded-xl p-3.5 text-ui">
       <ul className="divide-y divide-line">
@@ -518,7 +567,7 @@ export const ConversationRow = memo(function ConversationRow({ row }: { row: Exc
   return (
     <div className="space-y-3">
       <p className={bubble}>{row.prompt}</p>
-      {(row.answer || row.error || row.jobs.length > 0 || !!row.proposals?.length) && (
+      {(row.answer || row.error || row.jobs.length > 0 || !!row.proposals?.length || !!row.scheduledTitles?.length) && (
         <div data-answer className="flex items-center gap-2 pt-2 text-ui-sm text-muted">
           <AgentIcon id={row.harness} size={16} />
           <span className="font-semibold text-ink">{harnessLabel(row.harness)}</span>
@@ -543,6 +592,13 @@ export const ConversationRow = memo(function ConversationRow({ row }: { row: Exc
         </div>
       )}
       {!!row.proposals?.length && <Proposal id={row.id} proposals={row.proposals} />}
+      {!!row.scheduledTitles?.length && (
+        <button type="button" className={action + " max-w-full"} onClick={() => useApp.getState().showSchedules()}>
+          <IconClock size={13} />
+          <span className="truncate">{msg("已添加到定时消息")} · {row.scheduledTitles.join("、")}</span>
+          <IconChevronRight size={12} />
+        </button>
+      )}
       {row.jobs.length > 0 && <Batch row={row} />}
     </div>
   );

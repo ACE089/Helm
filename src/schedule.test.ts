@@ -87,19 +87,28 @@ describe("schedule rules and nextOccurrence", () => {
     expect(nextOccurrence(rule, new Date(2026, 11, 31, 10, 0).getTime())).toBe(new Date(2027, 0, 31, 10, 0).getTime());
   });
 
-  it("rejects invalid rules, Antigravity, interactive slash commands, and malformed plans", () => {
+  it("accepts Antigravity only for auto-send plans explicitly saved for that harness", () => {
+    const input = baseInput({ runtime: { ...baseInput().runtime, harness: "antigravity" } });
+    const plan: ScheduledMessage = { ...input, id: "schedule", status: "active", cursor: 1000, runs: [] };
+    expect(supportsScheduling("antigravity")).toBe(true);
+    expect(validInput(input)).toBe(true);
+    expect(validInput({ ...input, message: "/usage" })).toBe(false);
+    expect(validPlan(plan)).toBe(false);
+    expect(validPlan({ ...plan, antigravityAutoSend: true })).toBe(true);
+  });
+
+  it("rejects invalid rules, unknown harnesses, interactive slash commands, and malformed plans", () => {
     expect(supportsScheduling("claude")).toBe(true);
     expect(supportsScheduling("codex")).toBe(true);
     expect(supportsScheduling("kimi")).toBe(true);
     expect(supportsScheduling("plugin.custom-agent")).toBe(true);
-    expect(supportsScheduling("antigravity")).toBe(false);
+    expect(supportsScheduling("unknown")).toBe(false);
 
     expect(validRule({ frequency: "daily", time: "24:00" })).toBe(false);
     expect(validRule({ frequency: "weekly", time: "09:00", weekdays: [] })).toBe(false);
     expect(validRule({ frequency: "monthly", time: "09:00", day: 32 })).toBe(false);
 
     expect(validInput(baseInput())).toBe(true);
-    expect(validInput(baseInput({ runtime: { ...baseInput().runtime, harness: "antigravity" } }))).toBe(false);
     expect(validInput(baseInput({ message: "/btw check this" }))).toBe(false);
     expect(validInput(baseInput({ message: "/compact" }))).toBe(false);
     expect(validInput(baseInput({ cwd: "relative/path" }))).toBe(false);

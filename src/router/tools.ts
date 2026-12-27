@@ -2,6 +2,7 @@ import { canRunWorker, dispatchWorker, prepareWorker, useApp } from "../app-stor
 import type { RouterCall } from "../bridge";
 import { HARNESSES, type HarnessId } from "../harness";
 import { msg } from "../locale";
+import { dateInput, localTime, nextOccurrence, timeInput, WEEKDAYS, type ScheduleRule } from "../schedule";
 import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
 import { memoryTools, runMemoryTool } from "./memory";
 import { configure, updateRequest, useRouter, type DispatchProposal, type Reference } from "./ledger";
@@ -26,7 +27,27 @@ function sameDispatch(proposal: DispatchProposal, target: Reference, message: st
     : sameTarget(target, proposal.target));
 }
 
+function scheduleRule(args: Record<string, string | undefined>): ScheduleRule {
+  const { frequency, date, time = "", weekdays, day } = args;
+  let rule: ScheduleRule | undefined;
+  if (frequency === "once" && date && !weekdays && !day) {
+    rule = { frequency, at: localTime(date, time) };
+  } else if (frequency === "daily" && !date && !weekdays && !day) {
+    rule = { frequency, time };
+  } else if (frequency === "weekly" && !date && !day && weekdays && /^[1-7](?:\s*,\s*[1-7])*$/.test(weekdays)) {
+    const days = weekdays.split(",").map(n => Number(n) % 7);
+    rule = { frequency, time, weekdays: WEEKDAYS.filter(d => days.includes(d)) };
+  } else if (frequency === "monthly" && !date && !weekdays && day && /^\d{1,2}$/.test(day)) {
+    rule = { frequency, time, day: Number(day) };
+  }
+  if (!rule || nextOccurrence(rule, Date.now()) === null) throw new Error("请指定有效的本地发送时间，单次发送必须在未来");
+  return rule;
+}
+
+// A scheduled proposal can only be saved through the user-facing schedule editor.
+// It must never enter the immediate Worker queue, even after restoring a conversation.
 function deliver(id: string, proposal: DispatchProposal) {
+  if (proposal.schedule) throw new Error(msg("定时消息配置无效"));
   const { target, message, create } = proposal;
   const row = findRequest(id);
   // A pending proposal can outlive the active model source.
@@ -47,6 +68,7 @@ export function decideProposal(id: string, accept: boolean) {
   const { proposals } = findRequest(id);
   if (!proposals?.length || useRouter.getState().busy) return;
   if (!accept) return updateRequest(id, e => ({ ...e, proposals: undefined }));
+  if (proposals.some(p => p.schedule)) return;
 
   useRouter.setState({ issue: undefined });
   const spaces = workspaces();
@@ -82,6 +104,7 @@ export const activity:Record<string,string> = {
   get get_task() { return msg("正在读取进度"); },
   get create_worker() { return msg("正在创建会话"); },
   get send_message() { return msg("正在转交消息"); },
+  get schedule_message() { return msg("正在准备定时消息"); },
   get open_session() { return msg("正在定位会话"); },
   get search_memory() { return msg("正在读取记忆"); },
   get save_memory() { return msg("正在保存记忆"); },
@@ -90,11 +113,19 @@ export const activity:Record<string,string> = {
   get search_router_history() { return msg("正在检索历史对话"); },
 };
 
+// A mistaken immediate tool call must not turn an obvious scheduling request
+// into an early send. Mentioning the feature in a development task is common.
+function requestsSchedule(prompt: string) {
+  return /(?:定时(?:发送|发给|让|派)|预约发送)(?!功能|按钮|界面|问题|失败)|(?:创建|新建|安排|设置|添加)(?:一[个条])?定时(?:消息|任务)(?!功能)/.test(prompt) ||
+    /(?:每天|每日|每周|每月|每个?工作日|明天|后天|今晚|明早|今天|\d{4}-\d{2}-\d{2}).{0,16}\d{1,2}\s*(?:[:：]\d{2}|点|时)(?!的|发生)|\d+\s*(?:分钟|小时|天)后.{0,12}(?:发|派|让)/.test(prompt) ||
+    /\b(?:schedule (?:a |an )?(?:message|task|send)|every (?:day|weekday|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday) at|tomorrow at)\b/i.test(prompt);
+}
+
 export async function runTool(id:string, call:RouterCall) {
   const {tool}=call;
   const args=call.arguments as Record<string,string|undefined>;
   const row=findRequest(id);
-  const {prefs,busy}=useRouter.getState();
+  const {prefs,busy,turnAttachments}=useRouter.getState();
   if (id!==busy || row.finished || row.summaryOf) throw new Error("当前轮次不允许此操作");
   useRouter.setState({activity:activity[tool]});
   const state=useApp.getState();
@@ -107,9 +138,13 @@ export async function runTool(id:string, call:RouterCall) {
     if (useRouter.getState().busy!==id) throw new Error("查询已取消");
     return result;
   }
-  if (tool==="list_workspaces") return {workspaces:spaces,agents:agents.map(h=>({
-    id:h.id,models:workerModelsFor(state,h.id)
-  })),defaultHarness:state.settings.defaultHarness==="recent"?state.welcomeTab.harness:state.settings.defaultHarness};
+  if (tool==="list_workspaces") {
+    const now = new Date();
+    return {workspaces:spaces,agents:agents.map(h=>({
+      id:h.id,models:workerModelsFor(state,h.id)
+    })),defaultHarness:state.settings.defaultHarness==="recent"?state.welcomeTab.harness:state.settings.defaultHarness,
+      localNow: dateInput(now) + " " + timeInput(now)};
+  }
   if (tool==="search_sessions") {
     const result=await searchSessions(args.query??"",workspace?.cwd,args.harness,args.before,args.after);
     if (useRouter.getState().busy!==id) throw new Error("查询已取消");
@@ -134,17 +169,24 @@ export async function runTool(id:string, call:RouterCall) {
     await openReference(ref);
     return {opened:true};
   }
-  if(tool!=="send_message" && tool!=="create_worker") throw new Error("未知调度工具");
+  const scheduling = tool === "schedule_message";
+  if(tool!=="send_message" && tool!=="create_worker" && !scheduling) throw new Error("未知调度工具");
   // A remembered target selects a recipient. It does not turn a lookup into an instruction.
-  const noDispatch=/(?:不要|别|禁止|不用|不需要|无需)(?:再|给.{0,15})?(?:发|派|转发|新建|创建|执行|调用)|\b(?:do not|don't|never) (?:send|dispatch|create)\b/i.test(row.prompt);
+  const noDispatch=/(?:不要|别|禁止|不用|不需要|无需)(?:再|给.{0,15})?(?:发|派|转发|新建|创建|执行|调用|定时|预约)|\b(?:do not|don't|never) (?:send|dispatch|create|schedule)\b/i.test(row.prompt);
   const query=/只(?:查|看|问)|查(?:找|询)|在哪个会话|总结|进度|到哪了|修好了吗|\b(status|progress|locate|find|summarize)\b/i.test(row.prompt);
   const direct=/发给|转发|请发|派给|安排|新建|创建|让.{0,20}(?:继续|检查|修复)|\b(send|dispatch|create)\b/i.test(row.prompt);
   const declined = /^(?:先?不用了?|先?不要了?|不需要了?|算了|先不做|以后再说|no(?: thanks)?|not now)[。！.! ]*$/i.test(row.prompt.trim());
   const recommendation = /(?:是否|要不要|值不值得|适不适合|建议|有哪些|哪个会话|能不能推荐|should I|would you recommend)/i.test(row.prompt);
-  if (noDispatch || declined || ((query || recommendation) && !direct))
-    throw new Error("本轮是查询，请勿派发任务");
-  const create=tool==="create_worker";
+  const timed = !!turnAttachments?.length || requestsSchedule(row.prompt);
+  const create=tool==="create_worker" || scheduling;
   const pending=row.proposals ?? [];
+  if (noDispatch || declined) throw new Error("本轮是查询，请勿派发任务");
+  if (!scheduling && (timed || pending.some(p => p.schedule)))
+    throw new Error("定时任务请用 schedule_message，不要立即派发");
+  if ((query || recommendation) && !direct && !timed)
+    throw new Error("本轮是查询，请勿派发任务");
+  if (scheduling && (row.jobs.length || pending.some(p => !p.schedule)))
+    throw new Error("本轮已有即时派发，请单独创建定时消息");
   if (pending.length && (!create || pending.some(proposal => !proposal.create)))
     throw new Error("等待用户选择，不可重复派发");
   const message=args.message?.trim();
@@ -153,10 +195,20 @@ export async function runTool(id:string, call:RouterCall) {
   let clear=false;
   if (create) {
     if(!workspace) throw new Error("请先明确工作区");
+    if (scheduling && !args.harness) throw new Error("请先明确接收定时消息的 Agent");
     const harness=(args.harness || (state.settings.defaultHarness==="recent" ? state.welcomeTab.harness : state.settings.defaultHarness)) as HarnessId;
     if(!agents.some(h=>h.id===harness)) throw new Error("指定的 Agent 不可用，请检查其运行环境");
     const title=args.title?.trim() || message.slice(0,52);
     target={id:crypto.randomUUID(),cwd:workspace.cwd,title,harness};
+    if (scheduling) {
+      const schedule = scheduleRule(args);
+      const selection = resolveWorkerSelection(state, harness, args.model, args.effort);
+      const duplicate = pending.some(p => sameDispatch(p, target, message) &&
+        p.model === selection.model && p.effort === selection.effort && JSON.stringify(p.schedule) === JSON.stringify(schedule));
+      if (!duplicate) updateRequest(id, e => ({ ...e, proposals: [...pending, { target, message, create, schedule, ...selection }] }));
+      return { sent: false, status: "awaiting_confirmation",
+        reason: "已生成定时消息草稿。请用户在卡片中核对并保存。尚未创建计划或发送消息，不要重复派发。" };
+    }
     clear=explicitlyNames(row.prompt,workspace.cwd) ||
       (explicitlyNames(row.prompt,workspace.name) && spaces.filter(w=>w.name===workspace.name).length===1);
   } else {

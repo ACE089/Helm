@@ -1,12 +1,14 @@
 import { create } from "zustand";
 import { hasScheduleSlot, isScheduleRuntimePending, sendScheduledMessage, useApp, type TabState } from "./app-store";
 import { bridge } from "./bridge";
+import type { AttachmentItem } from "./chat/composer-model";
 import { msg } from "./locale";
 import { routerPath } from "./router/ledger";
 import {
-  dueAt, nextOccurrence, validInput, validPlan,
+  dueAt, nextOccurrence, scheduleAttachmentIssue, validInput, validPlan,
   type ScheduleInput, type ScheduledMessage, type ScheduleRun,
 } from "./schedule";
+import { readAttachments, removeImages, storeAttachments } from "./schedule-images";
 
 const STORAGE_KEY = "helm.scheduled-messages.v1";
 const HISTORY_LIMIT = 20;
@@ -61,17 +63,37 @@ export function loadSchedules() {
   }
 }
 
-export function saveSchedule(input: ScheduleInput, id?: string, now = Date.now()): boolean {
-  const { plans, ready } = useSchedules.getState();
+function discardImages(items?: AttachmentItem[]) {
+  void removeImages(items).catch(() => useApp.getState().showToast(msg("未能清理定时消息的本地图片"), "warn"));
+}
+
+export async function saveSchedule(input: ScheduleInput, id?: string, now?: number): Promise<boolean> {
+  if (!validInput(input) || routerPath(input.cwd) || scheduleAttachmentIssue(input.runtime.harness, input.attachments)) return false;
+  let attachments: AttachmentItem[] | undefined;
+  if (input.attachments?.length) {
+    try {
+      attachments = await storeAttachments(input.attachments);
+    } catch {
+      return false;
+    }
+  }
+  // A send, edit or deletion could have happened while the images were being saved.
+  const { plans, ready, storageError } = useSchedules.getState();
   const previous = plans.find(plan => plan.id === id);
-  if (!ready || (id && !previous) || !validInput(input) || routerPath(input.cwd) ||
-      nextOccurrence(input.rule, now) === null) return false;
+  const cursor = now ?? Date.now();
+  if (!ready || storageError || (id && !previous) || routerPath(input.cwd) || nextOccurrence(input.rule, cursor) === null) {
+    discardImages(attachments);
+    return false;
+  }
   const saved: ScheduledMessage = {
-    ...input, id: previous?.id ?? crypto.randomUUID(), cursor: now,
+    ...input, attachments, id: previous?.id ?? crypto.randomUUID(), cursor,
+    antigravityAutoSend: input.runtime.harness === "antigravity" ? true : undefined,
     status: previous?.status === "paused" ? "paused" : "active",
     runs: previous?.runs ?? [],
   };
-  return persist(previous ? plans.map(plan => plan === previous ? saved : plan) : [saved, ...plans]);
+  const ok = persist(previous ? plans.map(plan => plan === previous ? saved : plan) : [saved, ...plans]);
+  discardImages(ok ? previous?.attachments : attachments);
+  return ok;
 }
 
 export function pauseSchedule(id: string, paused: boolean, now = Date.now()): boolean {
@@ -87,7 +109,10 @@ export function pauseSchedule(id: string, paused: boolean, now = Date.now()): bo
 }
 
 export function deleteSchedule(id: string) {
-  return persist(useSchedules.getState().plans.filter(plan => plan.id !== id));
+  const { plans } = useSchedules.getState();
+  if (!persist(plans.filter(plan => plan.id !== id))) return false;
+  discardImages(plans.find(plan => plan.id === id)?.attachments);
+  return true;
 }
 
 function recordRun(id: string, update: Partial<ScheduleRun>) {
@@ -114,8 +139,46 @@ function observeRun(id: string, tabId: string, tab?: TabState) {
   });
 }
 
-// Claim synchronously before any async launch. Advancing from now collapses
-// sleep or downtime into a single send instead of draining stale occurrences.
+const reading = new WeakSet<ScheduledMessage>();
+
+// Only the same, still-active plan can be claimed after loading its attachments.
+// Reserve the slot synchronously with the claim, as for ordinary text sends.
+function claim(plan: ScheduledMessage, now: number, attachments?: AttachmentItem[], error?: string) {
+  const { plans, ready, storageError } = useSchedules.getState();
+  if (!ready || storageError || !plans.includes(plan) || isScheduleRuntimePending(plan.runtime.harness) || !hasScheduleSlot()) return;
+  const tabId = "tab-" + crypto.randomUUID();
+  const run: ScheduleRun = { at: now, tabId, cwd: plan.cwd, harness: plan.runtime.harness, status: "running" };
+  const claimed: ScheduledMessage = {
+    ...plan, cursor: now, status: plan.rule.frequency === "once" ? "completed" : "active",
+    runs: [run, ...plan.runs].slice(0, HISTORY_LIMIT),
+  };
+  if (!persist(plans.map(item => item === plan ? claimed : item))) return;
+  if (error) return recordRun(plan.id, { tabId, status: "failed", error });
+  void sendScheduledMessage(tabId, { ...plan, attachments }).catch(error => {
+    recordRun(plan.id, { tabId, status: "failed", error: String(error instanceof Error ? error.message : error).slice(0, 400) });
+  });
+}
+
+async function prepareDelivery(plan: ScheduledMessage, now: number, items: AttachmentItem[]) {
+  reading.add(plan);
+  try {
+    // Files are live references. Images, including screenshots, have local snapshots.
+    for (const item of items) {
+      if (item.kind === "image") continue;
+      try {
+        await bridge.inspectFile(item.path!);
+      } catch {
+        return claim(plan, now, undefined, msg("找不到定时消息的文件，请重新添加：{name}", { name: item.name }));
+      }
+    }
+    const loaded = await readAttachments(items).catch(() => undefined);
+    if (!loaded) return claim(plan, now, undefined, msg("无法读取定时消息的图片，请重新添加"));
+    claim(plan, now, loaded);
+  } finally {
+    reading.delete(plan);
+  }
+}
+
 export function runDueMessages(now = Date.now()) {
   const { plans, ready, storageError } = useSchedules.getState();
   if (!ready || storageError) return;
@@ -125,18 +188,8 @@ export function runDueMessages(now = Date.now()) {
     if (plan.runs[0]?.status === "running") continue;
     if (isScheduleRuntimePending(plan.runtime.harness)) continue;
     if (!hasScheduleSlot()) break;
-    const current = useSchedules.getState().plans;
-    if (!current.includes(plan)) continue;
-    const tabId = "tab-" + crypto.randomUUID();
-    const run: ScheduleRun = { at: now, tabId, cwd: plan.cwd, harness: plan.runtime.harness, status: "running" };
-    const claimed: ScheduledMessage = {
-      ...plan, cursor: now, status: plan.rule.frequency === "once" ? "completed" : "active",
-      runs: [run, ...plan.runs].slice(0, HISTORY_LIMIT),
-    };
-    if (!persist(current.map(item => item === plan ? claimed : item))) return;
-    void sendScheduledMessage(tabId, plan).catch(error => {
-      recordRun(plan.id, { tabId, status: "failed", error: String(error instanceof Error ? error.message : error).slice(0, 400) });
-    });
+    if (!plan.attachments?.length) claim(plan, now);
+    else if (!reading.has(plan)) void prepareDelivery(plan, now, plan.attachments);
   }
 }
 

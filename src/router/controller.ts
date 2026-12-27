@@ -1,5 +1,6 @@
 import { useApp } from "../app-store";
 import { bridge, type RouterCall, type SessionEventPayload } from "../bridge";
+import { normalizeAttachments } from "../chat/composer-model";
 import { createChatState, reduceChat } from "../chat/reducer";
 import type { ChatState } from "../chat/types";
 import { isAcp, type HarnessId } from "../harness";
@@ -13,6 +14,8 @@ import { currentBinding, describeError, runTool } from "./tools";
 
 export const IDLE_RELEASE = 5 * 60_000, IDLE_ROTATE = 30 * 60_000;
 const TURN_FALLBACK = 30;
+// Codex persists dynamic tools at thread creation and reuses them on resume.
+const CODEX_TOOLS_VERSION = 2;
 const HANDOFF = { rows: 5, prompt: 200, answer: 400, total: 2400 };
 
 type Process = {
@@ -92,7 +95,7 @@ export function newRouterConversation() {
   configure({...freshSession,bound:undefined,handoff:undefined,topic:undefined});
   for(const row of useRouter.getState().entries) if(row.proposals?.length) updateRequest(row.id,e=>({...e,proposals:undefined}));
   const latestAt=useRouter.getState().entries.at(-1)?.at??0;
-  useRouter.setState({draft:"",report:undefined,titlePreview:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
+  useRouter.setState({draft:"",draftAttachments:[],report:undefined,titlePreview:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
 }
 
 export function setRouterModel(harness:HarnessId, model?:string) {
@@ -130,7 +133,7 @@ export function needsRotation(chat:ChatState|undefined,turns:number) {
 }
 
 function finish(error?:string,exhausted=false,answer="") {
-  const {busy,chat,prefs,titlePreview}=useRouter.getState();
+  const {busy,chat,prefs,titlePreview,turnAttachments}=useRouter.getState();
   if(!busy) return;
   if (titlePreview) {
     let suggestions = titlePreview.suggestions;
@@ -145,10 +148,21 @@ function finish(error?:string,exhausted=false,answer="") {
     useRouter.setState({ busy: undefined, activity: undefined, titlePreview: { suggestions, message: error } });
     return;
   }
-  updateRequest(busy,e=>({...e,finished:true,error,proposals:error?undefined:e.proposals}));
+  // Keep local files out of the model context and attach them only to reviewable drafts.
+  // If the Router needs clarification, leave them in the composer for the reply.
+  let restore = turnAttachments;
+  updateRequest(busy, e => {
+    let proposals = error ? undefined : e.proposals;
+    if (turnAttachments && proposals?.some(p => p.schedule)) {
+      proposals = proposals.map(p => p.schedule ? { ...p, attachments: turnAttachments } : p);
+      restore = undefined;
+    }
+    return { ...e, finished: true, error, proposals };
+  });
   const turns=(prefs.turns??0)+1;
   configure({lastActivity:Date.now(),turns});
-  useRouter.setState({busy:undefined,activity:undefined,chat:undefined});
+  useRouter.setState(s => ({busy:undefined,activity:undefined,chat:undefined,turnAttachments:undefined,
+    draftAttachments: restore ? normalizeAttachments(restore, s.draftAttachments) : s.draftAttachments}));
   if(exhausted||(!error&&needsRotation(chat,turns))) rotateNative();
   else if(error || live?.authStale) void close();
   else idleTimer=setTimeout(()=>void close(),IDLE_RELEASE);
@@ -187,7 +201,8 @@ function receive({tabId,event}:SessionEventPayload) {
   const chat=reduceChat(live.chat,event,Date.now());
   live.chat=chat;
   if (!live.titleTargets && chat.sessionId && chat.sessionId!==prefs.threads[live.harness]) {
-    configure({threads:{...prefs.threads,[live.harness]:chat.sessionId}});
+    configure({threads:{...prefs.threads,[live.harness]:chat.sessionId},
+      ...(live.harness === "codex" && {codexToolsVersion: CODEX_TOOLS_VERSION})});
   }
   if (injecting && injecting.harness===live.harness && chat.sessionId) {
     configure({injected:{thread:live.harness+":"+chat.sessionId,projects:injecting.projects}});
@@ -309,11 +324,12 @@ export async function previewTitles() {
 }
 
 export async function sendRouter(prompt:string,summary?:Exchange) {
-  const {busy,loaded}=useRouter.getState();
+  const {busy,loaded,draftAttachments}=useRouter.getState();
   if(busy||!loaded||!prompt.trim()||!useRouter.getState().prefs.path) return;
   const now=Date.now();
   const earlier=useRouter.getState().prefs;
-  if(earlier.lastActivity && now-earlier.lastActivity>IDLE_ROTATE && (earlier.threads[earlier.harness]||live)) rotateNative();
+  const staleTools = earlier.harness === "codex" && earlier.threads.codex && earlier.codexToolsVersion !== CODEX_TOOLS_VERSION;
+  if(staleTools || (earlier.lastActivity && now-earlier.lastActivity>IDLE_ROTATE && (earlier.threads[earlier.harness]||live))) rotateNative();
   if(!useRouter.getState().prefs.topic) configure({topic:crypto.randomUUID()});
   const prefs=useRouter.getState().prefs;
   const id=crypto.randomUUID();
@@ -324,8 +340,9 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
   const entry:Exchange={id,at:now,prompt:prompt.trim(),harness,answer:"",refs:[],jobs:[],summaryOf:summary?.id};
   addRequest(entry);
   const stale=()=>useRouter.getState().busy!==id||gen!==generation;
+  const turnAttachments = !summary && draftAttachments.length ? draftAttachments : undefined;
   useRouter.setState({titlePreview:undefined,activity:msg("正在连接 {agent}", { agent: harness==="claude"?"Claude":harness==="codex"?"Codex":"Antigravity" }),
-    ...(summary?{}:{draft:""})});
+    ...(summary?{}:{draft:"",draftAttachments:[],turnAttachments})});
   try {
     const cwd=await bridge.routerWorkspaceValidate(prefs.path,protectedPaths());
     await shuttingDown;
@@ -346,7 +363,8 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
     if (!proc || stale()) return;
     const message=summary ? summaryPrompt(summary) : entry.prompt+(bound ?
       "\n\n[Helm 当前唯一绑定，仅适用于指向它的后续请求] "+JSON.stringify({sessionId:bound.id,project:bound.cwd,title:bound.title,agent:bound.harness}):
-      "\n\n[Helm 当前未绑定目标。使用工具查找，目标不明确时先询问。]")+memory;
+      "\n\n[Helm 当前未绑定目标。使用工具查找，目标不明确时先询问。]")+
+      (turnAttachments ? "\n\n[Helm 本轮含定时消息附件，仅在用户确认后交给目标智能体。你无法读取附件。请用 schedule_message 生成草稿，缺少时间等信息先询问，禁止即时派发。]" : "")+memory;
     const mode=summary?"summary":"dispatch";
     proc.chat=reduceChat({...proc.chat,items:[]},{kind:"local_user",text:entry.prompt,images:[]},Date.now());
     useRouter.setState({chat:proc.chat,activity:undefined});

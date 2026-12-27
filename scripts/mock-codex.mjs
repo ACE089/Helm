@@ -167,7 +167,8 @@ for await (const line of createInterface({input: process.stdin})) {
           assert.equal(p.config.features.shell_tool, false);
           assert.equal(p.config.mcp_servers.unrelated.enabled, false);
           if (method === "thread/start") {
-            assert.equal(p.dynamicTools.length, 11);
+            assert.equal(p.dynamicTools.length, 12);
+            assert(p.dynamicTools.some(tool => tool.name === "schedule_message"));
             assert(p.dynamicTools.every(tool => tool.type === "function"));
           } else {
             assert(!p.dynamicTools, "use saved tools on resume");

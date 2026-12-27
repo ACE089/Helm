@@ -397,6 +397,58 @@ describe("Router in Task Center",()=>{
     }
   });
 
+  it("rotates a pre-scheduling Codex Router thread and previews a timed Antigravity message", async () => {
+    setRouterModel("codex");
+    configure({ bound: undefined, threads: { codex: "old-router" }, codexToolsVersion: undefined });
+    const before = starts.mock.calls.length;
+    await sendRouter("每个工作日 09:00 在 app 项目让 Antigravity 发送「检查昨天的提交」");
+    await vi.waitFor(() => expect(last().finished).toBe(true), wait);
+    expect(starts.mock.calls.slice(before).map(([args]) => args)).toEqual([
+      expect.objectContaining({ harness: "codex", router: true, resumeSessionId: null }),
+    ]);
+    expect(last().jobs).toEqual([]);
+    expect(last().proposals?.[0]).toMatchObject({
+      message: "检查昨天的提交", target: { harness: "antigravity", cwd: path },
+      schedule: { frequency: "weekly", weekdays: [1, 2, 3, 4, 5], time: "09:00" },
+    });
+    const thread = useRouter.getState().prefs.threads.codex;
+    expect(thread).toBeTruthy();
+    setRouterModel("codex");
+    await sendRouter("查找昨天的提交");
+    await vi.waitFor(() => expect(last().finished).toBe(true), wait);
+    expect(starts.mock.calls.at(-1)?.[0].resumeSessionId).toBe(thread);
+  });
+
+  it("keeps a pasted image and a file local through clarification and attaches them only to the schedule draft", async () => {
+    const image = { id: "pasted", name: "clipboard.png", index: 1, kind: "image" as const,
+      mediaType: "image/png", data: "c2NyZWVuc2hvdA==" };
+    const file = { id: "spec", name: "spec.md", index: 1, kind: "doc" as const, path: "/example/spec.md" };
+    const items = [image, file];
+    const before = workerCalls.mock.calls.length;
+    useRouter.setState({ draftAttachments: items });
+    await sendRouter("请在 app 新建任务，检查截图和文件");
+    await vi.waitFor(() => expect(last().finished).toBe(true), wait);
+    expect(last().jobs).toEqual([]);
+    expect(last().proposals).toBeUndefined();
+    expect(useRouter.getState().draftAttachments).toEqual(items);
+    await sendRouter("每天 09:00 让 Antigravity 在 app 发送「检查截图和文件」");
+    await vi.waitFor(() => expect(last().finished).toBe(true), wait);
+    expect(last().jobs).toEqual([]);
+    expect(last().proposals?.[0]).toMatchObject({ attachments: items, message: "检查截图和文件",
+      schedule: { frequency: "daily", time: "09:00" } });
+    expect(useRouter.getState().draftAttachments).toEqual([]);
+    expect(useRouter.getState().turnAttachments).toBeUndefined();
+    const calls = workerCalls.mock.calls.slice(before);
+    expect(calls).toHaveLength(2);
+    for (const [, text, images] of calls) {
+      expect(images).toEqual([]);
+      expect(text).toContain("schedule_message");
+      for (const privateValue of [file.name, file.path, image.name, image.data]) expect(text).not.toContain(privateValue);
+    }
+    decideProposal(last().id, false);
+    expect(last().proposals).toBeUndefined();
+  });
+
   it("retains the requested model and effort across confirmation for an ACP Worker",async()=>{
     const id=crypto.randomUUID();
     addRequest({id,harness:"claude",prompt:"新建一个 Codex 会话",at:Date.now(),refs:[],jobs:[],answer:""});

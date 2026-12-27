@@ -4,7 +4,7 @@ import type { UiMode } from "../bridge";
 import { findAcpConfigOption, resolveAcpThoughtChoices, resolveEffectiveAcpOptions } from "../chat/acp-thought";
 import { resolveComposerPermissionMode } from "../chat/composer-model";
 import { codexCollaboration, codexMode } from "../codex";
-import { acpOptionValueLabel, harnessLabel, HARNESSES, hasCapability, isAcp, type HarnessId } from "../harness";
+import { ACP_TURBO_MODE, acpOptionValueLabel, harnessLabel, HARNESSES, hasCapability, isAcp, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { resolveCatalogModels } from "../provider/model-catalog";
 import { supportsScheduling, type ScheduleRuntime } from "../schedule";
@@ -28,11 +28,14 @@ function acpOptions(harness: HarnessId, catalog?: HarnessCatalogEntry, source?: 
   };
 }
 
-export function scheduleRuntime(harness: HarnessId, cwd: string, source?: TabState): ScheduleRuntime {
+export function scheduleRuntime(harness: HarnessId, cwd: string, source?: TabState,
+  selection?: { model?: string; effort?: string }): ScheduleRuntime {
   const state = useApp.getState();
   const tab = source?.harness === harness ? source : undefined;
   if (!isAcp(harness)) {
-    const { model, effort } = tab ?? defaultNewChatModelAndEffort(state);
+    const defaults = tab ?? defaultNewChatModelAndEffort(state);
+    const model = selection?.model ?? defaults.model;
+    const effort = selection?.effort ?? (selection?.model ? null : defaults.effort);
     const mode = tab ? resolveComposerPermissionMode({ ...tab, cliMode: tab.chat.cliMode }) : state.settings.defaultMode;
     return { harness, model, effort, mode, acpConfig: {} };
   }
@@ -46,9 +49,17 @@ export function scheduleRuntime(harness: HarnessId, cwd: string, source?: TabSta
   ] as const) {
     const live = tab?.live ? findAcpConfigOption(tab.chat.acp?.configOptions, category) : undefined;
     const key = option?.id ?? category;
-    const value = live?.currentValue ?? config[key] ?? (harness === "codex" && category === "mode" ? "review" : "");
+    // Turbo is a launch flag. The live ACP mode still reports the ordinary mode.
+    const turbo = category === "mode" && harness === "antigravity" && tab?.live && tab.acpSkipPermissions;
+    const value = turbo ? ACP_TURBO_MODE :
+      live?.currentValue ?? config[key] ?? (harness === "codex" && category === "mode" ? "review" : "");
     if (value) acpConfig[key] = value;
   }
+  if (selection?.model) {
+    acpConfig[model?.id ?? "model"] = selection.model;
+    delete acpConfig[thought?.id ?? "thought_level"];
+  }
+  if (selection?.effort) acpConfig[thought?.id ?? "thought_level"] = selection.effort;
   return { harness, model: null, effort: null, mode: "default", acpConfig };
 }
 
@@ -114,6 +125,7 @@ export function ScheduleRuntimePicker({ runtime, cwd, onChange }: {
           onChange={value => onChange({ ...runtime, mode: value as UiMode })} />
       ) : mode && (
         <AcpOptionPill harness={harness} option={mode} value={acpConfig[mode.id] ?? mode.currentValue}
+          includeTurbo={harness === "antigravity"}
           allowFollowCli={harness === "kimi"} followingCli={harness === "kimi" && !acpConfig[mode.id]}
           onChange={value => setOption(mode.id, value)} />
       )}

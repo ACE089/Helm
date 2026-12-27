@@ -1,5 +1,7 @@
 import type { UiMode } from "./bridge/types";
-import { isHarnessId, type HarnessId } from "./harness";
+import type { AttachmentItem } from "./chat/composer-model";
+import { hasCapability, isHarnessId, type HarnessId } from "./harness";
+import { msg } from "./locale";
 
 export type ScheduleRule =
   | { frequency: "once"; at: number }
@@ -18,6 +20,7 @@ export interface ScheduleRuntime {
 export interface ScheduleInput {
   title: string;
   message: string;
+  attachments?: AttachmentItem[];
   cwd: string;
   runtime: ScheduleRuntime;
   rule: ScheduleRule;
@@ -35,6 +38,8 @@ export interface ScheduleRun {
 
 export interface ScheduledMessage extends ScheduleInput {
   id: string;
+  // Only an explicit save may opt a plan into unattended Antigravity sends.
+  antigravityAutoSend?: true;
   status: "active" | "paused" | "completed";
   // The last activation or claimed occurrence. Calculate recurring times in
   // the current local time zone, including after a restart or clock change.
@@ -105,8 +110,27 @@ export function dueAt(plan: ScheduledMessage): number | null {
 }
 
 export function supportsScheduling(harness: unknown): harness is HarnessId {
-  // Antigravity requires a direct user action for every prompt.
-  return isHarnessId(harness) && harness !== "antigravity";
+  return isHarnessId(harness);
+}
+
+function validAttachment(item: AttachmentItem): boolean {
+  return !!item && typeof item.id === "string" && !!item.id && typeof item.name === "string" &&
+    Number.isSafeInteger(item.index) && item.index > 0 &&
+    (item.path === undefined || (typeof item.path === "string" && item.path.startsWith("/") && !item.path.includes("\0"))) &&
+    (item.kind === "image" ? typeof item.mediaType === "string" && /^image\/[\w.+-]+$/.test(item.mediaType)
+      : !!item.path && ["code", "file", "doc", "video"].includes(item.kind));
+}
+
+export function scheduleAttachmentIssue(harness: HarnessId, items: AttachmentItem[] = []): string | undefined {
+  for (const item of items) {
+    if (item.kind === "image") {
+      if (!hasCapability(harness, "chat.images")) return msg("此运行环境不支持图片");
+      if (typeof item.data !== "string" || !item.data || !item.mediaType) return msg("无法读取图片：{name}", { name: item.name });
+    } else {
+      if (!hasCapability(harness, "chat.files")) return msg("此运行环境不支持文件引用");
+      if (!item.path) return msg("请选择带本地路径的文件");
+    }
+  }
 }
 
 export function validInput(input: ScheduleInput): boolean {
@@ -118,7 +142,8 @@ export function validInput(input: ScheduleInput): boolean {
     !!runtime.acpConfig && typeof runtime.acpConfig === "object" && !Array.isArray(runtime.acpConfig) &&
     Object.values(runtime.acpConfig).every(value => typeof value === "string") &&
     typeof input.title === "string" && !!input.title.trim() &&
-    typeof input.message === "string" && !!input.message.trim() &&
+    (input.attachments === undefined || (Array.isArray(input.attachments) && input.attachments.every(validAttachment))) &&
+    typeof input.message === "string" && (!!input.message.trim() || !!input.attachments?.length) &&
     !/^\/(btw|compact|usage|fork|rewind)(\s|$)/i.test(input.message.trim()) &&
     typeof input.cwd === "string" && input.cwd.startsWith("/") && !input.cwd.includes("\0") &&
     validRule(input.rule);
@@ -126,6 +151,7 @@ export function validInput(input: ScheduleInput): boolean {
 
 export function validPlan(plan: ScheduledMessage): boolean {
   return validInput(plan) && typeof plan.id === "string" && !!plan.id &&
+    (plan.runtime.harness !== "antigravity" || plan.antigravityAutoSend === true) &&
     ["active", "paused", "completed"].includes(plan.status) && timestamp(plan.cursor) &&
     (plan.status !== "active" || dueAt(plan) !== null) &&
     Array.isArray(plan.runs) && plan.runs.every(run =>

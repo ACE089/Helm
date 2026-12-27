@@ -1,5 +1,5 @@
 import type { SessionSearchHit } from "./search/session-search";
-import { validInput, type ScheduleInput } from "./schedule";
+import { scheduleAttachmentIssue, validPlan, type ScheduledMessage } from "./schedule";
 import type { MessageTarget } from "./search/message-target";
 import { setDirectToolStatus, restoreExternal } from "./chat/external-subagents";
 import { completedTask, loadCompleted, saveCompleted, type CompletedTask } from "./completed-tasks";
@@ -9582,13 +9582,15 @@ export function isScheduleRuntimePending(harness: HarnessId): boolean {
 
 // Keep the foreground tab, unsent drafts and model defaults untouched. The
 // ordinary queue path owns process startup, permissions, Review and retries.
-export async function sendScheduledMessage(tabId: string, input: ScheduleInput): Promise<void> {
+export async function sendScheduledMessage(tabId: string, input: ScheduledMessage): Promise<void> {
   flushEvents();
   const state = useApp.getState();
   const { cwd, runtime, title, message } = input;
-  if (!validInput(input) || routerPath(cwd) || state.tabs[tabId]) {
+  if (!validPlan(input) || routerPath(cwd) || state.tabs[tabId]) {
     throw new Error(msg("定时消息配置无效"));
   }
+  const issue = scheduleAttachmentIssue(runtime.harness, input.attachments);
+  if (issue) throw new Error(issue);
   const tab = makeTab({
     id: tabId, cwd, title, harness: runtime.harness, mode: runtime.mode,
     model: runtime.model, effort: runtime.effort, acpConfig: { ...runtime.acpConfig },
@@ -9596,7 +9598,7 @@ export async function sendScheduledMessage(tabId: string, input: ScheduleInput):
   }, state.settings);
   if (!canLaunchTab(state, tab)) throw new Error(tabUnavailableReason(state, tab));
   useApp.setState(s => ({ tabs: { ...s.tabs, [tabId]: tab } }));
-  await sendQueuedPrompt(tabId, message);
+  await sendQueuedPrompt(tabId, message, false, undefined, undefined, input.attachments);
 }
 
 async function ensureFreshAuthBeforeSend(tabId: string): Promise<void> {

@@ -43,7 +43,8 @@ export async function connectRouter(server) {
   try {
     await rpc(1, "initialize", {protocolVersion:"2025-03-26"});
     const {tools} = await rpc(2, "tools/list", {});
-    assert.equal(tools.length, 11);
+    assert.equal(tools.length, 12);
+    assert(tools.some(tool => tool.name === "schedule_message"));
     let next = 3;
     return { close, call: (name, args = {}) => rpc(next++, "tools/call", { name, arguments: args }) };
   } catch (error) {

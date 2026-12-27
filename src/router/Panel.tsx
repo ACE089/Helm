@@ -4,12 +4,13 @@ import { HARNESSES, hasCapability, harnessLabel, type HarnessId } from "../harne
 import { msg } from "../locale";
 import { IconAlertCircle, IconChevronDown, IconFolderPlus, IconPlus, IconPencil, IconRouter, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
 import { UnifiedModelEffortPill } from "../ui/ModelEffortPill";
+import { useScheduleAttachments } from "../ui/ScheduleAttachments";
 import { SettingSelect } from "../ui/SettingSelect";
 import { isImeComposing, useImeGuard } from "../ui/ime";
 import { modelsFor, openReference } from "./catalog";
 import { newRouterConversation, previewTitles, respondRouter, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
 import { effortOptionsFor, resolveRouterEffort } from "./effort";
-import { configure, loadOlder, pagedEntries, useRouter, type Exchange } from "./ledger";
+import { configure, loadOlder, pagedEntries, updateDraftAttachments, useRouter, type Exchange } from "./ledger";
 import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader, useReferenceAvailable, useReferenceTitle } from "./Results";
 import { TitlePreview } from "./TitlePreview";
 import { summarizeCollapsedRouter } from "./ui-state";
@@ -407,10 +408,11 @@ function Transcript({ selected }: { selected?: Exchange }) {
 }
 
 export function RouterPanel() {
-  const { expanded, prefs, draft, busy, loaded, issue, entries, report, titlePreview } = useRouter();
+  const { expanded, prefs, draft, draftAttachments, busy, loaded, issue, entries, report, titlePreview } = useRouter();
   const { onCompositionStart, onCompositionEnd, isImeEvent } = useImeGuard();
   const input = useRef<HTMLTextAreaElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const attachments = useScheduleAttachments(sectionRef, draftAttachments, updateDraftAttachments);
   const ready = !!prefs.path;
   const bound = prefs.bound;
   const boundTitle = useReferenceTitle(bound);
@@ -437,7 +439,7 @@ export function RouterPanel() {
   const setup = () => useRouter.setState({ setup: true });
   const send = () => {
     if (!ready) return setup();
-    if (draft.trim() && !busy) void sendRouter(draft);
+    if (draft.trim() && !busy && !attachments.pending) void sendRouter(draft);
   };
   useLayoutEffect(() => {
     const el = input.current;
@@ -469,7 +471,7 @@ export function RouterPanel() {
   ) : (
     <button
       type="button"
-      disabled={!loaded || !draft.trim()}
+      disabled={!loaded || !draft.trim() || attachments.pending}
       onClick={send}
       aria-label={msg("发送给 Router")}
       title={msg("发送 (Enter)")}
@@ -479,7 +481,10 @@ export function RouterPanel() {
     </button>
   );
   return (
-    <section ref={sectionRef} aria-label={msg("Router 主会话")} data-expanded={expanded} className="router-panel flex min-h-0 min-w-0 flex-col">
+    <section ref={sectionRef} aria-label={msg("Router 主会话")} data-expanded={expanded}
+      data-queued-edit-drop={ready && !titlePreview ? "router-schedule" : undefined}
+      onDrop={ready && !titlePreview ? attachments.onDrop : undefined}
+      className="router-panel flex min-h-0 min-w-0 flex-col">
       {titlePreview ? <TitlePreview /> : (
         <>
         {expanded && (
@@ -538,6 +543,13 @@ export function RouterPanel() {
           </p>
         )}
         <div className="router-composer composer-card shrink-0 px-3 py-2.5">
+          {!!draftAttachments.length && (
+            <>
+              <p className="text-ui-xs text-muted">{msg("定时消息附件仅发送给目标智能体，Router 不会读取。")}</p>
+              {attachments.strip}
+            </>
+          )}
+          {attachments.error && <p role="alert" className="text-ui-sm text-danger">{attachments.error}</p>}
           {bound && (
             <div className="mb-2 flex">
               <span className={`inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg py-1 pl-2 pr-1 text-ui-xs ${
@@ -614,6 +626,7 @@ export function RouterPanel() {
               spellCheck={false}
               ref={input}
               id="router-message"
+              onPaste={ready ? attachments.onPaste : undefined}
               rows={1}
               value={draft}
               aria-label={msg("给 Router 发消息")}
@@ -643,6 +656,7 @@ export function RouterPanel() {
             <div className="router-model-bar mt-2 flex min-w-0 items-center gap-1">
               <ModelPicker />
               <span className="flex-1" />
+              {ready && attachments.picker}
               {submit}
             </div>
           )}

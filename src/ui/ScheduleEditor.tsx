@@ -5,12 +5,13 @@ import { ACP_TURBO_MODE, HARNESSES } from "../harness";
 import { msg, uiLanguage, useUiLanguage } from "../locale";
 import { routerPath } from "../router/ledger";
 import {
-  dateInput, localTime, nextOccurrence, supportsScheduling, timeInput, validInput, WEEKDAYS,
-  type ScheduledMessage, type ScheduleRule,
+  dateInput, localTime, nextOccurrence, scheduleAttachmentIssue, supportsScheduling, timeInput, validInput, WEEKDAYS,
+  type ScheduleInput, type ScheduledMessage, type ScheduleRule,
 } from "../schedule";
 import { saveSchedule, useSchedules } from "../scheduled-messages";
 import { isWorkspaceCatalogHarness } from "../settings";
 import { IconClock, IconX } from "./Icons";
+import { scheduleFileReferences, useScheduleAttachments } from "./ScheduleAttachments";
 import { ScheduleRuntimePicker, scheduleRuntime } from "./ScheduleRuntimePicker";
 import { SelectionThumb } from "./SelectionMotion";
 import { useNow } from "./use-now";
@@ -36,18 +37,14 @@ export function ruleLabel(rule: ScheduleRule) {
   }
 }
 
-export interface ScheduleSeed {
-  title?: string;
-  message?: string;
-  rule?: ScheduleRule;
-}
+export type ScheduleSeed = Partial<ScheduleInput>;
 
 export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   plan?: ScheduledMessage;
   seed?: ScheduleSeed;
   source?: TabState;
   close: () => void;
-  onSaved?: () => void;
+  onSaved?: (input: ScheduleInput) => void;
 }) {
   useUiLanguage();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -61,10 +58,11 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
     const state = useApp.getState();
     return source ?? (state.activeTabId ? state.tabs[state.activeTabId] : undefined) ?? state.welcomeTab;
   });
-  const [cwd, setCwd] = useState(plan?.cwd ?? (origin.cwd || managed[0] || recent[0] || ""));
+  const [cwd, setCwd] = useState(plan?.cwd ?? seed?.cwd ?? (origin.cwd || managed[0] || recent[0] || ""));
   const projects = collectKnownProjects(recent, managed, sessions.map(item => item.cwd), cwd).filter(path => !routerPath(path));
   const [runtime, setRuntime] = useState(() => {
     if (plan) return plan.runtime;
+    if (seed?.runtime) return seed.runtime;
     const state = useApp.getState();
     const harness = supportsScheduling(origin.harness) ? origin.harness :
       HARNESSES.find(item => supportsScheduling(item.id) && (
@@ -76,8 +74,11 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   });
   const [title, setTitle] = useState(plan?.title ?? seed?.title ?? "");
   const [message, setMessage] = useState(plan?.message ?? seed?.message ?? "");
+  const [items, setItems] = useState(plan?.attachments ?? seed?.attachments ?? []);
+  const attachments = useScheduleAttachments(dialog, items, setItems, runtime.harness);
+  const [saving, setSaving] = useState(false);
   const original = plan?.rule ?? seed?.rule;
-  const [initial] = useState(() => new Date(original?.frequency === "once" && original.at > now
+  const [initial] = useState(() => new Date(original?.frequency === "once" && (original.at > now || !!seed?.rule)
     ? original.at : Math.ceil((now + 3_600_000) / 300_000) * 300_000));
   const [frequency, setFrequency] = useState<ScheduleRule["frequency"]>(original?.frequency ?? "once");
   const [date, setDate] = useState(dateInput(initial));
@@ -89,6 +90,7 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   const unrestricted = runtime.mode === "bypass" ||
     (runtime.harness === "codex" && runtime.acpConfig.mode === "full") ||
     (runtime.harness === "kimi" && runtime.acpConfig.mode === "auto") ||
+    (runtime.harness === "antigravity" && Object.values(runtime.acpConfig).includes("bypass-permissions")) ||
     Object.values(runtime.acpConfig).includes(ACP_TURBO_MODE);
   const rule: ScheduleRule = frequency === "once" ? { frequency, at: localTime(date, time) }
     : frequency === "weekly" ? { frequency, time, weekdays: days }
@@ -96,19 +98,22 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
     : { frequency, time };
   const next = nextOccurrence(rule, now);
   const input = {
-    rule, cwd, runtime, message: message.trim(),
-    title: title.trim() || message.trim().split("\n")[0].slice(0, 52),
+    rule, cwd, runtime, message: message.trim(), attachments: scheduleFileReferences(items),
+    title: title.trim() || (message.trim().split("\n")[0] || items[0]?.name || "").slice(0, 52),
   };
+  const hasContent = !!input.message || items.length > 0;
+  const attachmentIssue = !attachments.pending && scheduleAttachmentIssue(runtime.harness, input.attachments);
   const issue = storageError ? msg("无法读写定时消息，已停止自动发送")
     : !cwd || routerPath(cwd) ? msg("请先选择一个项目文件夹")
     : frequency === "weekly" && !days.length ? msg("请至少选择一天")
     : next === null || saveError === "past" ? msg("请选择有效的未来时间")
-    : input.message && !validInput(input) ? msg("此命令需要在会话中手动执行")
+    : attachmentIssue ? attachmentIssue
+    : hasContent && !attachments.pending && !validInput(input) ? msg("此命令需要在会话中手动执行")
     : saveError === "storage" ? msg("无法保存，请检查发送时间和本地存储空间") : null;
 
   useEffect(() => {
     setSaveError(null);
-  }, [title, message, cwd, frequency, date, time, days, day, runtime]);
+  }, [title, message, cwd, frequency, date, time, days, day, runtime, items]);
 
   useEffect(() => {
     const element = dialog.current!;
@@ -117,20 +122,23 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   }, []);
 
   const updateCwd = (path: string) => {
+    if (path !== cwd) setApproved(false);
     if (path !== cwd && isWorkspaceCatalogHarness(runtime.harness)) setRuntime(scheduleRuntime(runtime.harness, path));
     setCwd(path);
   };
-  const submit = () => {
+  const submit = async () => {
     const currentNow = Date.now();
     if (nextOccurrence(rule, currentNow) === null) {
       setSaveError("past");
       return;
     }
-    if (!saveSchedule(input, plan?.id, currentNow)) {
-      setSaveError("storage");
+    setSaving(true);
+    if (!await saveSchedule(input, plan?.id)) {
+      setSaving(false);
+      setSaveError(nextOccurrence(rule, Date.now()) === null ? "past" : "storage");
       return;
     }
-    onSaved?.();
+    onSaved?.(input);
     close();
   };
 
@@ -140,10 +148,11 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   const heading = plan ? msg("编辑定时消息") : msg("新建定时消息");
   return (
     <dialog ref={dialog} aria-label={heading} aria-modal="true"
-      onCancel={event => { event.preventDefault(); close(); }}
+      data-queued-edit-drop="schedule" onPaste={attachments.onPaste} onDrop={attachments.onDrop}
+      onCancel={event => { event.preventDefault(); if (!saving) close(); }}
       onKeyDown={event => event.stopPropagation()}
       className="helm-modal-panel m-auto w-[660px] max-w-[94vw] rounded-2xl border border-line bg-surface text-ink shadow-2xl backdrop:bg-black/25">
-      <div className="max-h-[94vh] space-y-4 overflow-y-auto p-5 text-ui">
+      <div inert={saving} className="max-h-[94vh] space-y-4 overflow-y-auto p-5 text-ui">
         <header className="flex items-center gap-2">
           <IconClock size={18} className="text-muted" />
           <h2 className="flex-1 text-[16px] font-semibold">{heading}</h2>
@@ -199,17 +208,20 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
 
         <div>
           <div className="mb-1 flex items-center justify-between gap-2">
-            <label htmlFor="schedule-message" className="text-ui-sm font-medium text-muted">{msg("消息内容")}</label>
+            <label htmlFor="schedule-message" className="flex-1 text-ui-sm font-medium text-muted">{msg("消息内容")}</label>
+            {attachments.picker}
             <WorkspacePicker selectedCwd={cwd} projects={projects} align="right" placement="bottom" onSelect={updateCwd}
               onPickOther={async () => { const path = await bridge.pickDirectory(); if (path) updateCwd(path); }} />
           </div>
           <div className="drawer-field p-2">
+            {attachments.strip}
             <textarea id="schedule-message" autoFocus value={message} onChange={e => setMessage(e.target.value)}
               className="block min-h-24 w-full resize-y bg-transparent px-1.5 py-1 text-[14px] leading-relaxed outline-none"
-              rows={5} placeholder={msg("例如，检查最近 24 小时的提交，列出潜在问题和修复建议。")} />
+              rows={items.length ? 3 : 5} placeholder={msg("例如，检查最近 24 小时的提交，列出潜在问题和修复建议。")} />
             <ScheduleRuntimePicker runtime={runtime} cwd={cwd}
               onChange={next => { setRuntime(next); setApproved(false); }} />
           </div>
+          {attachments.error && !attachmentIssue && <p role="alert" className="mt-1 text-ui-sm text-danger">{attachments.error}</p>}
         </div>
         {unrestricted && (
           <label className="flex items-center gap-2 text-ui-sm text-warn">
@@ -222,12 +234,14 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
             {issue ? <p role="alert" className="text-danger">{issue}</p> :
               <p className="font-medium">{plan?.status === "paused" ? msg("保存后仍保持暂停") :
                 msg("下次发送：{time}", { time: scheduleDate(next!) })}</p>}
-            <p className="leading-relaxed text-muted">{msg("按本机时间在新会话中发送。请保持 Helm 运行，错过多次只补发一次。")}</p>
+            <p className="leading-relaxed text-muted">{runtime.harness === "antigravity"
+              ? msg("Helm 会按本机时间自动发送到新的 Antigravity 会话，使用其额度。请保持 Helm 运行，错过多次只补发一次。")
+              : msg("按本机时间在新会话中发送。请保持 Helm 运行，错过多次只补发一次。")}</p>
           </div>
           <div className="flex shrink-0 gap-2">
             <button type="button" onClick={close} className="h-8 rounded-lg px-3 text-muted hover:bg-hover hover:text-ink">{msg("取消")}</button>
             <button type="button" onClick={submit}
-              disabled={!ready || !input.message || !!(issue && saveError !== "storage") || (unrestricted && !approved)}
+              disabled={saving || attachments.pending || !ready || !hasContent || !!(issue && saveError !== "storage") || (unrestricted && !approved)}
               className="h-8 rounded-lg bg-accent px-4 font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-40">
               {plan ? msg("保存") : msg("定时发送")}
             </button>

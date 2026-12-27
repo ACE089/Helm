@@ -173,6 +173,25 @@ fn worker_accepts_model_and_effort_as_separate_arguments() {
 }
 
 #[test]
+fn scheduled_messages_require_a_target_and_time_and_cannot_set_permissions() {
+    let args = json!({"workspaceId":"app","harness":"antigravity","message":"Review",
+        "frequency":"weekly","time":"09:00","weekdays":"1,2,3,4,5"});
+    assert!(super::validate("schedule_message", &args).is_ok());
+    assert!(super::claude_tool("mcp__helm-router__schedule_message"));
+    assert!(super::agy_tool(&json!({"name":"mcp_helm-router_035d626f_schedule_message"})));
+    for key in ["workspaceId", "harness", "message", "time", "frequency"] {
+        let mut missing = args.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(super::validate("schedule_message", &missing).is_err());
+    }
+    for (key, value) in [("frequency", "hourly"), ("mode", "bypass"), ("cwd", "/example"), ("sessionId", "existing")] {
+        let mut invalid = args.clone();
+        invalid[key] = json!(value);
+        assert!(super::validate("schedule_message", &invalid).is_err());
+    }
+}
+
+#[test]
 fn antigravity_policy_recognizes_only_scoped_router_mcp_tools() {
     for tool in [
         json!({"name":"mcp_helm-router_list_workspaces"}),

@@ -1,4 +1,34 @@
 {
+  "为定时消息添加附件": [
+    "Attach files to a scheduled message",
+    "予約メッセージにファイルを添付",
+    "예약 메시지에 파일 첨부"
+  ],
+  "找不到定时消息的文件，请重新添加：{name}": [
+    "Scheduled file unavailable. Add it again: {name}",
+    "予約したファイルが見つかりません。追加し直してください：{name}",
+    "예약된 파일을 찾을 수 없습니다. 다시 추가하세요: {name}"
+  ],
+  "定时消息附件仅发送给目标智能体，Router 不会读取。": [
+    "Scheduled attachments go only to the target agent. Router cannot read them.",
+    "予約メッセージの添付ファイルは送信先のエージェントにのみ渡され、Router は読み取りません。",
+    "예약 메시지의 첨부 파일은 대상 에이전트에만 전달되며 Router는 읽지 않습니다."
+  ],
+  "正在准备定时消息": [
+    "Preparing scheduled message",
+    "スケジュールメッセージを準備中",
+    "예약 메시지 준비 중"
+  ],
+  "查看并确认": [
+    "Review and confirm",
+    "内容を確認",
+    "검토 및 확인"
+  ],
+  "Helm 会按本机时间自动发送到新的 Antigravity 会话，使用其额度。请保持 Helm 运行，错过多次只补发一次。": [
+    "Helm automatically sends this in a new Antigravity chat at the scheduled local time, using your quota. Keep Helm running. Missed sends catch up once.",
+    "ローカル時刻に合わせて新しい Antigravity チャットに自動送信し、利用枠を消費します。Helm を起動したままにしてください。複数回逃しても補完送信は 1 回のみです。",
+    "로컬 시간에 맞춰 새 Antigravity 대화에 자동 전송하며 할당량을 사용합니다. Helm을 계속 실행하세요. 여러 번 놓쳐도 한 번만 보충 전송됩니다."
+  ],
   "定时消息配置无效": [
     "Invalid scheduled message configuration",
     "スケジュールメッセージの設定が無効です",
@@ -29,10 +59,20 @@
     "新しいチャットで予定時刻にこのメッセージを送信します",
     "새 대화에서 예약된 시간에 이 메시지를 보냅니다"
   ],
-  "定时消息仅支持文本和本地文件引用": [
-    "Scheduled messages only support text and local file references",
-    "スケジュールメッセージはテキストとローカルファイル参照のみ対応しています",
-    "예약 메시지는 텍스트와 로컬 파일 참조만 지원합니다"
+  "请选择带本地路径的文件": [
+    "Choose a file with a local path",
+    "ローカルパスのあるファイルを選択してください",
+    "로컬 경로가 있는 파일을 선택하세요"
+  ],
+  "无法读取定时消息的图片，请重新添加": [
+    "Could not load the scheduled images. Add them again.",
+    "予約した画像を読み込めません。もう一度追加してください。",
+    "예약 메시지의 이미지를 읽을 수 없습니다. 다시 추가하세요."
+  ],
+  "未能清理定时消息的本地图片": [
+    "Could not remove local images for this schedule",
+    "予約メッセージのローカル画像を削除できませんでした",
+    "예약 메시지의 로컬 이미지를 삭제하지 못했습니다"
   ],
   "已添加到定时消息": [
     "Added to scheduled messages",
