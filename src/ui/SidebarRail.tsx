@@ -1,9 +1,10 @@
 import { useApp } from "../app-store";
 import { msg } from "../locale";
+import { projectNameOf } from "../sidebar-order";
 import { IconCompose, IconSearch, IconSettings, IconSidebar } from "./Icons";
 import { HoverHighlight } from "./SelectionMotion";
 import { shortcutLabel } from "./shortcuts";
-import { startPrimaryNewChat } from "./sidebar-new-chat";
+import { resolvePrimaryNewChatCwd, startPrimaryNewChat } from "./sidebar-new-chat";
 import { AutomationEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 
 const railButton =
@@ -30,6 +31,7 @@ export function expandAndFocusSessionSearch(): void {
 export function SidebarRail() {
   const welcome = useApp((state) => !state.tasksOpen && !state.activeTabId);
   const shortcuts = useApp((state) => state.settings.shortcuts);
+  const primaryNewChatCwd = useApp((state) => resolvePrimaryNewChatCwd(state));
   const { toggleSidebarCollapsed, setSettingsOpen } = useApp.getState();
 
   return (
@@ -54,7 +56,14 @@ export function SidebarRail() {
         <button
           type="button"
           onClick={() => void startPrimaryNewChat()}
-          title={msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })}
+          title={
+            primaryNewChatCwd
+              ? msg("在 {name} 新建会话 ({shortcut})", {
+                  name: projectNameOf(primaryNewChatCwd),
+                  shortcut: shortcutLabel("new-chat", shortcuts),
+                })
+              : msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })
+          }
           aria-label={msg("新建会话")}
           aria-current={welcome ? "page" : undefined}
           className="nav-row flex size-10 items-center justify-center"

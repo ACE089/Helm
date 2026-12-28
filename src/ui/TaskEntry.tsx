@@ -7,7 +7,7 @@ import { IconAutomation, IconClock, IconTasks, IconUsage } from "./Icons";
 function entryClass(rail: boolean): string {
   return rail
     ? "nav-row relative flex size-10 shrink-0 items-center justify-center"
-    : "nav-row sidebar-label flex min-h-[34px] items-center gap-2.5 px-2";
+    : "nav-row flex min-h-8 min-w-0 items-center gap-2 px-2 text-ui";
 }
 
 function RailBadge({ count, position, tone }: { count: number; position: string; tone: string }) {
@@ -55,10 +55,10 @@ export function TaskEntry({ rail = false }: { rail?: boolean }) {
         <>
           <span className="flex-1 truncate text-left">{msg("全局任务")}</span>
           {pending > 0 && (
-            <span className="rounded-md bg-warn-soft px-1.5 text-ui-xs font-medium tabular-nums text-warn">{pending}</span>
+            <span className="rounded-md bg-warn-soft px-1.5 text-ui-xs font-medium tabular-nums text-warn">{pending > 99 ? "99+" : pending}</span>
           )}
           {running > 0 && (
-            <span className="rounded-md bg-blue-soft px-1.5 text-ui-xs font-medium tabular-nums text-blue">{running}</span>
+            <span className="rounded-md bg-blue-soft px-1.5 text-ui-xs font-medium tabular-nums text-blue">{running > 99 ? "99+" : running}</span>
           )}
         </>
       )}
@@ -117,7 +117,7 @@ export function AutomationEntry({ rail = false }: { rail?: boolean }) {
           <span className="flex-1 truncate text-left">{msg("自动化")}</span>
           {running > 0 && (
             <span className="rounded-md bg-blue-soft px-1.5 text-ui-xs font-medium tabular-nums text-blue">
-              {running}
+              {running > 99 ? "99+" : running}
             </span>
           )}
         </>

@@ -190,6 +190,8 @@ import { disposeCommitGen } from "./git/commit-gen";
 import { normalizeGeneratedCommitMessage, resolveCommitGenModel } from "./git/commit-message";
 import { resolveSessionKey, useReviewStore } from "./review/store";
 import {
+  buildEntries,
+  collectSidebarProjects,
   computeCurrentProjectOrder,
   mergeMissingOrder,
   reorderManualList,
@@ -672,6 +674,7 @@ export interface AppState {
   createWorktreeSpace: (args: WorktreeCreateArgs, unifiedBaseRef: string) => Promise<WorktreeCreateResult>;
   removeWorktreeSpace: (space: WorktreeSpace, opts: { deleteBranch: boolean; force: boolean }) => Promise<void>;
   newChat: (cwd: string, initialDraft?: string) => void;
+  setTabCwd: (tabId: string, cwd: string) => void;
   setWelcomeCwd: (cwd: string) => void;
   openSessionSearchResult: (hit: SessionSearchHit) => Promise<void>;
   openSession: (summary: SessionSummary, initialAcpConfig?: Record<string, string>) => Promise<void>;
@@ -1824,8 +1827,9 @@ function flushEvents() {
       if (ended && tab.sending && tab.chat.status === "running") preparingMainPrompts.delete(tabId);
       const stopped = ended && (turnEnd?.interrupted || tab.chat.interruptRequested);
       const unexpectedInterruption = ended && turnEnd?.interrupted && !tab.chat.interruptRequested && !tab.task?.paused;
+      const archived = isArchived(state.workspace.archivedIds, tabId, chat.sessionId);
       const unseen = ended && (state.tasksOpen || tabId !== state.activeTabId || document.hasFocus?.() === false)
-        && !isArchived(state.workspace.archivedIds, tabId, chat.sessionId);
+        && !archived;
       let task = trackTask(tab,chat,now,ended ? turnEnd : null,unseen,ended ? resolveLatestRealUserTurn(chat.items).turnIndex : 0);
       let nextUnread = tab.unread;
       let nextLastError = tab.lastError;
@@ -1842,13 +1846,14 @@ function flushEvents() {
         else shouldRefreshSessions = true;
         const isError = Boolean(turnEnd?.isError);
         if (!isAcpEnd && !isError && !turnEnd?.interrupted) authOk = true;
-        nextLastError = (isError && !stopped) || !!unexpectedInterruption;
+        nextLastError = !archived && ((isError && !stopped) || !!unexpectedInterruption);
         nextLastQuotaOrAuthError =
           Boolean(chat.authRequired) ||
           (isError && isQuotaOrAuthFailureText(turnEnd?.text)) ||
           (event.kind === "acp_error" &&
             (event.authRequired || isQuotaOrAuthFailureText(event.message)));
-        if (unexpectedInterruption) task=failure(tab,msg("执行意外中断"),now);
+        if (archived && isError) task = { ...task, error: undefined, failedAt: undefined };
+        if (!archived && unexpectedInterruption) task=failure(tab,msg("执行意外中断"),now);
         let syncedUsageFromReply = false;
         if (event.kind === "acp_turn_end" && tab.harness === "antigravity" && !stopped && !isError) {
           const usageReply = extractLatestUsageTurnReply(chat.items);
@@ -1901,8 +1906,10 @@ function flushEvents() {
         if (!stopped && !isError) nextUnread = unseen;
       }
       if (event.kind === "acp_error" && event.during === "start" && !tab.chat.interruptRequested) {
-        task = failure(tab,event.message,now);
-        nextLastError = true;
+        if (!archived) {
+          task = failure(tab,event.message,now);
+          nextLastError = true;
+        }
         if (event.authRequired || isQuotaOrAuthFailureText(event.message)) {
           nextLastQuotaOrAuthError = true;
         }
@@ -1916,8 +1923,10 @@ function flushEvents() {
         if (!exitNotice) {
           chat = reduceChat(chat, { kind: "local_notice", level: "error", text: msg("进程意外退出") }, now);
         }
-        task = failure(tab, exitNotice ? exitNotice.text + (exitNotice.detail ? " · "+exitNotice.detail.slice(-400) : "") : msg("进程意外退出"),now);
-        nextLastError = true;
+        if (!archived) {
+          task = failure(tab, exitNotice ? exitNotice.text + (exitNotice.detail ? " · "+exitNotice.detail.slice(-400) : "") : msg("进程意外退出"),now);
+          nextLastError = true;
+        }
       }
       if (event.kind === "exit" && tab.harness === "antigravity") shouldRefreshAcpSessions = true;
       let nextQueuedPrompts = tab.queuedPrompts;
@@ -2290,12 +2299,26 @@ function syncUntouchedTabsForProvider(
   };
 }
 
+export function isBlankNewChatTab(tab: TabState, hasSideThreads = false): boolean {
+  return (
+    !tab.live &&
+    !tab.chat.sessionId &&
+    tab.chat.items.length === 0 &&
+    !tab.startingPrompt &&
+    tab.chat.status === "idle" &&
+    tab.queuedPrompts.length === 0 &&
+    tab.injectedPrompts.length === 0 &&
+    !hasSideThreads
+  );
+}
+
 function resolveDefaultWelcomeCwd(
   recentProjects: string[],
-  managedProjects: string[],
+  workspace: WorkspaceMeta,
   sessions: SessionSummary[],
 ): string {
-  return recentProjects[0] ?? managedProjects[0] ?? sessions[0]?.cwd ?? "";
+  return recentProjects[0] ?? workspace.managedProjects[0] ??
+    sessions.find(session => !workspace.archivedIds.includes(session.id))?.cwd ?? "";
 }
 
 function makeTab(
@@ -3148,7 +3171,7 @@ export const useApp = create<AppState>((set, get) => {
       saveWorkspaceMeta(next);
       return {
         workspace: next,
-        ...(next.archivedIds !== state.workspace.archivedIds && { tabs: clearArchivedUnread(state, next.archivedIds) }),
+        ...(next.archivedIds !== state.workspace.archivedIds && { tabs: clearArchivedReminders(state, next.archivedIds) }),
       };
     });
   };
@@ -3393,25 +3416,30 @@ export const useApp = create<AppState>((set, get) => {
     },initialSettings);
   }
 
-  function clearUnreadTasks(state: AppState, matches: (tab: TabState) => boolean) {
+  function clearTaskReminders(state: AppState, matches: (tab: TabState) => boolean) {
     let tabs = state.tabs;
     for (const tab of Object.values(state.tabs)) {
-      if (!tab.unread || !matches(tab)) continue;
+      if ((!tab.unread && !tab.lastError && !tab.task?.error) || !matches(tab)) continue;
       if (tabs === state.tabs) tabs = { ...tabs };
-      const read = { ...tab, unread: false };
+      const cleared: TabState = {
+        ...tab,
+        unread: false,
+        lastError: false,
+        task: tab.task ? { ...tab.task, error: undefined, failedAt: undefined } : tab.task,
+      };
       // Drop only untouched placeholders restored solely for a reminder. Keep the
       // original snapshot for completion history, and never close an opened tab.
-      if (tab === restoredTabs[tab.id] && tab.id !== state.activeTabId && !groupOf(read)) {
+      if (tab === restoredTabs[tab.id] && tab.id !== state.activeTabId && !groupOf(cleared)) {
         delete tabs[tab.id];
       } else {
-        tabs[tab.id] = read;
+        tabs[tab.id] = cleared;
       }
     }
     return tabs;
   }
 
-  function clearArchivedUnread(state: AppState, archivedIds: string[]) {
-    return clearUnreadTasks(state, (tab) => isArchived(archivedIds, tab.id, tab.chat.sessionId));
+  function clearArchivedReminders(state: AppState, archivedIds: string[]) {
+    return clearTaskReminders(state, (tab) => isArchived(archivedIds, tab.id, tab.chat.sessionId));
   }
 
   for (const id of initialWorkspace.acpSideSessionIds) knownSideSessionIds.add(id);
@@ -3420,7 +3448,7 @@ export const useApp = create<AppState>((set, get) => {
   const initialRecentModelPrefs = loadRecentModelPrefs();
   const initialWelcomeCwd = resolveDefaultWelcomeCwd(
     initialRecentProjects,
-    initialWorkspace.managedProjects,
+    initialWorkspace,
     [],
   );
   const initialWelcomeDefaults = defaultNewChatModelAndEffort({
@@ -3578,7 +3606,33 @@ export const useApp = create<AppState>((set, get) => {
         get().showToast(images.length > 0 ? msg("已跳过非图片或无法读取的文件") : msg("追加消息仅支持添加图片文件"), "warn");
       }
     },
-    ignoreTaskError: id => set(s=>withTab(s,id,t=>({...t,lastError:false,task:{...t.task,error:undefined,failedAt:undefined}}))),
+    ignoreTaskError: (id) =>
+      set((state) => {
+        const tab = state.tabs[id];
+        if (!tab) return {};
+        const cleared: TabState = {
+          ...tab,
+          lastError: false,
+          task: tab.task ? { ...tab.task, error: undefined, failedAt: undefined } : tab.task,
+        };
+        const backedBySession = Boolean(
+          tab.chat.sessionId &&
+            state.sessions.some(
+              (session) => session.id === tab.chat.sessionId && session.harness === tab.harness,
+            ),
+        );
+        if (
+          tab === restoredTabs[id] &&
+          id !== state.activeTabId &&
+          backedBySession &&
+          !groupOf(cleared)
+        ) {
+          const tabs = { ...state.tabs };
+          delete tabs[id];
+          return { tabs };
+        }
+        return { tabs: { ...state.tabs, [id]: cleared } };
+      }),
     markTaskRead: (id) => set((state) => withTab(state, id, (tab) => ({ ...tab, unread: false }))),
     continueQueue: async id => {
       flushEvents();
@@ -3607,8 +3661,8 @@ export const useApp = create<AppState>((set, get) => {
       const savedWorkspace = loadWorkspaceState();
       suppressWorkspaceSave = true;
       try {
-        // Older task snapshots can still contain unread results for archived sessions.
-        set((state) => ({ tabs: clearArchivedUnread(state, state.workspace.archivedIds) }));
+        // Older task snapshots can still contain unread/error reminders for archived sessions.
+        set((state) => ({ tabs: clearArchivedReminders(state, state.workspace.archivedIds) }));
         try {
           const saved = await loadCompleted();
           const completedTasks = Object.fromEntries(saved.map(row => [row.key, row]));
@@ -3742,7 +3796,7 @@ export const useApp = create<AppState>((set, get) => {
             set((s) => ({
               tabs: { ...s.tabs, [id]: tab },
               activeTabId: id,
-              recentProjects: matchedSession.cwd
+              recentProjects: matchedSession.cwd && !s.workspace.archivedIds.includes(matchedSession.id)
                 ? rememberProject(s.recentProjects, matchedSession.cwd)
                 : s.recentProjects,
             }));
@@ -4062,14 +4116,14 @@ export const useApp = create<AppState>((set, get) => {
           const autoCwd = !state.welcomeTab.cwd
             ? resolveDefaultWelcomeCwd(
                 state.recentProjects,
-                state.workspace.managedProjects,
+                state.workspace,
                 sessions,
               )
             : "";
           return {
             sessions: [...sessions, ...state.sessions.filter((item) => isAcp(item.harness))],
             // Only restored Claude history requires a matching local session. ACP can resume by ID.
-            tabs: clearUnreadTasks(state, (tab) =>
+            tabs: clearTaskReminders(state, (tab) =>
               tab.harness === "claude" && !!tab.task?.restored && !tab.live && !!tab.chat.sessionId &&
               !tab.chat.items.length && !sessions.some((session) => session.id === tab.chat.sessionId)
             ),
@@ -5350,6 +5404,48 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
+    setTabCwd: (tabId, cwd) => {
+      const clean = cwd.trim();
+      if (!clean) return;
+      if (routerPath(clean)) return get().showToast(msg("Router 工作区仅供全局任务使用"), "warn");
+      const state = get();
+      const tab = state.tabs[tabId];
+      if (!tab || tab.cwd === clean) return;
+      if (!isBlankNewChatTab(tab, Boolean(state.sideChats[tabId]?.threads.length))) return;
+      freezeManualProjectOrder([clean]);
+      set((prev) => {
+        const current = prev.tabs[tabId];
+        if (!current || current.cwd === clean) return {};
+        if (!isBlankNewChatTab(current, Boolean(prev.sideChats[tabId]?.threads.length))) return {};
+        const nextRightPanels =
+          tabId in prev.rightPanels
+            ? Object.fromEntries(Object.entries(prev.rightPanels).filter(([k]) => k !== tabId))
+            : prev.rightPanels;
+        const followFilter =
+          prev.workspace.sidebarView === "cards" &&
+          prev.workspace.sidebarTab === "active" &&
+          prev.sidebarProject !== null;
+        return {
+          ...withTab(prev, tabId, (t) => ({
+            ...t,
+            cwd: clean,
+            projectName: projectNameOf(clean),
+            chat: { ...t.chat, cwd: clean },
+          })),
+          rightPanels: nextRightPanels,
+          recentProjects: rememberProject(prev.recentProjects, clean),
+          ...(followFilter
+            ? { sidebarProject: resolveTopLevelProjectCwd(clean, prev.workspace.worktreeSpaces) }
+            : {}),
+        };
+      });
+      void get().refreshExtensions(clean);
+      const updated = get().tabs[tabId];
+      if (updated && !isAcp(updated.harness) && get().authLoggedIn === null && canLaunchClaude(get())) {
+        void get().checkAuth(clean);
+      }
+    },
+
     setWelcomeCwd: (cwd) => {
       const clean = cwd.trim();
       set((state) => ({
@@ -5424,7 +5520,8 @@ export const useApp = create<AppState>((set, get) => {
       set(s => ({
         tabs: { ...s.tabs, [id]: tab },
         activeTabId: id,
-        recentProjects: cwd ? rememberProject(s.recentProjects, cwd) : s.recentProjects,
+        recentProjects: cwd && !s.workspace.archivedIds.includes(summary.id)
+          ? rememberProject(s.recentProjects, cwd) : s.recentProjects,
       }));
       const sKey = draftSessionKey(harness, summary.id);
       hydrateTabDraftIfEmpty(id, sKey);
@@ -9513,11 +9610,26 @@ export const useApp = create<AppState>((set, get) => {
       }));
     },
 
-    removeProject: (cwd) =>
-      updateWorkspace((w) => ({
-        ...w,
-        managedProjects: w.managedProjects.filter((item) => item !== cwd),
-      })),
+    removeProject: (cwd) => {
+      const state = get();
+      const entries = buildEntries(state.sessions, Object.values(state.tabs), state.workspace);
+      const { removable } = collectSidebarProjects(entries, state.workspace, state.recentProjects);
+      if (!removable.has(cwd)) return;
+      const keep = (path: string) => resolveTopLevelProjectCwd(path, state.workspace.worktreeSpaces) !== cwd;
+      const recentProjects = state.recentProjects.filter(keep);
+      const workspace = {
+        ...state.workspace,
+        managedProjects: state.workspace.managedProjects.filter(keep),
+        manualProjectOrder: state.workspace.manualProjectOrder.filter(keep),
+        collapsedProjects: state.workspace.collapsedProjects.filter(keep),
+      };
+      saveRecentProjects(recentProjects);
+      saveWorkspaceMeta(workspace);
+      set({ workspace, recentProjects, sidebarProject: state.sidebarProject === cwd ? null : state.sidebarProject });
+      if (!keep(state.welcomeTab.cwd) && !tabHasDraftContent(state.welcomeTab)) {
+        get().setWelcomeCwd(resolveDefaultWelcomeCwd(recentProjects, workspace, state.sessions));
+      }
+    },
 
     renameSession: (key, title) => {
       const trimmed = title.trim();

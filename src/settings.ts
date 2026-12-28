@@ -47,6 +47,7 @@ export interface Settings extends Typography {
   defaultEffort: string | null;
   theme: ThemeMode;
   liquidGlass: boolean;
+  sessionFold: { mode: "off" | "days" | "count"; days: number; count: number };
   composerWeather: ComposerWeatherMode;
   composerMascot: boolean;
   translation: TranslationSettings;
@@ -370,6 +371,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultEffort: null,
   theme: "system",
   liquidGlass: false,
+  sessionFold: { mode: "off", days: 7, count: 10 },
   composerWeather: "snow",
   composerMascot: true,
   translation: defaultTranslation,
@@ -378,6 +380,10 @@ export const DEFAULT_SETTINGS: Settings = {
   processOpenPosition: "start",
   shortcuts: {},
 };
+
+function positiveInteger(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
 
 export function loadSettings(): Settings {
   try {
@@ -390,9 +396,13 @@ export function loadSettings(): Settings {
       ...readTypography(parsed),
       theme: THEMES.find(({ value }) => value === parsed.theme)?.value ?? DEFAULT_SETTINGS.theme,
       liquidGlass: parsed.liquidGlass === true || parsed.theme === "glass",
+      sessionFold: {
+        mode: parsed.sessionFold?.mode === "days" || parsed.sessionFold?.mode === "count" ? parsed.sessionFold.mode : "off",
+        days: positiveInteger(parsed.sessionFold?.days, DEFAULT_SETTINGS.sessionFold.days),
+        count: positiveInteger(parsed.sessionFold?.count, DEFAULT_SETTINGS.sessionFold.count),
+      },
       translation: readTranslation(parsed.translation),
-      maxLiveProcesses: Number.isSafeInteger(parsed.maxLiveProcesses) && parsed.maxLiveProcesses! > 0
-        ? parsed.maxLiveProcesses! : DEFAULT_SETTINGS.maxLiveProcesses,
+      maxLiveProcesses: positiveInteger(parsed.maxLiveProcesses, DEFAULT_SETTINGS.maxLiveProcesses),
       composerWeather: COMPOSER_WEATHER.find(({ value }) => value === parsed.composerWeather)?.value
         ?? DEFAULT_SETTINGS.composerWeather,
       composerMascot: parsed.composerMascot !== false,

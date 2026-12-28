@@ -3,14 +3,17 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bridge, SessionSummary } from "./bridge/types";
 import { createMockBridge } from "./bridge/mock";
-import { DEFAULT_WORKSPACE_META, loadWorkspaceMeta } from "./settings";
+import { DEFAULT_SETTINGS, DEFAULT_WORKSPACE_META, loadRecentProjects, loadSettings, loadWorkspaceMeta, saveSettings } from "./settings";
 import { buildProjectCards, cardSections, visibleProjectCards } from "./ui/sidebar-cards";
-import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
+import { ProjectCards } from "./ui/ProjectCards";
+import { resolvePrimaryNewChatCwd, startPrimaryNewChat, startSidebarChat } from "./ui/sidebar-new-chat";
 import {
   applyPreviewOrder,
   buildEntries,
+  collectSidebarProjects,
   groupEntriesByProject,
   mergeMissingOrder,
+  olderProjectSessions,
   reorderManualList,
   sliceVisibleSessions,
   sortEntries,
@@ -30,7 +33,8 @@ vi.mock("./bridge", () => ({
   }),
 }));
 
-import { useApp, type TabState } from "./app-store";
+import { isBlankNewChatTab, useApp, type TabState } from "./app-store";
+import { Header } from "./ui/Header";
 import { ProjectGroupHeader } from "./ui/Sidebar";
 
 const makeSummary = (
@@ -182,6 +186,36 @@ describe("sidebar-order pure helpers", () => {
 });
 
 describe("project card layout", () => {
+  it("exposes project actions and a direct new chat without attaching them to All", () => {
+    const path = "/path/to/studio";
+    const html = renderToStaticMarkup(createElement(ProjectCards, {
+      cards: buildProjectCards([path], [], DEFAULT_WORKSPACE_META), selected: null,
+      projectLabel: () => "Studio", removable: new Set([path]),
+      onSelect: vi.fn(), onNewChat: vi.fn(), onRemove: vi.fn(),
+    }));
+    expect(html).toContain('aria-label="在 Studio 新建会话"');
+    expect(html).toContain('aria-label="Studio 的项目操作"');
+    expect(html).not.toContain("在 全部 新建会话");
+  });
+
+  it("does not rediscover archived projects or allow a filtered zero to hide live work", () => {
+    const root = "/path/to/atlas";
+    const space = "/path/to/feature";
+    const other = "/path/to/other";
+    const workspace = {
+      ...DEFAULT_WORKSPACE_META, sidebarHarnessFilter: "claude" as const,
+      worktreeSpaces: [{ parentCwd: root, path: space, name: "feature", branch: "feature", repos: [], createdAtMs: 1 }],
+    };
+    const entries: Entry[] = [
+      { ...makeEntry("old", "/path/to/past", 1), archived: true },
+      { ...makeEntry("current", other, 2), pinned: true, harness: "codex" },
+    ];
+    const { projects, removable } = collectSidebarProjects(entries, workspace, ["/path/to/empty"], "/path/to/past");
+    expect(projects).toEqual(["/path/to/empty", other, root, space]);
+    expect(removable).toEqual(new Set(["/path/to/empty"]));
+    expect(buildProjectCards(projects, entries, workspace).find(card => card.cwd === other)?.count).toBe(0);
+  });
+
   it("combines worktree sessions with their owner, including pinned rows, and respects the runtime filter", () => {
     const root = "/path/to/atlas";
     const space = "/path/to/feature";
@@ -227,6 +261,48 @@ describe("project card layout", () => {
         ["pinned", ["p"]], ["working", ["q", "r"]], ["today", ["a", "b"]],
         ["yesterday", ["y"]], ["week", ["w"]], ["older", ["o", "undated"]],
       ]);
+  });
+});
+
+describe("automatic session folding", () => {
+  const day = 86_400_000;
+  const now = 100 * day;
+  const rule = { mode: "days" as const, days: 7, count: 2 };
+
+  it("uses a rolling window without a count limit and keeps the cutoff inclusive", () => {
+    const rows = Array.from({ length: 16 }, (_, i) => makeEntry(String(i), "/project", now - i * day));
+    const visible = (days: number) => {
+      const older = olderProjectSessions(rows, [], null, { ...rule, days }, now);
+      return rows.filter(row => !older.has(row));
+    };
+    expect(visible(7)).toEqual(rows.slice(0, 8));
+    expect(visible(14)).toEqual(rows.slice(0, 15));
+    expect(olderProjectSessions(rows, [], null, { ...rule, mode: "off" }, now).size).toBe(0);
+    expect(olderProjectSessions(rows, [], null, rule, now + 1).has(rows[7])).toBe(true);
+  });
+
+  it("keeps the most recent sessions per project across spaces and respects manual display order", () => {
+    const rows = [
+      makeEntry("old", "/project", 1), makeEntry("other", "/other", 1),
+      makeEntry("space", "/feature/sub", 2), makeEntry("latest", "/project", 3),
+    ];
+    const older = olderProjectSessions(rows, [{ path: "/feature", parentCwd: "/project" }], null, { ...rule, mode: "count" }, now);
+    expect([...older].map(row => row.key)).toEqual(["old"]);
+    expect(rows.map(row => row.key)).toEqual(["old", "other", "space", "latest"]);
+  });
+
+  it("preserves active, pinned, unread and actionable sessions in both modes", () => {
+    const rows: Entry[] = [
+      { ...makeEntry("active", "/project", 0), tabId: "selected" },
+      { ...makeEntry("pinned", "/project", 1), pinned: true },
+      { ...makeEntry("archive", "/project", 1), archived: true },
+      ...(["pending", "running", "error", "unread"] as const).map(status => ({ ...makeEntry(status, "/project", now - 10 * day), status })),
+      makeEntry("old", "/project", 5), makeEntry("recent", "/project", now), makeEntry("second", "/project", now - day),
+    ];
+    for (const mode of ["days", "count"] as const) {
+      const older = olderProjectSessions(rows, [], "selected", { ...rule, mode }, now);
+      expect([...older].map(row => row.key)).toEqual(["old"]);
+    }
   });
 });
 
@@ -312,6 +388,9 @@ describe("app-store manual project ordering", () => {
       sessions: [],
       tabs: {},
       activeTabId: null,
+      tasksOpen: false,
+      welcomeTab: { ...state.welcomeTab, cwd: "", chat: { ...state.welcomeTab.chat, cwd: "" } },
+      sidebarProject: null,
       recentProjects: [],
       booted: false,
       workspace: { ...DEFAULT_WORKSPACE_META, sidebarSort: "manual", manualOrder: [], manualProjectOrder: [] },
@@ -322,6 +401,52 @@ describe("app-store manual project ordering", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("persists both folding values and rejects invalid settings independently", () => {
+    expect(loadSettings().sessionFold.mode).toBe("off");
+    const sessionFold = { mode: "count" as const, days: 14, count: 27 };
+    saveSettings({ ...DEFAULT_SETTINGS, sessionFold });
+    expect(loadSettings().sessionFold).toEqual(sessionFold);
+    saveSettings({ ...DEFAULT_SETTINGS, sessionFold: { ...sessionFold, count: -1 } });
+    expect(loadSettings().sessionFold).toEqual({ ...sessionFold, count: DEFAULT_SETTINGS.sessionFold.count });
+  });
+
+  it("removes recent and managed projects persistently without touching archived history", async () => {
+    const root = "/path/to/empty";
+    const other = "/path/to/active";
+    const old = makeSummary("old", root, 1);
+    useApp.setState(state => ({
+      recentProjects: [root, other], sessions: [old, makeSummary("current", other, 2)], sidebarProject: root,
+      workspace: { ...state.workspace, archivedIds: ["old"], managedProjects: [root],
+        collapsedProjects: [root], manualProjectOrder: [root, other], sidebarView: "cards" },
+    }));
+    useApp.getState().removeProject(root);
+    expect(loadRecentProjects()).toEqual([other]);
+    expect(loadWorkspaceMeta()).toMatchObject({
+      archivedIds: ["old"], managedProjects: [], manualProjectOrder: [other], collapsedProjects: [],
+    });
+    expect(useApp.getState().sidebarProject).toBeNull();
+    expect(useApp.getState().sessions).toContain(old);
+    useApp.getState().removeProject(other);
+    expect(useApp.getState().recentProjects).toEqual([other]);
+    await startPrimaryNewChat();
+    const state = useApp.getState();
+    expect(state.tabs[state.activeTabId!].cwd).toBe(other);
+    state.addProject(root);
+    expect(loadWorkspaceMeta().managedProjects).toEqual([root]);
+  });
+
+  it("targets a card even if another project was selected or the draft is already open", () => {
+    const state = useApp.getState();
+    const cwd = "/path/to/studio";
+    state.setSidebarView("cards");
+    state.newChat(cwd);
+    const draft = useApp.getState().activeTabId;
+    state.setSidebarProject("/path/to/other");
+    state.setSidebarTab("projects");
+    startSidebarChat(cwd, true);
+    expect(useApp.getState()).toMatchObject({ activeTabId: draft, sidebarProject: cwd, workspace: { sidebarTab: "active" } });
   });
 
   it("persists the card layout and creates chats in the filtered project until switching layouts", async () => {
@@ -336,6 +461,65 @@ describe("app-store manual project ordering", () => {
     state.setSidebarView("flat");
     expect(useApp.getState().sidebarProject).toBeNull();
     expect(loadWorkspaceMeta().sidebarView).toBe("flat");
+  });
+
+  it("resolves the target workspace under All and lets blank new tabs switch workspaces safely", () => {
+    const state = useApp.getState();
+    state.setSidebarView("cards");
+    state.setSidebarProject(null);
+    useApp.setState({
+      recentProjects: ["/path/to/beta", "/path/to/alpha"],
+      sessions: [makeSummary("s-a", "/path/to/alpha", 10)],
+    });
+    expect(resolvePrimaryNewChatCwd(useApp.getState())).toBe("/path/to/beta");
+
+    state.newChat("/path/to/beta");
+    const tabId = useApp.getState().activeTabId!;
+    expect(isBlankNewChatTab(useApp.getState().tabs[tabId])).toBe(true);
+    state.setDraft("keep my draft");
+
+    // Switching workspace while viewing All keeps sidebarProject null and preserves draft text.
+    state.setTabCwd(tabId, "/path/to/alpha");
+    expect(useApp.getState().tabs[tabId]).toMatchObject({
+      cwd: "/path/to/alpha",
+      projectName: "alpha",
+      draft: "keep my draft",
+      chat: { cwd: "/path/to/alpha" },
+    });
+    expect(useApp.getState().sidebarProject).toBeNull();
+    expect(resolvePrimaryNewChatCwd(useApp.getState())).toBe("/path/to/alpha");
+
+    // When a specific card is selected, switching the blank tab updates the card filter too.
+    state.setSidebarProject("/path/to/alpha");
+    state.setTabCwd(tabId, "/path/to/beta");
+    expect(useApp.getState().sidebarProject).toBe("/path/to/beta");
+
+    // Once a tab has messages or a sessionId, setTabCwd becomes a no-op.
+    useApp.setState((prev) => ({
+      tabs: {
+        ...prev.tabs,
+        [tabId]: {
+          ...prev.tabs[tabId],
+          chat: { ...prev.tabs[tabId].chat, sessionId: "live-1" },
+        },
+      },
+    }));
+    expect(isBlankNewChatTab(useApp.getState().tabs[tabId])).toBe(false);
+    state.setTabCwd(tabId, "/path/to/alpha");
+    expect(useApp.getState().tabs[tabId].cwd).toBe("/path/to/beta");
+  });
+
+  it("renders a dismissible error badge in Header when a session has lastError", () => {
+    useApp.getState().newChat("/path/to/studio");
+    const tabId = useApp.getState().activeTabId!;
+    const erroredTab: TabState = {
+      ...useApp.getState().tabs[tabId],
+      lastError: true,
+      task: { error: "usage limit reached", failedAt: 100 },
+    };
+    const html = renderToStaticMarkup(createElement(Header, { tab: erroredTab }));
+    expect(html).toContain('aria-label="清除失败标记"');
+    expect(html).toContain("usage limit reached");
   });
 
   it("keeps an existing project in place instead of moving it to top when creating a new chat in manual mode", () => {

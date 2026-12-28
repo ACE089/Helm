@@ -29,6 +29,7 @@ export function EmptyState({
   const welcomeTab = useApp((state) => state.welcomeTab);
   const recentProjects = useApp((state) => state.recentProjects);
   const managedProjects = useApp((state) => state.workspace.managedProjects);
+  const archivedIds = useApp((state) => state.workspace.archivedIds);
   const sessions = useApp((state) => state.sessions);
   const { setWelcomeCwd, addProject, refreshEnvironments, setSettingsOpen } = useApp.getState();
   const availability = (id: HarnessId): "yes" | "no" | "unknown" =>
@@ -45,10 +46,10 @@ export function EmptyState({
       collectKnownProjects(
         recentProjects,
         managedProjects,
-        sessions.map((item) => item.cwd),
+        sessions.filter(item => !archivedIds.includes(item.id)).map(item => item.cwd),
         welcomeTab.cwd || null,
       ),
-    [recentProjects, managedProjects, sessions, welcomeTab.cwd],
+    [recentProjects, managedProjects, archivedIds, sessions, welcomeTab.cwd],
   );
 
   const handlePickOther = async () => {

@@ -62,10 +62,10 @@ export function ParticleGlyph({ harness, state, startedAt, finishedAt, size = 18
   return <canvas ref={ref} className="sidebar-particles" width={64} height={64} style={{ width: size, height: size }} aria-hidden="true" />;
 }
 
-type StatusEntry = Pick<Entry, "status" | "harness" | "startedAt" | "finishedAt">;
+type StatusEntry = Pick<Entry, "status" | "harness" | "startedAt" | "finishedAt" | "error">;
 
 export function SidebarStatus({ entry, children }: { entry: StatusEntry; children?: ReactNode }) {
-  const { status, harness, startedAt, finishedAt } = entry;
+  const { status, harness, startedAt, finishedAt, error } = entry;
   const [expired, setExpired] = useState<number>();
   const success = (status === "idle" || status === "live") && finishedAt != null && finishedAt !== expired &&
     Date.now() - finishedAt < SUCCESS_MS;
@@ -81,7 +81,8 @@ export function SidebarStatus({ entry, children }: { entry: StatusEntry; childre
     </span>;
   }
   if (status === "error") {
-    return <span role="img" title={msg("出错")} aria-label={msg("出错")} className="text-danger">
+    const label = error ? `${msg("出错")} · ${error}` : msg("出错");
+    return <span role="img" title={label} aria-label={msg("出错")} className="text-danger">
       <IconAlertCircle size={14} />
     </span>;
   }

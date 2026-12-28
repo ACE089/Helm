@@ -161,6 +161,24 @@ it("retains failed tasks until dismissed and preserves queued work", async () =>
   state().ignoreTaskError("b");
   expect(groupOf(target())).toBe("queued");
 });
+it("clears failed reminders on archive and does not flag new errors on archived sessions", async () => {
+  emit({ kind: "exit", code: null });
+  await flush();
+  expect(groupOf(target())).toBe("error");
+  expect(target().lastError).toBe(true);
+  state().toggleArchive("sb");
+  expect(target().lastError).toBe(false);
+  expect(target().task?.error).toBeUndefined();
+  expect(groupOf(target())).toBeUndefined();
+  expect(readTasks().some((t) => t.id === "b")).toBe(false);
+
+  // Archiving a running session suppresses error flags if it subsequently exits abnormally.
+  state().toggleArchive("sa");
+  emit({ kind: "exit", code: 1 }, "a");
+  await flush();
+  expect(state().tabs.a.lastError).toBe(false);
+  expect(groupOf(state().tabs.a)).toBeUndefined();
+});
 it("ignores unread results without opening the session, losing queued work or muting future results", async () => {
   emit(result);
   await flush();

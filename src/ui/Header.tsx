@@ -5,7 +5,7 @@ import { harnessLabel, isAcp } from "../harness";
 import { resolveSessionKey } from "../review/store";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { useGitChangedCount } from "../git/changed-count";
-import { IconChevronRight, IconGitBranch, IconGitGraph, IconPanelRight } from "./Icons";
+import { IconChevronRight, IconGitBranch, IconGitGraph, IconPanelRight, IconX } from "./Icons";
 import { isImeComposing } from "./ime";
 import { shortcutLabel } from "./shortcuts";
 import { msg } from "../locale";
@@ -80,7 +80,7 @@ export function Header({ tab }: { tab: TabState }) {
   const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
-  const { toggleRightPanel, openReviewInWorkbench } = useApp.getState();
+  const { toggleRightPanel, openReviewInWorkbench, ignoreTaskError } = useApp.getState();
 
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(tab.harness));
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
@@ -147,6 +147,18 @@ export function Header({ tab }: { tab: TabState }) {
             <span className="pulse-dot bg-blue" />
             <span>{msg("运行中")}</span>
           </span>
+        ) : tab.lastError ? (
+          <button
+            type="button"
+            onClick={() => ignoreTaskError(tab.id)}
+            title={[tab.task?.error, msg("点击清除失败标记")].filter(Boolean).join("\n")}
+            aria-label={msg("清除失败标记")}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-danger-soft px-2 py-0.5 text-ui-xs font-medium text-danger transition-opacity hover:opacity-80"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-danger" />
+            <span>{msg("出错")}</span>
+            <IconX size={11} />
+          </button>
         ) : tab.live ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 px-1 text-ui-xs text-muted">
             <span className="h-1.5 w-1.5 rounded-full bg-ok" />

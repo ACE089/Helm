@@ -18,7 +18,9 @@ import { DEFAULT_WORKSPACE_META, type SidebarTab } from "../settings";
 import {
   applyPreviewOrder,
   buildEntries,
+  collectSidebarProjects,
   groupEntriesByProject,
+  olderProjectSessions,
   projectNameOf,
   resolveTopLevelProjectCwd,
   sliceVisibleSessions,
@@ -33,6 +35,7 @@ import {
   IconAlertCircle,
   IconArchive,
   IconCheck,
+  IconCheckCircle,
   IconChevronDown,
   IconChevronRight,
   IconChevronsDownUp,
@@ -60,7 +63,7 @@ import {
 } from "./Icons";
 import { useNow } from "./use-now";
 import { shortcutLabel } from "./shortcuts";
-import { startPrimaryNewChat } from "./sidebar-new-chat";
+import { resolvePrimaryNewChatCwd, startPrimaryNewChat, startSidebarChat } from "./sidebar-new-chat";
 import { startColumnDrag } from "./column-drag";
 import { startListReorderDrag } from "./list-drag";
 import { useReorderMotion } from "./use-reorder-motion";
@@ -71,6 +74,7 @@ import { AppUpdateCard } from "./AppUpdateCard";
 import { ParticleGlyph, SidebarStatus } from "./SidebarStatus";
 import { ProjectCards } from "./ProjectCards";
 import { buildProjectCards, cardSections } from "./sidebar-cards";
+import { formatWorkspacePath } from "./WorkspacePicker";
 import { SidebarQuota } from "./SidebarQuota";
 import {
   collectProjectGroupEntries,
@@ -88,6 +92,7 @@ import { writeClipboardText } from "./clipboard";
 interface RowMenuAnchor {
   entry: Entry;
   siblings: Entry[];
+  order: Entry[];
   anchor: MenuAnchorRect;
   alignLeft: boolean;
   top: number;
@@ -264,6 +269,7 @@ interface SessionRowProps {
   outerRef: (el: HTMLElement | null) => void;
   onSelect: () => void;
   onToggleArchive: () => void;
+  onDismissError?: () => void;
   onRequestDelete?: () => void;
   onOpenMenu: (rect: DOMRect, alignLeft?: boolean) => void;
   onEditChange: (value: string) => void;
@@ -286,6 +292,7 @@ function SessionRow({
   outerRef,
   onSelect,
   onToggleArchive,
+  onDismissError,
   onRequestDelete,
   onOpenMenu,
   onEditChange,
@@ -402,6 +409,20 @@ function SessionRow({
           </div>
 
           <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1">
+            {onDismissError && (
+              <button
+                type="button"
+                title={msg("清除失败标记")}
+                aria-label={msg("清除失败标记")}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onDismissError();
+                }}
+                className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
+              >
+                <IconCheckCircle size={12.5} />
+              </button>
+            )}
             <button
               type="button"
               title={entry.archived ? msg("取消归档") : msg("归档会话")}
@@ -567,10 +588,12 @@ export function shouldHandleSidebarMenuEscape(
 export function Sidebar() {
   const lang = useUiLanguage();
   const shortcuts = useApp((state) => state.settings.shortcuts);
+  const sessionFold = useApp(state => state.settings.sessionFold);
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
   const tasksOpen = useApp(state => state.tasksOpen);
   const currentTab = useApp(state => state.activeTabId);
+  const welcomeTab = useApp(state => state.welcomeTab);
   const welcome = !tasksOpen && !currentTab;
   const activeTabId = tasksOpen ? null : currentTab;
   const forkingTabs = useApp((state) => state.forkingTabs);
@@ -583,11 +606,11 @@ export function Sidebar() {
   const groupedView = workspace.sidebarView === "grouped" ||
     (workspace.sidebarView === "cards" && workspace.sidebarTab === "archived");
   const {
-    newChat,
     openSession,
     selectTab,
     setSettingsOpen,
     stopProcess,
+    ignoreTaskError,
     forkFromMessage,
     togglePin,
     toggleArchive,
@@ -670,28 +693,10 @@ export function Sidebar() {
         ? msg("新会话")
         : entry.title;
   const activeCwd = activeTabId ? tabs[activeTabId]?.cwd : undefined;
-  const allProjects = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    const push = (cwd: string) => {
-      if (!cwd || seen.has(cwd)) return;
-      seen.add(cwd);
-      list.push(cwd);
-    };
-    const spaces = new Map(workspace.worktreeSpaces.map((space) => [space.path, space]));
-    const pushHistory = (cwd: string) =>
-      push(spaces.has(cwd) ? cwd : resolveTopLevelProjectCwd(cwd, workspace.worktreeSpaces));
-    if (activeCwd) push(activeCwd);
-    for (const cwd of workspace.managedProjects) push(cwd);
-    for (const cwd of recentProjects) pushHistory(cwd);
-    for (const entry of allEntries) {
-      if (entry.archived) pushHistory(entry.cwd);
-      else push(entry.cwd);
-    }
-    for (const space of workspace.worktreeSpaces) { push(space.parentCwd); push(space.path); }
-    return list.filter((cwd) => !spaces.has(cwd)).flatMap((cwd) =>
-      [cwd, ...list.filter((path) => spaces.get(path)?.parentCwd === cwd)]);
-  }, [activeCwd, workspace.managedProjects, recentProjects, allEntries, workspace.worktreeSpaces]);
+  const { projects: allProjects, removable } = useMemo(
+    () => collectSidebarProjects(allEntries, workspace, recentProjects, activeCwd),
+    [allEntries, workspace, recentProjects, activeCwd],
+  );
   const projectParentHints = useMemo(
     () =>
       disambiguateProjectParents(
@@ -728,6 +733,20 @@ export function Sidebar() {
     [cardsView, allProjects, allEntries, workspace],
   );
   const selectedProject = cardsView && cards.some(card => card.cwd === sidebarProject) ? sidebarProject : null;
+  const primaryNewChatCwd = useMemo(
+    () =>
+      resolvePrimaryNewChatCwd({
+        workspace,
+        activeTabId: currentTab,
+        tasksOpen,
+        tabs,
+        welcomeTab,
+        recentProjects,
+        sessions,
+        sidebarProject: selectedProject,
+      }),
+    [workspace, currentTab, tasksOpen, tabs, welcomeTab, recentProjects, sessions, selectedProject],
+  );
   const inSelectedProject = (entry: Entry) => !selectedProject ||
     resolveTopLevelProjectCwd(entry.cwd, workspace.worktreeSpaces) === selectedProject;
 
@@ -795,9 +814,21 @@ export function Sidebar() {
     [pinnedActiveEntries, unpinnedActiveEntries],
   );
 
+  const scopedEntries = useMemo(
+    () => selectedProject ? flatActiveEntries.filter(inSelectedProject) : flatActiveEntries,
+    [flatActiveEntries, selectedProject, workspace.worktreeSpaces],
+  );
+  const older = useMemo(
+    () => sessionFold.mode !== "off" && !filter && workspace.sidebarTab === "active"
+      ? olderProjectSessions(scopedEntries, workspace.worktreeSpaces, currentTab, sessionFold, now)
+      : null,
+    [sessionFold, filter, workspace.sidebarTab, scopedEntries, workspace.worktreeSpaces, currentTab, now],
+  );
+  const cardScope = `recent:cards:${selectedProject ?? ""}`;
+  useEffect(() => setExpandedScopes({}), [sessionFold]);
   const sections = useMemo(
-    () => cardsView ? cardSections(flatActiveEntries.filter(inSelectedProject), now) : [],
-    [cardsView, flatActiveEntries, selectedProject, workspace.worktreeSpaces, now, lang],
+    () => cardsView ? cardSections(scopedEntries, now) : [],
+    [cardsView, scopedEntries, now, lang],
   );
 
   const groupedActiveProjects = useMemo<ProjectGroup[]>(
@@ -1105,6 +1136,12 @@ export function Sidebar() {
     }
   };
 
+  const newChat = (cwd: string) => {
+    setQuery("");
+    startSidebarChat(cwd, true);
+    if (scrollListRef.current) scrollListRef.current.scrollTop = 0;
+  };
+
   const chooseFolderForChat = async () => {
     setNewMenuOpen(false);
     const cwd = await bridge.pickDirectory();
@@ -1139,7 +1176,7 @@ export function Sidebar() {
     else if (entry.summary) void openSession(entry.summary);
   };
 
-  const handleOpenRowMenu = (entry: Entry, siblings: Entry[], rect: DOMRect, alignLeft = false) => {
+  const handleOpenRowMenu = (entry: Entry, siblings: Entry[], order: Entry[], rect: DOMRect, alignLeft = false) => {
     if (!alignLeft && rowMenu?.entry.key === entry.key) {
       setRowMenu(null);
       return;
@@ -1157,12 +1194,13 @@ export function Sidebar() {
       alignLeft,
     );
     const returnFocusTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setRowMenu({ entry, siblings, anchor, alignLeft, top: pos.top, left: pos.left, returnFocusTo });
+    setRowMenu({ entry, siblings, order, anchor, alignLeft, top: pos.top, left: pos.left, returnFocusTo });
   };
 
   const startSessionDrag = (
     entry: Entry,
     siblings: Entry[],
+    order: Entry[],
     scopeKey: string,
     event: ReactMouseEvent<HTMLDivElement>,
     rowEl: HTMLDivElement,
@@ -1170,7 +1208,7 @@ export function Sidebar() {
     const sourceIndex = siblings.findIndex((s) => s.key === entry.key);
     if (sourceIndex < 0 || siblings.length < 2) return;
     dragCleanupRef.current?.();
-    const siblingKeys = siblings.map((s) => s.key);
+    const siblingKeys = order.map((s) => s.key);
     const getItems = () => {
       const preview = applyPreviewOrder(
         siblings,
@@ -1324,30 +1362,52 @@ export function Sidebar() {
           ? msg("平铺列表")
           : cardsView ? msg("工作区") : msg("项目");
 
+  const renderFoldToggle = (scope: string, expanded: boolean, hidden: number) => (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      onClick={() => setExpandedScopes(prev => ({ ...prev, [scope]: !expanded }))}
+      className="sidebar-caption flex w-full items-center gap-1.5 rounded-[7px] px-2 py-1 text-left text-muted transition-colors hover:bg-hover hover:text-ink"
+    >
+      <IconChevronDown size={11.5} className={`shrink-0 opacity-75 transition-transform ${expanded ? "rotate-180" : ""}`} />
+      {expanded ? msg("收起会话") : msg("展开其余 {count} 个会话", { count: hidden })}
+    </button>
+  );
+
   const renderSessionList = (
     entries: Entry[],
     scopeKey: string,
     options?: { collapsible?: boolean; showProject?: boolean },
   ) => {
+    const scope = older ? (cardsView ? cardScope : `recent:${scopeKey}`) : scopeKey;
+    const expanded = expandedScopes[scope];
+    const recent = older ? entries.filter(entry => !older.has(entry)) : entries;
+    const sliced = options?.collapsible && !older
+      ? sliceVisibleSessions(entries, {
+          expandedState: expanded,
+          forceExpand: Boolean(filter),
+          activeIndex: activeTabId ? entries.findIndex(entry => entry.tabId === activeTabId) : -1,
+        })
+      : {
+          visible: expanded ? entries : recent,
+          hiddenCount: entries.length - recent.length,
+          expanded: Boolean(expanded),
+          canToggle: !cardsView && recent.length < entries.length,
+        };
+    // Drag indices refer to visible rows. Seed the manual order with the full list
+    // so a move doesn't discard the ordering of collapsed sessions.
+    const siblings = sliced.visible;
     const isDraggingThisScope = dragState?.kind === "session" && dragState.scopeKey === scopeKey;
     const displayEntries = isDraggingThisScope
-      ? applyPreviewOrder(entries, dragState.sourceIndex, dragState.targetIndex)
-      : entries;
-    const activeIndex = activeTabId
-      ? entries.findIndex((entry) => entry.tabId === activeTabId)
-      : -1;
-    const sliced = options?.collapsible
-      ? sliceVisibleSessions(displayEntries, {
-          expandedState: expandedScopes[scopeKey],
-          forceExpand: Boolean(filter),
-          activeIndex,
-        })
-      : { visible: displayEntries, hiddenCount: 0, expanded: false, canToggle: false };
-    const reorderEnabled = workspace.sidebarSort === "manual" && entries.length >= 2;
-    const showProjectSubtitle = Boolean(options?.showProject && hasMultipleProjects);
+      ? applyPreviewOrder(siblings, dragState.sourceIndex, dragState.targetIndex)
+      : siblings;
+    const reorderEnabled = workspace.sidebarSort === "manual" && siblings.length >= 2;
+    const showProjectSubtitle = Boolean(
+      options?.showProject && (hasMultipleProjects || (cardsView && cards.length > 2)),
+    );
     return (
       <>
-        {sliced.visible.map((entry) => {
+        {displayEntries.map((entry) => {
           if (isDraggingThisScope && entry.key === dragState.sourceKey) {
             return (
               <div
@@ -1387,45 +1447,34 @@ export function Sidebar() {
               }}
               onSelect={() => handleSelectEntry(entry, scopeKey)}
               onToggleArchive={() => toggleArchive(entry.key)}
+              onDismissError={
+                entry.status === "error" && !entry.archived && entry.tabId
+                  ? () => ignoreTaskError(entry.tabId!)
+                  : undefined
+              }
               onRequestDelete={
                 workspace.sidebarTab === "archived" && entry.archived
                   ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entryTitle(entry), localOnly: removesLocally(entry.harness) })
                   : undefined
               }
-              onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, entries, rect, alignLeft)}
+              onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, siblings, entries, rect, alignLeft)}
               onEditChange={setRenamingTitle}
               onCommitRename={() => {
                 renameSession(entry.key, renamingTitle);
                 setRenamingKey(null);
               }}
               onCancelRename={() => setRenamingKey(null)}
-              onPointerDragStart={(event, rowEl) => startSessionDrag(entry, entries, scopeKey, event, rowEl)}
+              onPointerDragStart={(event, rowEl) => startSessionDrag(entry, siblings, entries, scopeKey, event, rowEl)}
             />
           );
         })}
-        {sliced.canToggle && (
-          <button
-            type="button"
-            onClick={() =>
-              setExpandedScopes((prev) => ({ ...prev, [scopeKey]: !sliced.expanded }))
-            }
-            className="sidebar-caption flex w-full items-center gap-1.5 rounded-[7px] px-2 py-1 text-left text-muted transition-colors hover:bg-hover hover:text-ink"
-          >
-            <IconChevronDown
-              size={11.5}
-              className={`shrink-0 opacity-75 transition-transform ${sliced.expanded ? "rotate-180" : ""}`}
-            />
-            <span>
-              {sliced.expanded ? msg("收起会话") : msg("展开其余 {count} 个会话", { count: sliced.hiddenCount })}
-            </span>
-          </button>
-        )}
+        {sliced.canToggle && renderFoldToggle(scope, sliced.expanded, sliced.hiddenCount)}
       </>
     );
   };
 
   return (
-    <aside style={{ width: sidebarWidth }} className="workspace-sidebar relative flex h-full shrink-0 flex-col bg-transparent">
+    <aside style={{ width: sidebarWidth }} data-view={workspace.sidebarView} className="workspace-sidebar relative flex h-full shrink-0 flex-col bg-transparent">
       {/* Top drag header */}
       <div data-tauri-drag-region className="flex h-10 shrink-0 items-center justify-end px-2.5">
         <button
@@ -1439,19 +1488,29 @@ export function Sidebar() {
         </button>
       </div>
 
-      <div className="relative z-10 flex flex-col gap-0.5 px-2.5 pb-2">
+      <div className="sidebar-nav relative z-10 flex flex-col gap-0.5 px-2.5 pb-2">
         <HoverHighlight />
         <div ref={newMenuRef} className="relative">
           <div className="nav-row group/new flex items-center" data-active={welcome || undefined}>
             <button
               type="button"
               aria-current={welcome ? "page" : undefined}
-              onClick={() => void startPrimaryNewChat()}
-              title={msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })}
+              onClick={() => { setQuery(""); void startPrimaryNewChat(); }}
+              title={
+                primaryNewChatCwd
+                  ? msg("在 {name} 新建会话 ({shortcut})", {
+                      name: projectLabel(primaryNewChatCwd),
+                      shortcut: shortcutLabel("new-chat", shortcuts),
+                    })
+                  : msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })
+              }
               className="sidebar-label flex min-h-[34px] min-w-0 flex-1 items-center gap-2.5 rounded-[8px] pl-2 pr-1 text-left"
             >
-              <IconCompose size={15} />
-              <span className="min-w-0 flex-1 truncate">{msg("新建会话")}</span>
+              <IconCompose size={16} className="shrink-0" />
+              <span className="shrink-0 font-medium">{msg("新建会话")}</span>
+              <span className="min-w-0 flex-1 truncate text-ui-sm text-muted" title={primaryNewChatCwd ?? undefined}>
+                {primaryNewChatCwd && projectLabel(primaryNewChatCwd)}
+              </span>
               <kbd
                 aria-hidden="true"
                 className="pointer-events-none shrink-0 text-ui-sm font-normal leading-none tabular-nums text-muted/80 select-none"
@@ -1462,6 +1521,7 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => setNewMenuOpen((open) => !open)}
+              aria-expanded={newMenuOpen}
               title={msg("选择项目新建会话")}
               aria-label={msg("选择项目新建会话")}
               className={`mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ink ${
@@ -1523,23 +1583,13 @@ export function Sidebar() {
           )}
         </div>
 
-        {workspace.sidebarView === "cards" ? (
-          <div className="flex items-center justify-around">
-            <TaskEntry rail />
-            <ScheduleEntry rail />
-            <UsageEntry rail />
-            <AutomationEntry rail />
-          </div>
-        ) : (
-          <>
-            <TaskEntry />
-            <ScheduleEntry />
-            <UsageEntry />
-            <AutomationEntry />
-          </>
-        )}
-        {/* Seamless search row */}
-        <div className="nav-row group/search flex min-h-[34px] items-center px-2 focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
+        <div className="sidebar-shortcuts mb-1.5 grid grid-cols-2 gap-0.5">
+          <TaskEntry />
+          <ScheduleEntry />
+          <UsageEntry />
+          <AutomationEntry />
+        </div>
+        <div className="flex min-h-8 items-center rounded-[9px] bg-ink/5 px-2.5 text-muted focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
           <IconSearch size={15} />
           <input
             autoCorrect="off"
@@ -1567,7 +1617,7 @@ export function Sidebar() {
               }
             }}
             placeholder={msg("搜索")}
-            className="sidebar-label min-w-0 flex-1 bg-transparent pl-2.5 text-ink outline-none placeholder:text-inherit"
+            className="min-w-0 flex-1 bg-transparent pl-2 text-ui text-ink outline-none placeholder:text-muted"
           />
           {query ? (
             <button
@@ -1620,7 +1670,7 @@ export function Sidebar() {
 
         {/* Toolbar row */}
         <div className="relative mt-1 flex items-center justify-between px-1.5 pt-0.5">
-          <span className="sidebar-caption text-muted">{modeLabel}</span>
+          <span className="sidebar-section-title">{modeLabel}</span>
           <div className="flex items-center gap-0.5">
             {workspace.sidebarTab !== "projects" &&
               groupedView &&
@@ -1640,9 +1690,10 @@ export function Sidebar() {
               onClick={() => void handleNewProject()}
               title={msg("新建项目")}
               aria-label={msg("新建项目")}
-              className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink"
+              className="flex h-6 items-center justify-center gap-1 rounded-[6px] px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolderPlus size={14} />
+              {workspace.sidebarTab === "projects" && msg("新建项目")}
             </button>
               <div ref={viewMenuRef} className="relative">
                 <button
@@ -1729,7 +1780,7 @@ export function Sidebar() {
       </div>
 
       {/* Main list area */}
-      <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+      <div ref={scrollListRef} data-popover-bounds className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {harnessFilter !== "all" && <div className="mb-1 flex items-center px-1.5">
           <span className="inline-flex items-center gap-1 rounded-full bg-active px-2 py-0.5 text-ui-xs text-muted">
             {msg("仅显示 {name}", { name: harnessLabel(harnessFilter) })}
@@ -1737,7 +1788,7 @@ export function Sidebar() {
           </span>
         </div>}
         {cardsView && !filter && <ProjectCards cards={cards} selected={selectedProject} projectLabel={projectLabel}
-          onSelect={setSidebarProject} />}
+          onSelect={setSidebarProject} onNewChat={newChat} removable={removable} onRemove={removeProject} />}
         {filter && selectedProject && <button type="button" onClick={() => setSidebarProject(null)}
           className="mb-1 flex max-w-full items-center gap-1 rounded-full bg-active px-2 py-0.5 text-ui-xs text-muted">
           <span className="truncate">{projectLabel(selectedProject)}</span><IconX size={12} />
@@ -1747,15 +1798,6 @@ export function Sidebar() {
           <HoverHighlight />
         {workspace.sidebarTab === "projects" ? (
           <div className="flex flex-col gap-0.5">
-            <button
-              type="button"
-              onClick={() => void handleNewProject()}
-              className="flex items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-ui text-ink/90 transition-colors hover:bg-hover hover:text-ink"
-            >
-              <IconFolderPlus size={14.5} className="shrink-0 text-muted" />
-              <span>{msg("新建项目")}</span>
-            </button>
-
             {groupedTabProjects.length === 0 ? (
               <div className="px-2 py-6 text-center text-ui-sm text-subtle">
                 {filter ? msg("没有匹配的项目") : msg("暂无项目，点击上方新建")}
@@ -1772,7 +1814,7 @@ export function Sidebar() {
                   : reorderableItems;
 
                 const renderProjectTabRow = (cwd: string, isSpace: boolean, canDrag: boolean) => {
-                  const isManaged = workspace.managedProjects.includes(cwd);
+                  const canRemove = removable.has(cwd);
                   const count = projectCountMap.get(cwd) ?? 0;
                   return (
                     <div
@@ -1793,7 +1835,7 @@ export function Sidebar() {
                           event.currentTarget,
                         );
                       }}
-                      className={`sidebar-row relative flex items-center gap-2 rounded-[8px] px-2.5 py-2 transition-colors ${
+                      className={`sidebar-row group/project relative flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors ${
                         canDrag ? "cursor-pointer select-none" : ""
                       }`}
                     >
@@ -1807,38 +1849,40 @@ export function Sidebar() {
                             {count}
                           </span>
                         </div>
-                        <div className="sidebar-caption mt-0.5 truncate font-mono text-subtle" title={cwd}>
-                          {cwd}
+                        <div className="sidebar-caption mt-0.5 truncate text-muted" title={cwd}>
+                          {formatWorkspacePath(cwd)}
                         </div>
                       </div>
-                      <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1">
-                        <button
-                          type="button"
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            newChat(cwd);
-                          }}
-                          title={msg("在 {name} 新建会话", { name: projectNameOf(cwd) })}
-                          aria-label={msg("在 {name} 新建会话", { name: projectNameOf(cwd) })}
-                          className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ink"
-                        >
-                          <IconPlus size={13} />
-                        </button>
-                        {!isSpace && (
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <div className="flex w-0 items-center gap-0.5 overflow-hidden group-hover/project:w-auto group-focus-within/project:w-auto">
                           <button
                             type="button"
                             onClick={(event) => {
                               event.stopPropagation();
-                              openWorktreeDialog(cwd);
+                              newChat(cwd);
                             }}
-                            title={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
-                            aria-label={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
-                            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
+                            title={msg("在 {name} 新建会话", { name: projectNameOf(cwd) })}
+                            aria-label={msg("在 {name} 新建会话", { name: projectNameOf(cwd) })}
+                            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ink"
                           >
-                            <IconGitBranch size={12.5} />
+                            <IconPlus size={13} />
                           </button>
-                        )}
-                        {isManaged && (
+                          {!isSpace && (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openWorktreeDialog(cwd);
+                              }}
+                              title={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
+                              aria-label={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
+                              className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
+                            >
+                              <IconGitBranch size={12.5} />
+                            </button>
+                          )}
+                        </div>
+                        {canRemove && (
                           <button
                             type="button"
                             onClick={(event) => {
@@ -1846,10 +1890,10 @@ export function Sidebar() {
                               removeProject(cwd);
                             }}
                             title={msg("从项目列表移除")}
-                            aria-label={msg("从项目列表移除")}
-                            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-danger"
+                            aria-label={msg("从列表移除 {name}", { name: projectLabel(cwd) })}
+                            className="h-6 rounded-md px-1.5 text-ui-sm text-muted transition-colors hover:bg-danger-soft hover:text-danger"
                           >
-                            <IconTrash size={12.5} />
+                            {msg("移除")}
                           </button>
                         )}
                       </div>
@@ -2000,14 +2044,22 @@ export function Sidebar() {
             <div className="px-3 py-6 text-center text-ui-sm text-subtle">
               {filter ? msg("没有匹配的会话") : harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : msg("暂无会话")}
             </div>
-          ) : sections.map(([id, section]) => (
-            <section key={id} className="mb-3">
-              <h3 className="px-2 pb-1 text-ui-sm font-medium text-muted">{section.label}</h3>
-              <div className="flex flex-col gap-0.5">
-                {renderSessionList(section.entries, `cards:${id}`)}
-              </div>
-            </section>
-          ))
+          ) : (
+            <>
+              {sections.map(([id, section]) => {
+                if (older && !expandedScopes[cardScope] && section.entries.every(entry => older.has(entry))) return null;
+                return (
+                  <section key={id} className="mb-4">
+                    <h3 className="sidebar-section-title px-2 pb-1.5">{section.label}</h3>
+                    <div className="flex flex-col gap-0.5">
+                      {renderSessionList(section.entries, `cards:${id}`, { showProject: !selectedProject })}
+                    </div>
+                  </section>
+                );
+              })}
+              {!!older?.size && renderFoldToggle(cardScope, !!expandedScopes[cardScope], older.size)}
+            </>
+          )
         ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
           <div className="px-3 py-8 text-center text-ui-sm text-subtle">
             {filter ? msg("没有匹配的会话") : harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : msg("点击上方「新建会话」开始")}
@@ -2208,7 +2260,7 @@ export function Sidebar() {
                                           {spaceGroup.entries.length === 0 ? (
                                             <div className="px-2 py-1 text-ui-xs text-subtle">{msg("暂无会话")}</div>
                                           ) : (
-                                            renderSessionList(spaceGroup.entries, `space:${space.path}`, { collapsible: true })
+                                            renderSessionList(spaceGroup.entries, `space:${space.path}`)
                                           )}
                                         </div>
                                       )}
@@ -2218,7 +2270,7 @@ export function Sidebar() {
                               </div>
                             )}
                             {group.entries.length > 0 &&
-                              renderSessionList(group.entries, `active:${group.cwd}`, { collapsible: true })}
+                              renderSessionList(group.entries, `active:${group.cwd}`)}
                           </>
                         )}
                       </div>
@@ -2282,6 +2334,21 @@ export function Sidebar() {
           }}
           className="popover-panel fixed z-40 flex w-[172px] flex-col gap-0.5 p-1 outline-none"
         >
+          {rowMenu.entry.status === "error" && rowMenu.entry.tabId && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const tabId = rowMenu.entry.tabId;
+                setRowMenu(null);
+                if (tabId) ignoreTaskError(tabId);
+              }}
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
+            >
+              <IconCheckCircle size={13.5} className="text-muted" />
+              <span>{msg("清除失败标记")}</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -2435,7 +2502,7 @@ export function Sidebar() {
               if (idx < 0 || rowMenu.siblings.length < 2) return null;
               const prev = idx > 0 ? rowMenu.siblings[idx - 1] : null;
               const next = idx < rowMenu.siblings.length - 1 ? rowMenu.siblings[idx + 1] : null;
-              const siblingKeys = rowMenu.siblings.map((s) => s.key);
+              const siblingKeys = rowMenu.order.map((s) => s.key);
               return (
                 <>
                   <div className="my-0.5 border-t border-line" />

@@ -1,5 +1,5 @@
 import { msg, useUiLanguage } from "./locale";
-import { Activity, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Activity, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { applyTypography } from "./typography";
 import { applyTheme } from "./settings";
 import { bindFileDrag } from "./ui/file-drag";
@@ -11,7 +11,7 @@ import { AutomationsPage } from "./ui/AutomationsPage";
 import { installAutomationListeners } from "./automations-store";
 import { bridge } from "./bridge";
 import { useAppUpdate } from "./app-update";
-import { canLaunchClaude, rejectsSideChatImages, useApp, type TabState } from "./app-store";
+import { canLaunchClaude, isBlankNewChatTab, rejectsSideChatImages, useApp, type TabState } from "./app-store";
 import { attachSideChatFiles } from "./ui/side-chat-attachments";
 import { dispatchQueuedEditDragState, dispatchQueuedEditDrop } from "./ui/queued-attachments";
 import { hasCapability, isAcp } from "./harness";
@@ -20,6 +20,7 @@ import { BackgroundTasks } from "./ui/BackgroundTasks";
 import { Composer } from "./ui/Composer";
 import { EmptyState } from "./ui/EmptyState";
 import { Header } from "./ui/Header";
+import { WorkspacePicker, collectKnownProjects } from "./ui/WorkspacePicker";
 import { IconAlertCircle, IconCheckCircle } from "./ui/Icons";
 import { MessageList, setLastPointerFindScope, type FindPaneTarget } from "./ui/MessageList";
 import { PermissionDock } from "./ui/PermissionDock";
@@ -536,6 +537,37 @@ function ChatPaneMain({
   const authLoggedIn = useApp((state) => state.authLoggedIn);
   const canLaunch = useApp(canLaunchClaude);
   const providerApplied = useApp((state) => state.provider?.activeProfileId != null);
+  const recentProjects = useApp((state) => state.recentProjects);
+  const managedProjects = useApp((state) => state.workspace.managedProjects);
+  const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
+  const archivedIds = useApp((state) => state.workspace.archivedIds);
+  const sessions = useApp((state) => state.sessions);
+  const hasSideThreads = useApp((state) => Boolean(state.sideChats[tab.id]?.threads.length));
+  const { setTabCwd, addProject } = useApp.getState();
+
+  const canPickWorkspace = isBlankNewChatTab(tab, hasSideThreads);
+  const knownProjects = useMemo(
+    () =>
+      canPickWorkspace
+        ? collectKnownProjects(
+            recentProjects,
+            managedProjects,
+            [
+              ...sessions.filter((item) => !archivedIds.includes(item.id)).map((item) => item.cwd),
+              ...worktreeSpaces.map((space) => space.path),
+            ],
+            tab.cwd || null,
+          )
+        : [],
+    [canPickWorkspace, recentProjects, managedProjects, archivedIds, sessions, worktreeSpaces, tab.cwd],
+  );
+  const handlePickWorkspace = async () => {
+    const cwd = await bridge.pickDirectory();
+    if (cwd) {
+      addProject(cwd);
+      setTabCwd(tab.id, cwd);
+    }
+  };
 
   const showAuth =
     !isAcp(tab.harness) &&
@@ -549,6 +581,16 @@ function ChatPaneMain({
     <div data-find-scope="main_chat" className="flex min-h-0 min-w-0 flex-1 flex-col">
       <MessageList key={tab.id} tab={tab} visible={mainVisible} />
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
+        {canPickWorkspace && (
+          <div className="mb-2 flex items-center justify-start gap-2">
+            <WorkspacePicker
+              selectedCwd={tab.cwd || null}
+              projects={knownProjects}
+              onSelect={(cwd) => setTabCwd(tab.id, cwd)}
+              onPickOther={handlePickWorkspace}
+            />
+          </div>
+        )}
         {showAuth && <AuthCard tab={tab} custom={providerApplied} />}
         <PermissionDock tab={tab} />
         <BackgroundTasks key={tab.id} chat={tab.chat} tabId={tab.id} />

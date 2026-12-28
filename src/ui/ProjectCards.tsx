@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { msg } from "../locale";
 import { projectNameOf } from "../sidebar-order";
-import { IconChevronDown, IconEdit, IconLayers, IconSideChat } from "./Icons";
+import { IconChevronDown, IconEdit, IconLayers, IconMoreHorizontal, IconPlus, IconSideChat, IconTrash } from "./Icons";
 import { avatarImage, firstCharacter, loadProjectAvatar, projectInitial, saveProjectAvatar, type ProjectAvatar } from "./project-avatar";
 import { visibleProjectCards, type ProjectCard } from "./sidebar-cards";
+import { useBoundedPopover } from "./use-bounded-popover";
 import { ParticleGlyph } from "./SidebarStatus";
 
 const tones = [
@@ -112,15 +113,30 @@ function AvatarEditor({ cwd, name, value, onSave, onClose }: {
   </dialog>;
 }
 
-function Card({ card, name, selected, onSelect }: {
+function Card({ card, name, selected, onSelect, onNewChat, onRemove }: {
   card: ProjectCard;
   name: string;
   selected: boolean;
   onSelect: () => void;
+  onNewChat: (cwd: string) => void;
+  onRemove?: (cwd: string) => void;
 }) {
   const { cwd, count, summary } = card;
   const [avatar, setAvatar] = useState<ProjectAvatar | null>(null);
   const [editing, setEditing] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [menu, setMenu] = useState(false);
+  const panel = useBoundedPopover(root, menu, () => setMenu(false), 190, "right", "bottom", { preferredHeight: 136 });
+  useEffect(() => {
+    if (!menu) return;
+    panel.current?.querySelector("button")?.focus({ preventScroll: true });
+    const dismiss = (event: MouseEvent) => {
+      if (!root.current?.contains(event.target as Node)) setMenu(false);
+    };
+    document.addEventListener("mousedown", dismiss);
+    return () => document.removeEventListener("mousedown", dismiss);
+  }, [menu, panel]);
   const saved = useRef(false);
   useEffect(() => {
     if (!cwd) return;
@@ -129,21 +145,32 @@ function Card({ card, name, selected, onSelect }: {
     return () => { current = false; };
   }, [cwd]);
   const editLabel = msg("编辑 {name} 的头像", { name });
+  const newLabel = msg("在 {name} 新建会话", { name });
   const countLabel = count === 1 ? msg("1 个会话") : msg("{count} 个会话", { count });
   const status = summary?.status;
   const statusLabel = summary && (status === "pending" ? msg("等待确认") : status === "error" ? msg("出错")
     : status === "running" ? msg("运行中") : msg("有新回复")) + " · " + summary.count;
-  return <div className="relative min-w-0">
+  return <div ref={root} className="project-card relative min-w-0"
+    onKeyDown={event => {
+      if (menu && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setMenu(false);
+        trigger.current?.focus({ preventScroll: true });
+      }
+    }}
+    onContextMenu={event => {
+      if (!cwd || editing) return;
+      event.preventDefault();
+      setMenu(true);
+    }}>
     <button type="button" aria-pressed={selected} title={[cwd ?? name, countLabel, statusLabel].filter(Boolean).join("\n")}
       aria-label={[name, countLabel, statusLabel].filter(Boolean).join(" · ")}
-      onClick={onSelect}
-      onContextMenu={e => { if (cwd) { e.preventDefault(); setEditing(true); } }}
-      className={`flex w-full items-center gap-2 rounded-[10px] px-2 py-1.5 text-left transition-colors focus-visible:outline-blue ${selected
-        ? "bg-active text-ink-strong ring-[1.5px] ring-inset ring-ink/40"
-        : "bg-ink/5 text-ink/85 hover:bg-hover"}`}>
+      onClick={() => { setMenu(false); onSelect(); }}
+      className="project-card-face flex w-full items-center text-left transition-colors focus-visible:outline-blue">
       {cwd ? <Avatar cwd={cwd} value={avatar} /> :
         <span className="flex size-[23px] shrink-0 items-center justify-center rounded-[6px] bg-ink/10 text-muted"><IconLayers size={14} /></span>}
-      <span className="flex min-w-0 flex-1 flex-col">
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate text-ui font-semibold leading-snug">{name}</span>
         <span className="sidebar-time project-card-stats flex min-w-0 items-center gap-1 text-muted">
           <span className="project-total truncate">{countLabel}</span>
@@ -157,27 +184,57 @@ function Card({ card, name, selected, onSelect }: {
         </span>
       </span>
     </button>
-    {cwd && <button type="button" title={editLabel} aria-label={editLabel} onClick={() => setEditing(true)}
-      className="absolute left-2 top-1/2 flex size-[23px] -translate-y-1/2 items-center justify-center rounded-[6px] bg-black/55 text-white opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100">
-      <IconEdit size={13} />
-    </button>}
+    {cwd && <>
+      <button type="button" title={newLabel} aria-label={newLabel} onClick={() => { setMenu(false); onNewChat(cwd); }}
+        className="project-card-action bottom-0.5">
+        <IconPlus size={14} />
+      </button>
+      <button ref={trigger} type="button" aria-haspopup="menu" aria-expanded={menu}
+        title={msg("更多操作")} aria-label={msg("{name} 的项目操作", { name })}
+        onClick={() => setMenu(!menu)}
+        className="project-card-action top-0.5">
+        <IconMoreHorizontal size={14} />
+      </button>
+      <button type="button" title={editLabel} aria-label={editLabel} onClick={() => { setMenu(false); setEditing(true); }}
+        className="project-avatar-edit absolute top-1/2 flex size-[23px] -translate-y-1/2 items-center justify-center rounded-[6px] bg-black/55 text-white opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100">
+        <IconEdit size={13} />
+      </button>
+      {menu && <div ref={panel} role="menu" data-sidebar-menu="" aria-label={name}
+        className="popover-panel absolute z-20 flex flex-col gap-0.5 p-1 text-ui-sm text-ink"
+        onClick={() => setMenu(false)}>
+        <span className="truncate px-2 py-1 text-ui-xs text-muted" title={cwd}>{name}</span>
+        <button type="button" role="menuitem" className="menu-option" onClick={() => onNewChat(cwd)}>
+          <IconPlus size={14} />{msg("新建会话")}
+        </button>
+        <button type="button" role="menuitem" className="menu-option" onClick={() => setEditing(true)}>
+          <IconEdit size={14} />{msg("编辑头像")}
+        </button>
+        {onRemove && <button type="button" role="menuitem" className="menu-option text-danger" onClick={() => onRemove(cwd)}>
+          <IconTrash size={14} />{msg("从项目列表移除")}
+        </button>}
+      </div>}
+    </>}
     {editing && cwd && <AvatarEditor cwd={cwd} name={name} value={avatar} onClose={() => setEditing(false)}
       onSave={next => { saved.current = true; setAvatar(next); setEditing(false); }} />}
   </div>;
 }
 
-export function ProjectCards({ cards, selected, onSelect, projectLabel }: {
+export function ProjectCards({ cards, selected, onSelect, projectLabel, onNewChat, removable, onRemove }: {
   cards: ProjectCard[];
   selected: string | null;
   onSelect: (cwd: string | null) => void;
   projectLabel: (cwd: string) => string;
+  onNewChat: (cwd: string) => void;
+  removable: ReadonlySet<string>;
+  onRemove: (cwd: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const visible = visibleProjectCards(cards, selected, expanded);
-  return <section aria-label={msg("工作区")} className="mb-3 px-0.5">
+  return <section aria-label={msg("工作区")} className="project-cards mb-4 px-0.5">
     <div className="grid grid-cols-2 gap-1.5">
       {visible.map(card => <Card key={card.cwd ?? ""} card={card}
         name={card.cwd ? projectLabel(card.cwd) : msg("全部")}
+        onNewChat={onNewChat} onRemove={card.cwd && removable.has(card.cwd) ? onRemove : undefined}
         selected={selected === card.cwd} onSelect={() => onSelect(card.cwd)} />)}
     </div>
     {cards.length > 6 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}

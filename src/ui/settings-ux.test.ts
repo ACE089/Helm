@@ -127,7 +127,7 @@ vi.mock("../app-store", () => {
 import { handleProviderPanelEscape, ProviderPanel } from "./ProviderPanel";
 import { SettingSelect } from "./SettingSelect";
 import {
-  evaluateMaxLiveProcessesDraft,
+  evaluatePositiveIntegerDraft,
   runDetectHarness,
   runDetectLocalClaude,
   runRefreshGuard,
@@ -160,6 +160,18 @@ describe("Settings UX & accessibility regressions", () => {
     expect(html).toContain('aria-label="按项目分组" aria-pressed="true"');
     expect(html).toContain('aria-label="项目卡片" aria-pressed="false"');
     expect(html).toContain('aria-label="平铺列表" aria-pressed="false"');
+  });
+
+  it("offers separate activity and count limits with an off switch in Appearance", () => {
+    const html = renderSection("appearance");
+    expect(html).toContain('role="group" aria-label="自动收起较早的会话"');
+    expect(html).toContain("按天数");
+    expect(html).toContain("按数量");
+    expect(html).not.toContain('aria-label="最近活动天数"');
+    expect(renderSection("appearance", { sessionFold: { mode: "days", days: 14, count: 12 } }))
+      .toContain("收起超过 14 天没有活动的会话");
+    expect(renderSection("appearance", { sessionFold: { mode: "count", days: 14, count: 12 } }))
+      .toContain("按最近活动时间保留前 12 个会话");
   });
 
   it("keeps glass separate from the three appearance modes", () => {
@@ -262,15 +274,15 @@ describe("Settings UX & accessibility regressions", () => {
   });
 
   it("treats empty maxLiveProcesses input as transient instead of invalid while validating non-empty values", () => {
-    expect(evaluateMaxLiveProcessesDraft("")).toEqual({ kind: "empty" });
-    expect(evaluateMaxLiveProcessesDraft("   ")).toEqual({ kind: "empty" });
-    expect(evaluateMaxLiveProcessesDraft("0")).toEqual({ kind: "invalid" });
-    expect(evaluateMaxLiveProcessesDraft("-2")).toEqual({ kind: "invalid" });
-    expect(evaluateMaxLiveProcessesDraft("1.5")).toEqual({ kind: "invalid" });
-    expect(evaluateMaxLiveProcessesDraft("abc")).toEqual({ kind: "invalid" });
-    expect(evaluateMaxLiveProcessesDraft("999999999999999999999")).toEqual({ kind: "invalid" });
-    expect(evaluateMaxLiveProcessesDraft("1")).toEqual({ kind: "valid", value: 1 });
-    expect(evaluateMaxLiveProcessesDraft(" 6 ")).toEqual({ kind: "valid", value: 6 });
+    expect(evaluatePositiveIntegerDraft("")).toEqual({ kind: "empty" });
+    expect(evaluatePositiveIntegerDraft("   ")).toEqual({ kind: "empty" });
+    expect(evaluatePositiveIntegerDraft("0")).toEqual({ kind: "invalid" });
+    expect(evaluatePositiveIntegerDraft("-2")).toEqual({ kind: "invalid" });
+    expect(evaluatePositiveIntegerDraft("1.5")).toEqual({ kind: "invalid" });
+    expect(evaluatePositiveIntegerDraft("abc")).toEqual({ kind: "invalid" });
+    expect(evaluatePositiveIntegerDraft("999999999999999999999")).toEqual({ kind: "invalid" });
+    expect(evaluatePositiveIntegerDraft("1")).toEqual({ kind: "valid", value: 1 });
+    expect(evaluatePositiveIntegerDraft(" 6 ")).toEqual({ kind: "valid", value: 6 });
   });
 
   it("labels Claude, Codex, ACP, and Experimental AI commit SettingSelect triggers with accessible aria-label attributes", () => {

@@ -47,6 +47,124 @@
 .sidebar-row {
   border-radius: 9px;
 }
+.sidebar-nav { container: sidebar-nav / inline-size; font-size: var(--ui-size); }
+.sidebar-section-title {
+  font-size: calc(var(--ui-size) - 1px);
+  font-weight: 550;
+  line-height: 1.45;
+  letter-spacing: .025em;
+  color: var(--muted);
+}
+@container sidebar-nav (max-width: 16em) {
+  .sidebar-shortcuts .nav-row {
+    gap: 5px;
+    padding-inline: 5px;
+    font-size: calc(var(--ui-size) - 1px);
+  }
+}
+/* Stack short labels under the icons. Longer translations keep two columns. */
+@container sidebar-nav (min-width: 200px) {
+  .sidebar-shortcuts:lang(zh) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .sidebar-shortcuts:lang(zh) .nav-row {
+    position: relative;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 0;
+    font-size: min(calc(var(--ui-size) - 1px), 6cqw);
+  }
+  .sidebar-shortcuts:lang(zh) .tabular-nums {
+    position: absolute;
+    top: 2px;
+    left: calc(50% + 8px);
+    padding-inline: 3px;
+    font-size: 10px;
+    line-height: 14px;
+  }
+  .sidebar-shortcuts:lang(zh) .tabular-nums:has(+ .tabular-nums) {
+    left: auto;
+    right: calc(50% + 8px);
+  }
+}
+[data-theme="dark"]:not([data-material="glass"]) .helm-window:has(.workspace-sidebar[data-view="cards"]) {
+  --desk: #202024;
+}
+[data-theme="dark"] .workspace-sidebar[data-view="cards"] {
+  --seg-thumb: #424247;
+}
+.workspace-sidebar[data-view="cards"] {
+  --subtle: color-mix(in srgb, var(--muted) 82%, var(--ink));
+}
+.workspace-sidebar[data-view="cards"] .sidebar-row[data-session-key] {
+  padding: 5px 8px;
+  gap: 9px;
+}
+.project-cards {
+  container: project-cards / inline-size;
+  --card-inset: 10px;
+}
+.project-card-face {
+  gap: 9px;
+  padding: 8px var(--card-inset);
+  border-radius: 14px;
+  corner-shape: superellipse(1.2);
+  color: color-mix(in srgb, var(--ink) 80%, var(--muted));
+  background-color: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+.project-card:hover .project-card-face {
+  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+.project-card .project-card-face[aria-pressed="true"] {
+  color: var(--ink-strong);
+  background-color: color-mix(in srgb, var(--ink) 10%, transparent);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ink) 42%, transparent);
+}
+[data-theme="dark"] .project-card .project-card-face[aria-pressed="true"] {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+.project-avatar-edit { left: var(--card-inset); }
+.project-card-action {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.project-card:is(:hover, :has(:focus-visible, [aria-expanded="true"])) {
+  > .project-card-action {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  &:has(> .project-card-action) .project-card-face {
+    padding-right: calc(var(--card-inset) + 16px);
+  }
+}
+.project-card-action:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--active);
+  color: var(--ink-strong);
+}
+.project-card .menu-option {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 8px;
+  border-radius: 7px;
+  text-align: left;
+}
+.project-card .menu-option:is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+@container project-cards (max-width: 280px) {
+  .project-card { --card-inset: 7px; }
+  .project-card-face { gap: 5px; border-radius: 12px; }
+  .project-card-action { right: 2px; }
+}
 .project-card-stats { container: card-stats / inline-size; }
 .project-total-short { display: none; }
 @container card-stats (max-width: 7.8em) {
@@ -54,9 +172,13 @@
   .project-total-short:has(~ [role="img"]) { display: flex; }
 }
 @container card-stats (max-width: 6em) {
+  .project-total:not(:lang(zh)) { display: none; }
+  .project-total-short:not(:lang(zh)) { display: flex; }
+  .project-total-short:has(~ [role="img"]) svg { display: none; }
+}
+@container card-stats (max-width: 5em) {
   .project-total { display: none; }
   .project-total-short { display: flex; }
-  .project-total-short:has(~ [role="img"]) svg { display: none; }
 }
 .sidebar-row:not([data-active]):is(:focus-visible, :has(:focus-visible), [data-menu-open="true"]) {
   background-color: var(--nav-hover);

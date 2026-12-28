@@ -131,7 +131,7 @@ function SettingRow({
   );
 }
 
-export function evaluateMaxLiveProcessesDraft(raw: string):
+export function evaluatePositiveIntegerDraft(raw: string):
   | { kind: "empty" }
   | { kind: "invalid" }
   | { kind: "valid"; value: number } {
@@ -221,10 +221,12 @@ export async function runDetectHarness(deps: {
   }
 }
 
-function MaxLiveProcessesControl({
+function PositiveIntegerControl({
+  label,
   value,
   onCommit,
 }: {
+  label: string;
   value: number;
   onCommit: (next: number) => void;
 }) {
@@ -262,7 +264,7 @@ function MaxLiveProcessesControl({
           type="number"
           min={1}
           step={1}
-          aria-label={msg("普通主会话进程上限")}
+          aria-label={label}
           aria-invalid={invalid || undefined}
           value={draft}
           className={`w-20 rounded-lg border bg-canvas px-2 py-1.5 text-sm text-ink transition-colors ${FOCUS_RING} ${
@@ -271,7 +273,7 @@ function MaxLiveProcessesControl({
           onChange={(e) => {
             const raw = e.currentTarget.value;
             setDraft(raw);
-            const parsed = evaluateMaxLiveProcessesDraft(raw);
+            const parsed = evaluatePositiveIntegerDraft(raw);
             if (parsed.kind === "empty") {
               setInvalid(false);
               setSaved(false);
@@ -658,7 +660,7 @@ export function SettingsPage() {
       id: "appearance",
       label: msg("外观"),
       subtitle: msg("设置主题、侧边栏布局、字体和输入框天气，更改立即生效"),
-      keywords: "侧边栏 布局 项目卡片 头像 平铺列表 按项目分组 sidebar layout cards avatar サイドバー 사이드바 界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
+      keywords: "侧边栏 布局 项目卡片 头像 平铺列表 按项目分组 自动收起 较早的会话 折叠 归档 按天数 按数量 sidebar layout cards avatar collapse older sessions days count サイドバー 사이드바 界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
       icon: <IconAppearance size={15} />,
     },
     {
@@ -727,6 +729,7 @@ export function SettingsPage() {
   ];
 
   const settings = useApp((state) => state.settings);
+  const { sessionFold } = settings;
   const routerPath = useRouter(s=>s.prefs.path);
   const routerBusy = useRouter(s=>!!s.busy);
   const lastInit = useApp((state) => state.lastInit);
@@ -1389,7 +1392,8 @@ export function SettingsPage() {
                 <SettingCard>
                   <SettingRow title={msg("普通主会话进程上限")} description={msg("手动创建和 Router 派发的会话共用。Router 按需另占 1 个名额。")}
                     control={
-                      <MaxLiveProcessesControl
+                      <PositiveIntegerControl
+                        label={msg("普通主会话进程上限")}
                         value={settings.maxLiveProcesses}
                         onCommit={(maxLiveProcesses) => updateSettings({ maxLiveProcesses })}
                       />
@@ -1494,6 +1498,40 @@ export function SettingsPage() {
                 </SettingCard>
                 <h3 className="text-ink">{msg("侧边栏布局")}</h3>
                 <SidebarLayoutPicker />
+                <SettingCard>
+                  <SettingRow
+                    title={msg("自动收起较早的会话")}
+                    description={msg("收起不会归档，仍可展开或搜索。当前、置顶、未读和需要关注的会话始终显示。")}
+                    control={
+                      <div role="group" aria-label={msg("自动收起较早的会话")} className="seg-track flex flex-wrap">
+                        <SelectionThumb value={sessionFold.mode} />
+                        {([["off", msg("关闭")], ["days", msg("按天数")], ["count", msg("按数量")]] as const).map(([mode, label]) => (
+                          <button key={mode} type="button" aria-pressed={sessionFold.mode === mode}
+                            onClick={() => updateSettings({ sessionFold: { ...sessionFold, mode } })}
+                            className={`rounded-[6px] px-2.5 py-1 text-ui-sm transition-colors ${sessionFold.mode === mode
+                              ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"}`}>
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    }
+                  />
+                  {sessionFold.mode !== "off" && (
+                    <SettingRow
+                      title={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
+                      description={sessionFold.mode === "days"
+                        ? msg("收起超过 {days} 天没有活动的会话。", { days: sessionFold.days })
+                        : msg("按最近活动时间保留前 {count} 个会话，置顶和需要关注的会话不占名额。", { count: sessionFold.count })}
+                      control={
+                        <PositiveIntegerControl key={sessionFold.mode}
+                          label={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
+                          value={sessionFold[sessionFold.mode]}
+                          onCommit={value => updateSettings({ sessionFold: { ...sessionFold, [sessionFold.mode]: value } })}
+                        />
+                      }
+                    />
+                  )}
+                </SettingCard>
                 <FontSettings settings={settings} update={updateSettings} />
                 <SettingCard>
                   <SettingRow
