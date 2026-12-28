@@ -136,4 +136,15 @@ describe("appearance preferences", () => {
     expect(css).toContain(".helm-fullscreen-main");
     expect(css).toContain(".continuous-media");
   });
+
+  it("keeps project card sidebar layout aligned with grouped sidebar surface colors", async () => {
+    const fsModule = "node:fs";
+    const fs = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync: (path: URL, encoding: "utf8") => string;
+    };
+    const controlsCss = fs.readFileSync(new URL("./ui/controls.css", import.meta.url), "utf8");
+    expect(controlsCss).not.toMatch(/data-view="cards"[\s\S]*?--desk\s*:/);
+    expect(controlsCss).not.toMatch(/data-view="cards"[\s\S]*?--seg-thumb\s*:/);
+    expect(controlsCss).not.toMatch(/data-view="cards"[\s\S]*?--subtle\s*:/);
+  });
 });

@@ -313,6 +313,7 @@ export interface WorkspaceMeta {
   sidebarSort: SidebarSort;
   manualOrder: string[];
   manualProjectOrder: string[];
+  archivedCardIndex: number;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
   sidebarHarnessFilter: "all" | HarnessId;
@@ -337,6 +338,7 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   sidebarSort: "manual",
   manualOrder: [],
   manualProjectOrder: [],
+  archivedCardIndex: 0,
   sidebarCollapsed: false,
   sidebarWidth: 268,
   sidebarHarnessFilter: "all",
@@ -529,6 +531,12 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
       manualProjectOrder: Array.isArray(parsed.manualProjectOrder)
         ? parsed.manualProjectOrder.filter((cwd): cwd is string => typeof cwd === "string" && cwd.length > 0)
         : [],
+      archivedCardIndex:
+        typeof parsed.archivedCardIndex === "number" &&
+        Number.isInteger(parsed.archivedCardIndex) &&
+        parsed.archivedCardIndex >= 0
+          ? parsed.archivedCardIndex
+          : 0,
       sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
       sidebarWidth:
         typeof parsed.sidebarWidth === "number" && Number.isFinite(parsed.sidebarWidth)

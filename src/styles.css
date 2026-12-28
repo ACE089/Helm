@@ -1617,7 +1617,8 @@
     line-height: 1.45;
   }
 
-  .workspace-sidebar .sidebar-time {
+  .workspace-sidebar .sidebar-time,
+  .reorder-preview .sidebar-time {
     font-size: calc(var(--ui-size) - 1.5px);
     font-weight: 400;
     line-height: 1.35;

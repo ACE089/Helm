@@ -6,6 +6,8 @@ import { msg } from "./locale";
 import { groupOf } from "./tasks";
 import { nestWorktreeSpaces, validateSpaceName } from "./worktree/worktree-form";
 
+export const ARCHIVED_CARD_ID = "__helm_archived__";
+
 export type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
 
 export interface Entry {

@@ -190,6 +190,7 @@ import { disposeCommitGen } from "./git/commit-gen";
 import { normalizeGeneratedCommitMessage, resolveCommitGenModel } from "./git/commit-message";
 import { resolveSessionKey, useReviewStore } from "./review/store";
 import {
+  ARCHIVED_CARD_ID,
   buildEntries,
   collectSidebarProjects,
   computeCurrentProjectOrder,
@@ -847,6 +848,7 @@ export interface AppState {
   toggleProjectCollapsed: (cwd: string) => void;
   moveSessionOrder: (fromKey: string, toKey: string, seedKeys?: string[]) => void;
   moveProjectOrder: (fromCwd: string, toCwd: string, seedCwds?: string[]) => void;
+  moveProjectCard: (fromId: string, toId: string, seedIds?: string[]) => void;
 }
 
 let eventQueue: SessionEventPayload[] = [];
@@ -9725,6 +9727,43 @@ export const useApp = create<AppState>((set, get) => {
       updateWorkspace((w) => {
         const order = reorderManualList(w.manualProjectOrder, fromCwd, toCwd, baseCwds);
         return order === w.manualProjectOrder ? w : { ...w, manualProjectOrder: order };
+      });
+    },
+
+    moveProjectCard: (fromId, toId, seedIds) => {
+      if (!fromId || !toId || fromId === toId) return;
+      const state = get();
+      const fallbackIds = computeCurrentProjectOrder({
+        sessions: state.sessions,
+        tabs: Object.values(state.tabs),
+        workspace: state.workspace,
+        recentProjects: state.recentProjects,
+      });
+      if (state.workspace.archivedIds.length > 0) {
+        const index = Math.max(0, Math.min(fallbackIds.length, state.workspace.archivedCardIndex));
+        fallbackIds.splice(index, 0, ARCHIVED_CARD_ID);
+      }
+      const baseIds = seedIds && seedIds.length > 0 ? seedIds : fallbackIds;
+      const nextIds = reorderManualList(baseIds, fromId, toId);
+      if (nextIds === baseIds) return;
+      const prevProjects = baseIds.filter((id) => id !== ARCHIVED_CARD_ID);
+      const nextProjects = nextIds.filter((id) => id !== ARCHIVED_CARD_ID);
+      const projectsChanged =
+        prevProjects.length !== nextProjects.length ||
+        prevProjects.some((cwd, idx) => cwd !== nextProjects[idx]);
+      const nextArchivedIndex = nextIds.indexOf(ARCHIVED_CARD_ID);
+      updateWorkspace((w) => {
+        let manualProjectOrder = w.manualProjectOrder;
+        if (projectsChanged) {
+          const projectSet = new Set(nextProjects);
+          const others = w.manualProjectOrder.filter((cwd) => !projectSet.has(cwd));
+          manualProjectOrder = [...others, ...nextProjects];
+        }
+        const archivedCardIndex = nextArchivedIndex >= 0 ? nextArchivedIndex : w.archivedCardIndex;
+        if (manualProjectOrder === w.manualProjectOrder && archivedCardIndex === w.archivedCardIndex) {
+          return w;
+        }
+        return { ...w, manualProjectOrder, archivedCardIndex };
       });
     },
   };

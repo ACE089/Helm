@@ -92,15 +92,6 @@
     right: calc(50% + 8px);
   }
 }
-[data-theme="dark"]:not([data-material="glass"]) .helm-window:has(.workspace-sidebar[data-view="cards"]) {
-  --desk: #202024;
-}
-[data-theme="dark"] .workspace-sidebar[data-view="cards"] {
-  --seg-thumb: #424247;
-}
-.workspace-sidebar[data-view="cards"] {
-  --subtle: color-mix(in srgb, var(--muted) 82%, var(--ink));
-}
 .workspace-sidebar[data-view="cards"] .sidebar-row[data-session-key] {
   padding: 5px 8px;
   gap: 9px;
@@ -108,6 +99,10 @@
 .project-cards {
   container: project-cards / inline-size;
   --card-inset: 10px;
+}
+.project-card-slot {
+  border-radius: 13px;
+  --sq-r: 13px;
 }
 .project-card {
   --card-surface: color-mix(in srgb, var(--ink) 5%, var(--desk));
@@ -173,6 +168,11 @@
   opacity: 1;
   pointer-events: auto;
 }
+body[data-helm-dragging="true"] .project-card-actions,
+body[data-helm-dragging="true"] .project-avatar-edit {
+  opacity: 0;
+  pointer-events: none;
+}
 .project-card-action:is(:hover, :focus-visible, [aria-expanded="true"]) {
   background: var(--active);
   color: var(--ink-strong);
@@ -191,6 +191,7 @@
 @container project-cards (max-width: 280px) {
   .project-card { --card-inset: 7px; }
   .project-card-face { gap: 5px; border-radius: 11px; --sq-r: 11px; }
+  .project-card-slot { border-radius: 11px; --sq-r: 11px; }
   .project-card-actions { right: 3px; padding-left: 12px; gap: 1px; }
   .project-card-action { width: 22px; height: 22px; }
 }

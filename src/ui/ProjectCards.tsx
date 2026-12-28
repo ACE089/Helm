@@ -1,11 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { msg } from "../locale";
-import { projectNameOf } from "../sidebar-order";
+import { applyPreviewOrder, projectNameOf } from "../sidebar-order";
+import { startGridReorderDrag, useGridReorderMotion } from "./grid-drag";
 import { IconArchive, IconChevronDown, IconEdit, IconGitBranch, IconLayers, IconMoreHorizontal, IconPlus, IconSideChat, IconTrash } from "./Icons";
 import { avatarImage, firstCharacter, loadProjectAvatar, projectInitial, saveProjectAvatar, type ProjectAvatar } from "./project-avatar";
 import { visibleProjectCards, type ProjectCard } from "./sidebar-cards";
 import { useBoundedPopover } from "./use-bounded-popover";
 import { ParticleGlyph } from "./SidebarStatus";
+
+const avatarCache = new Map<string, ProjectAvatar | null>();
 
 const tones = [
   "bg-indigo-500/15 text-indigo-600 [[data-theme=dark]_&]:text-indigo-300",
@@ -113,7 +117,44 @@ function AvatarEditor({ cwd, name, value, onSave, onClose }: {
   </dialog>;
 }
 
-function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onRemove }: {
+function cardMeta(card: ProjectCard) {
+  const { count, summary } = card;
+  const countLabel = count === 1 ? msg("1 个会话") : msg("{count} 个会话", { count });
+  const status = summary?.status;
+  const statusLabel = summary && (status === "pending" ? msg("等待确认") : status === "error" ? msg("出错")
+    : status === "running" ? msg("运行中") : msg("有新回复")) + " · " + summary.count;
+  return { countLabel, status, statusLabel };
+}
+
+function CardFaceContent({ card, name, avatar }: {
+  card: ProjectCard;
+  name: string;
+  avatar: ProjectAvatar | null;
+}) {
+  const { kind, cwd, count, summary } = card;
+  const { countLabel, status, statusLabel } = cardMeta(card);
+  return <>
+    {cwd ? <Avatar cwd={cwd} value={avatar} /> :
+      <span className="flex size-[23px] shrink-0 items-center justify-center rounded-[6px] bg-ink/10 text-muted">
+        {kind === "archived" ? <IconArchive size={13.5} /> : <IconLayers size={14} />}
+      </span>}
+    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+      <span className="truncate text-ui font-semibold leading-snug">{name}</span>
+      <span className="sidebar-time project-card-stats flex min-w-0 items-center gap-1 text-muted">
+        <span className="project-total truncate">{countLabel}</span>
+        <span className="project-total-short items-center gap-0.5"><IconSideChat size={11} />{count}</span>
+        {summary && <span role="img" aria-label={statusLabel ?? undefined} className="flex shrink-0 items-center gap-0.5">
+          {status === "running" || status === "unread"
+            ? <ParticleGlyph state={status} harness={summary.harness} size={12} />
+            : <span className={`size-1.5 rounded-full ${status === "error" ? "bg-danger" : "bg-warn"}`} />}
+          {summary.count}
+        </span>}
+      </span>
+    </span>
+  </>;
+}
+
+function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onRemove, outerRef, draggable, onPointerDragStart }: {
   card: ProjectCard;
   name: string;
   selected: boolean;
@@ -121,9 +162,12 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onR
   onNewChat: (cwd: string) => void;
   onCreateWorktree?: (cwd: string) => void;
   onRemove?: (cwd: string) => void;
+  outerRef?: (el: HTMLDivElement | null) => void;
+  draggable?: boolean;
+  onPointerDragStart?: (event: ReactMouseEvent<HTMLDivElement>, el: HTMLDivElement) => void;
 }) {
-  const { kind, cwd, count, summary } = card;
-  const [avatar, setAvatar] = useState<ProjectAvatar | null>(null);
+  const { cwd } = card;
+  const [avatar, setAvatar] = useState<ProjectAvatar | null>(() => (cwd ? avatarCache.get(cwd) ?? null : null));
   const [editing, setEditing] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -142,16 +186,27 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onR
   useEffect(() => {
     if (!cwd) return;
     let current = true;
-    void loadProjectAvatar(cwd).then(value => { if (current && !saved.current) setAvatar(value); }).catch(() => {});
+    void loadProjectAvatar(cwd).then(value => {
+      avatarCache.set(cwd, value);
+      if (current && !saved.current) setAvatar(value);
+    }).catch(() => {});
     return () => { current = false; };
   }, [cwd]);
   const editLabel = msg("编辑 {name} 的头像", { name });
   const newLabel = msg("在 {name} 新建会话", { name });
-  const countLabel = count === 1 ? msg("1 个会话") : msg("{count} 个会话", { count });
-  const status = summary?.status;
-  const statusLabel = summary && (status === "pending" ? msg("等待确认") : status === "error" ? msg("出错")
-    : status === "running" ? msg("运行中") : msg("有新回复")) + " · " + summary.count;
-  return <div ref={root} className="project-card relative min-w-0"
+  const { countLabel, statusLabel } = cardMeta(card);
+  return <div
+    ref={(el) => {
+      root.current = el;
+      outerRef?.(el);
+    }}
+    className={`project-card relative min-w-0${draggable ? " select-none" : ""}`}
+    onMouseDown={(event) => {
+      if (!draggable || !onPointerDragStart || menu || editing || event.button !== 0) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest(".project-card-actions, .project-avatar-edit, [role='menu'], dialog, input, textarea")) return;
+      onPointerDragStart(event, event.currentTarget);
+    }}
     onKeyDown={event => {
       if (menu && event.key === "Escape") {
         event.preventDefault();
@@ -169,23 +224,7 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onR
       aria-label={[name, countLabel, statusLabel].filter(Boolean).join(" · ")}
       onClick={() => { setMenu(false); onSelect(); }}
       className="project-card-face flex w-full items-center text-left transition-colors focus-visible:outline-blue">
-      {cwd ? <Avatar cwd={cwd} value={avatar} /> :
-        <span className="flex size-[23px] shrink-0 items-center justify-center rounded-[6px] bg-ink/10 text-muted">
-          {kind === "archived" ? <IconArchive size={13.5} /> : <IconLayers size={14} />}
-        </span>}
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="truncate text-ui font-semibold leading-snug">{name}</span>
-        <span className="sidebar-time project-card-stats flex min-w-0 items-center gap-1 text-muted">
-          <span className="project-total truncate">{countLabel}</span>
-          <span className="project-total-short items-center gap-0.5"><IconSideChat size={11} />{count}</span>
-          {summary && <span role="img" aria-label={statusLabel ?? undefined} className="flex shrink-0 items-center gap-0.5">
-            {status === "running" || status === "unread"
-              ? <ParticleGlyph state={status} harness={summary.harness} size={12} />
-              : <span className={`size-1.5 rounded-full ${status === "error" ? "bg-danger" : "bg-warn"}`} />}
-            {summary.count}
-          </span>}
-        </span>
-      </span>
+      <CardFaceContent card={card} name={name} avatar={avatar} />
     </button>
     {cwd && <>
       <div className="project-card-actions">
@@ -223,11 +262,35 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onR
       </div>}
     </>}
     {editing && cwd && <AvatarEditor cwd={cwd} name={name} value={avatar} onClose={() => setEditing(false)}
-      onSave={next => { saved.current = true; setAvatar(next); setEditing(false); }} />}
+      onSave={next => { saved.current = true; avatarCache.set(cwd, next); setAvatar(next); setEditing(false); }} />}
   </div>;
 }
 
-export function ProjectCards({ cards, selected, onSelect, projectLabel, onNewChat, onCreateWorktree, removable, onRemove }: {
+interface CardDragState {
+  sourceId: string;
+  card: ProjectCard;
+  name: string;
+  sourceIndex: number;
+  targetIndex: number;
+  width: number;
+  height: number;
+  padding: string;
+  gap: string;
+}
+
+export function ProjectCards({
+  cards,
+  selected,
+  onSelect,
+  projectLabel,
+  onNewChat,
+  onCreateWorktree,
+  removable,
+  onRemove,
+  canReorder = false,
+  onReorder,
+  scrollContainerRef,
+}: {
   cards: ProjectCard[];
   selected: string | null;
   onSelect: (id: string | null) => void;
@@ -236,10 +299,98 @@ export function ProjectCards({ cards, selected, onSelect, projectLabel, onNewCha
   onCreateWorktree?: (cwd: string) => void;
   removable: ReadonlySet<string>;
   onRemove: (cwd: string) => void;
+  canReorder?: boolean;
+  onReorder?: (fromId: string, toId: string) => void;
+  scrollContainerRef?: RefObject<HTMLElement | null>;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [dragState, setDragState] = useState<CardDragState | null>(null);
+  const cardElsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const motion = useGridReorderMotion(dragState?.targetIndex);
+
+  useEffect(() => () => { dragCleanupRef.current?.(); }, []);
+
   const selectedId = selected ?? "";
   const visible = visibleProjectCards(cards, selectedId, expanded);
+  const allCard = visible.find((card) => card.kind === "all") ?? null;
+  const visibleMovable = visible.filter((card) => card.kind !== "all");
+  const reorderEnabled = Boolean(canReorder && onReorder && visibleMovable.length >= 2);
+
+  useEffect(() => {
+    if (!dragState) return;
+    if (!reorderEnabled || !visibleMovable.some((card) => card.id === dragState.sourceId)) {
+      dragCleanupRef.current?.();
+    }
+  }, [dragState, reorderEnabled, visibleMovable]);
+
+  const cardName = (card: ProjectCard) =>
+    card.kind === "archived" ? msg("已归档") : card.cwd ? projectLabel(card.cwd) : msg("全部");
+
+  const startCardDrag = (
+    card: ProjectCard,
+    event: ReactMouseEvent<HTMLDivElement>,
+    cardEl: HTMLDivElement,
+  ) => {
+    const sourceIndex = visibleMovable.findIndex((item) => item.id === card.id);
+    if (sourceIndex < 0 || visibleMovable.length < 2) return;
+    dragCleanupRef.current?.();
+    const faceEl = cardEl.querySelector<HTMLElement>(".project-card-face");
+    const faceStyle = faceEl ? getComputedStyle(faceEl) : null;
+    const padding = faceStyle?.padding || "8px 10px";
+    const gap = faceStyle?.gap || "9px";
+    const snapshot = visibleMovable;
+    const getItems = () => {
+      const list = motion.renderedIndex.current !== undefined
+        ? applyPreviewOrder(snapshot, sourceIndex, motion.renderedIndex.current)
+        : snapshot;
+      return list.flatMap((item) => {
+        const element = cardElsRef.current.get(item.id);
+        return element ? [{ id: item.id, element }] : [];
+      });
+    };
+    const name = cardName(card);
+    dragCleanupRef.current = startGridReorderDrag(event, {
+      sourceId: card.id,
+      sourceIndex,
+      sourceElement: cardEl,
+      getItems,
+      scrollContainer: scrollContainerRef?.current ?? null,
+      onDragStart: (info) => {
+        motion.start(info, card.id, getItems);
+        setDragState({
+          sourceId: card.id,
+          card,
+          name,
+          sourceIndex,
+          targetIndex: sourceIndex,
+          width: info.rect.width,
+          height: info.rect.height,
+          padding,
+          gap,
+        });
+      },
+      onPointerMove: motion.move,
+      onTargetIndexChange: (targetIndex) => {
+        setDragState((prev) => (prev ? { ...prev, targetIndex } : null));
+      },
+      onCommit: (targetIndex) => {
+        const target = snapshot[targetIndex];
+        if (target && target.id !== card.id) {
+          onReorder?.(card.id, target.id);
+        }
+      },
+      onEnd: () => {
+        dragCleanupRef.current = null;
+        setDragState(null);
+      },
+    });
+  };
+
+  const displayMovable = dragState
+    ? applyPreviewOrder(visibleMovable, dragState.sourceIndex, dragState.targetIndex)
+    : visibleMovable;
+
   const hidden = cards.filter((card) => !visible.includes(card));
   const hiddenProjects = hidden.filter((card) => card.kind === "project").length;
   const hiddenArchived = hidden.find((card) => card.kind === "archived");
@@ -251,15 +402,61 @@ export function ProjectCards({ cards, selected, onSelect, projectLabel, onNewCha
         ? msg("已归档")
         : msg("还有 {count} 个项目", { count: hidden.length });
   return <section aria-label={msg("工作区")} className="project-cards mb-4 px-0.5">
-    <div className="grid grid-cols-2 gap-1.5">
-      {visible.map(card => <Card key={card.id} card={card}
-        name={card.kind === "archived" ? msg("已归档") : card.cwd ? projectLabel(card.cwd) : msg("全部")}
+    <div className="relative grid grid-cols-2 gap-1.5">
+      {allCard && <Card key={allCard.id} card={allCard}
+        name={cardName(allCard)}
         onNewChat={onNewChat}
-        onCreateWorktree={card.cwd ? onCreateWorktree : undefined}
-        onRemove={card.cwd && removable.has(card.cwd) ? onRemove : undefined}
-        selected={selectedId === card.id}
-        onSelect={() => onSelect(card.id || null)} />)}
+        selected={selectedId === allCard.id}
+        onSelect={() => onSelect(allCard.id || null)} />}
+      {displayMovable.map((card) => {
+        if (dragState && card.id === dragState.sourceId) {
+          return <div
+            key={card.id}
+            ref={(el) => {
+              if (el) cardElsRef.current.set(card.id, el);
+              else cardElsRef.current.delete(card.id);
+            }}
+            style={{ height: dragState.height }}
+            className="reorder-slot project-card-slot min-w-0"
+          />;
+        }
+        return <Card key={card.id} card={card}
+          name={cardName(card)}
+          outerRef={(el) => {
+            if (el) cardElsRef.current.set(card.id, el);
+            else cardElsRef.current.delete(card.id);
+          }}
+          draggable={reorderEnabled}
+          onPointerDragStart={(event, el) => startCardDrag(card, event, el)}
+          onNewChat={onNewChat}
+          onCreateWorktree={card.cwd ? onCreateWorktree : undefined}
+          onRemove={card.cwd && removable.has(card.cwd) ? onRemove : undefined}
+          selected={selectedId === card.id}
+          onSelect={() => onSelect(card.id || null)} />;
+      })}
     </div>
+    {dragState && typeof document !== "undefined" && createPortal(
+      <div
+        ref={motion.preview}
+        aria-hidden="true"
+        style={{
+          left: 0,
+          top: 0,
+          width: dragState.width,
+          height: dragState.height,
+          padding: dragState.padding,
+          gap: dragState.gap,
+        }}
+        className="reorder-preview fixed z-50 flex items-center rounded-[13px] text-left text-ink"
+      >
+        <CardFaceContent
+          card={dragState.card}
+          name={dragState.name}
+          avatar={dragState.card.cwd ? avatarCache.get(dragState.card.cwd) ?? null : null}
+        />
+      </div>,
+      document.body,
+    )}
     {cards.length > 6 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
       className="sidebar-caption mt-1 flex w-full items-center justify-center gap-1 rounded-md py-1 text-muted hover:bg-hover hover:text-ink">
       {expandLabel}

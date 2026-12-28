@@ -64,20 +64,29 @@ describe("harness persistence", () => {
     expect(loadWorkspaceMeta()).toMatchObject({ sidebarHarnessFilter: "all", acpSideSessionIds: ["abc12345"] });
   });
 
-  it("defaults sidebarSort to manual and sanitizes manualProjectOrder", () => {
+  it("defaults sidebarSort to manual and sanitizes manualProjectOrder and archivedCardIndex", () => {
     expect(loadWorkspaceMeta().sidebarSort).toBe("manual");
     expect(loadWorkspaceMeta().manualProjectOrder).toEqual([]);
-    saveWorkspaceMeta({ ...loadWorkspaceMeta(), sidebarSort: "recent", manualProjectOrder: ["/p/a", "/p/b"] });
-    expect(loadWorkspaceMeta()).toMatchObject({ sidebarSort: "recent", manualProjectOrder: ["/p/a", "/p/b"] });
+    expect(loadWorkspaceMeta().archivedCardIndex).toBe(0);
+    saveWorkspaceMeta({ ...loadWorkspaceMeta(), sidebarSort: "recent", manualProjectOrder: ["/p/a", "/p/b"], archivedCardIndex: 2 });
+    expect(loadWorkspaceMeta()).toMatchObject({ sidebarSort: "recent", manualProjectOrder: ["/p/a", "/p/b"], archivedCardIndex: 2 });
     localStorage.setItem(
       "claude-helm.workspace-meta",
-      JSON.stringify({ sidebarSort: "invalid", manualOrder: ["s1", "", 42], manualProjectOrder: ["/p/a", "", 99] }),
+      JSON.stringify({
+        sidebarSort: "invalid",
+        manualOrder: ["s1", "", 42],
+        manualProjectOrder: ["/p/a", "", 99],
+        archivedCardIndex: -3,
+      }),
     );
     expect(loadWorkspaceMeta()).toMatchObject({
       sidebarSort: "manual",
       manualOrder: ["s1"],
       manualProjectOrder: ["/p/a"],
+      archivedCardIndex: 0,
     });
+    localStorage.setItem("claude-helm.workspace-meta", JSON.stringify({ archivedCardIndex: 1.5 }));
+    expect(loadWorkspaceMeta().archivedCardIndex).toBe(0);
   });
 
   it("persists and sanitizes commit message runtime, model, and effort preferences", () => {

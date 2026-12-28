@@ -1,9 +1,9 @@
 import { msg } from "../locale";
 import type { WorkspaceMeta } from "../settings";
-import { resolveTopLevelProjectCwd, sortProjectGroups, type Entry } from "../sidebar-order";
+import { ARCHIVED_CARD_ID, resolveTopLevelProjectCwd, sortProjectGroups, type Entry } from "../sidebar-order";
 import { summarizeGroupStatus, type GroupStatusSummary } from "./sidebar-entries";
 
-export const ARCHIVED_CARD_ID = "__helm_archived__";
+export { ARCHIVED_CARD_ID };
 
 export interface ProjectCard {
   id: string;
@@ -16,7 +16,10 @@ export interface ProjectCard {
 export function buildProjectCards(
   projects: string[],
   entries: Entry[],
-  workspace: Pick<WorkspaceMeta, "worktreeSpaces" | "sidebarHarnessFilter" | "sidebarSort" | "manualProjectOrder" | "archivedIds">,
+  workspace: Pick<
+    WorkspaceMeta,
+    "worktreeSpaces" | "sidebarHarnessFilter" | "sidebarSort" | "manualProjectOrder" | "archivedIds" | "archivedCardIndex"
+  >,
 ): ProjectCard[] {
   const groups = new Map<string, { cwd: string; time: number; entries: Entry[] }>();
   const groupFor = (path: string) => {
@@ -44,26 +47,30 @@ export function buildProjectCards(
     group.entries.push(entry);
   }
   const sorted = sortProjectGroups([...groups.values()], workspace.sidebarSort, workspace.manualProjectOrder);
-  const result: ProjectCard[] = [
-    { id: "", kind: "all", cwd: null, count: all.length, summary: summarizeGroupStatus(all) },
-    ...sorted.map((group): ProjectCard => ({
-      id: group.cwd,
-      kind: "project",
-      cwd: group.cwd,
-      count: group.entries.length,
-      summary: summarizeGroupStatus(group.entries),
-    })),
-  ];
+  const movable: ProjectCard[] = sorted.map((group): ProjectCard => ({
+    id: group.cwd,
+    kind: "project",
+    cwd: group.cwd,
+    count: group.entries.length,
+    summary: summarizeGroupStatus(group.entries),
+  }));
   if (workspace.archivedIds.length > 0) {
-    result.push({
+    const archivedCard: ProjectCard = {
       id: ARCHIVED_CARD_ID,
       kind: "archived",
       cwd: null,
       count: archivedCount,
       summary: null,
-    });
+    };
+    const index = workspace.sidebarSort === "manual"
+      ? Math.max(0, Math.min(movable.length, workspace.archivedCardIndex))
+      : 0;
+    movable.splice(index, 0, archivedCard);
   }
-  return result;
+  return [
+    { id: "", kind: "all", cwd: null, count: all.length, summary: summarizeGroupStatus(all) },
+    ...movable,
+  ];
 }
 
 export function visibleProjectCards(cards: ProjectCard[], selected: string | null, expanded: boolean): ProjectCard[] {

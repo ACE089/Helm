@@ -23,6 +23,7 @@ import {
   type Entry,
 } from "./sidebar-order";
 import { startListReorderDrag } from "./ui/list-drag";
+import { computeGridTargetIndex, startGridReorderDrag } from "./ui/grid-drag";
 
 const mockBridge = createMockBridge("guard-down");
 
@@ -225,7 +226,7 @@ describe("project card layout", () => {
     expect(buildProjectCards(projects, entries, workspace).find(card => card.cwd === other)?.count).toBe(0);
   });
 
-  it("combines worktree sessions with their owner, appends Archived at the end, and respects the runtime filter", () => {
+  it("combines worktree sessions with their owner, places Archived beside All by default, and respects archivedCardIndex and runtime filter", () => {
     const root = "/path/to/atlas";
     const space = "/path/to/feature";
     const other = "/path/to/other/atlas";
@@ -233,35 +234,56 @@ describe("project card layout", () => {
       ...DEFAULT_WORKSPACE_META, sidebarHarnessFilter: "claude" as const, manualProjectOrder: [other, root], archivedIds: ["c", "e"],
       worktreeSpaces: [{ parentCwd: root, path: space, name: "feature", branch: "feature", repos: [], createdAtMs: 1 }],
     };
-    const cards = buildProjectCards([root, space, other], [
+    const entries: Entry[] = [
       { ...makeEntry("a", root, 3), pinned: true },
       { ...makeEntry("b", space + "/client", 5), status: "running" },
       { ...makeEntry("c", other, 6), archived: true },
       { ...makeEntry("d", root, 7), harness: "codex" },
       { ...makeEntry("e", root, 8), archived: true, harness: "codex" },
-    ], workspace);
+    ];
+    const cards = buildProjectCards([root, space, other], entries, workspace);
     expect(cards.map(card => [card.kind, card.cwd, card.count])).toEqual([
       ["all", null, 2],
+      ["archived", null, 1],
       ["project", other, 0],
       ["project", root, 2],
-      ["archived", null, 1],
     ]);
-    expect(cards[2].summary).toEqual({ status: "running", count: 1, harness: "claude" });
-    expect(cards[3].id).toBe(ARCHIVED_CARD_ID);
+    expect(cards[1].id).toBe(ARCHIVED_CARD_ID);
+    expect(cards[3].summary).toEqual({ status: "running", count: 1, harness: "claude" });
+
+    // Custom archivedCardIndex repositions Archived in manual mode and clamps out-of-range values.
+    const moved = buildProjectCards([root, space, other], entries, { ...workspace, archivedCardIndex: 1 });
+    expect(moved.map(card => card.id)).toEqual(["", other, ARCHIVED_CARD_ID, root]);
+    const clamped = buildProjectCards([root, space, other], entries, { ...workspace, archivedCardIndex: 99 });
+    expect(clamped.map(card => card.id)).toEqual(["", other, root, ARCHIVED_CARD_ID]);
+
+    // Recent sort keeps Archived beside All regardless of manual archivedCardIndex.
+    const recent = buildProjectCards([root, space, other], entries, {
+      ...workspace, sidebarSort: "recent", archivedCardIndex: 2,
+    });
+    expect(recent.map(card => card.id)).toEqual(["", ARCHIVED_CARD_ID, root, other]);
   });
 
-  it("keeps All and the selected project or archived card visible after collapsing the grid", () => {
+  it("keeps All, Archived beside All, and any selected project or moved archived card visible after collapsing the grid", () => {
     const paths = Array.from({ length: 9 }, (_, i) => "/path/to/project-" + i);
-    const cards = buildProjectCards(paths, [{ ...makeEntry("arch", paths[0], 1), archived: true }], {
+    const archivedEntry = [{ ...makeEntry("arch", paths[0], 1), archived: true }];
+    const cards = buildProjectCards(paths, archivedEntry, {
       ...DEFAULT_WORKSPACE_META, archivedIds: ["arch"],
     });
     expect(visibleProjectCards(cards, null, false)).toHaveLength(6);
-    expect(visibleProjectCards(cards, null, false).some(card => card.kind === "archived")).toBe(false);
+    expect(visibleProjectCards(cards, null, false).map(card => card.id)).toEqual(["", ARCHIVED_CARD_ID, ...paths.slice(0, 4)]);
     const visible = visibleProjectCards(cards, paths[8], false);
-    expect(visible.map(card => card.cwd)).toEqual([null, ...paths.slice(0, 4), paths[8]]);
-    const visibleArchived = visibleProjectCards(cards, ARCHIVED_CARD_ID, false);
-    expect(visibleArchived.map(card => card.id)).toEqual(["", ...paths.slice(0, 4), ARCHIVED_CARD_ID]);
+    expect(visible.map(card => card.id)).toEqual(["", ARCHIVED_CARD_ID, ...paths.slice(0, 3), paths[8]]);
     expect(visibleProjectCards(cards, paths[8], true)).toHaveLength(11);
+
+    // If Archived was moved past the 6-card fold, selecting it still brings it into view.
+    const movedCards = buildProjectCards(paths, archivedEntry, {
+      ...DEFAULT_WORKSPACE_META, archivedIds: ["arch"], archivedCardIndex: 9,
+    });
+    expect(visibleProjectCards(movedCards, null, false).some(card => card.kind === "archived")).toBe(false);
+    expect(visibleProjectCards(movedCards, ARCHIVED_CARD_ID, false).map(card => card.id)).toEqual([
+      "", ...paths.slice(0, 4), ARCHIVED_CARD_ID,
+    ]);
   });
 
   it("keeps the archive card available before history loads and under a filter with no matches", () => {
@@ -781,6 +803,48 @@ describe("app-store manual project ordering", () => {
     expect(afterNew.slice(1)).toEqual(["sess-a", "sess-b"]);
   });
 
+  it("reorders project cards and Archived via moveProjectCard without polluting manualProjectOrder", () => {
+    const now = Date.now();
+    useApp.setState((state) => ({
+      sessions: [
+        makeSummary("s-a", "/p/alpha", now - 10_000),
+        makeSummary("s-b", "/p/beta", now - 20_000),
+        makeSummary("s-c", "/p/gamma", now - 30_000),
+        makeSummary("s-old", "/p/alpha", now - 40_000),
+      ],
+      workspace: {
+        ...state.workspace,
+        sidebarView: "cards",
+        sidebarSort: "manual",
+        archivedIds: ["s-old"],
+        manualProjectOrder: ["/p/alpha", "/p/beta", "/p/gamma"],
+        archivedCardIndex: 0,
+      },
+    }));
+
+    const seed = [ARCHIVED_CARD_ID, "/p/alpha", "/p/beta", "/p/gamma"];
+
+    // Dragging Archived after beta moves only archivedCardIndex and leaves manualProjectOrder untouched.
+    useApp.getState().moveProjectCard(ARCHIVED_CARD_ID, "/p/beta", seed);
+    expect(useApp.getState().workspace.manualProjectOrder).toEqual(["/p/alpha", "/p/beta", "/p/gamma"]);
+    expect(useApp.getState().workspace.archivedCardIndex).toBe(2);
+    expect(loadWorkspaceMeta()).toMatchObject({
+      manualProjectOrder: ["/p/alpha", "/p/beta", "/p/gamma"],
+      archivedCardIndex: 2,
+    });
+
+    // Dragging gamma onto alpha reorders manualProjectOrder and keeps Archived in place.
+    useApp.getState().moveProjectCard("/p/gamma", "/p/alpha", ["/p/alpha", "/p/beta", ARCHIVED_CARD_ID, "/p/gamma"]);
+    expect(useApp.getState().workspace.manualProjectOrder).toEqual(["/p/gamma", "/p/alpha", "/p/beta"]);
+    expect(useApp.getState().workspace.archivedCardIndex).toBe(3);
+
+    // Dragging a project onto Archived updates both manualProjectOrder and archivedCardIndex cleanly.
+    useApp.getState().moveProjectCard("/p/beta", ARCHIVED_CARD_ID, [ARCHIVED_CARD_ID, "/p/gamma", "/p/alpha", "/p/beta"]);
+    expect(useApp.getState().workspace.manualProjectOrder).toEqual(["/p/beta", "/p/gamma", "/p/alpha"]);
+    expect(useApp.getState().workspace.archivedCardIndex).toBe(1);
+    expect(useApp.getState().workspace.manualProjectOrder).not.toContain(ARCHIVED_CARD_ID);
+  });
+
   it("renders ProjectGroupHeader without extra move up/down buttons", () => {
     const html = renderToStaticMarkup(
       createElement(ProjectGroupHeader, {
@@ -1136,6 +1200,109 @@ describe("startListReorderDrag slider drag helper", () => {
     drag.drop(338);
     expect(drag.targets).toEqual([1, 2]);
     expect(drag.commit).not.toHaveBeenCalled();
+  });
+});
+
+describe("grid-drag 2D card reorder", () => {
+  // Layout matching a 2-column workspace card grid with fixed All at row 0 col 0:
+  // Row 0: [ All (fixed) ]   [ slot 0: (126, 0) ]
+  // Row 1: [ slot 1: (0,52)] [ slot 2: (126,52) ]
+  // Row 2: [ slot 3: (0,104)] (empty trailing cell)
+  const slotRects = [
+    { left: 126, right: 246, top: 0, bottom: 46, width: 120, height: 46 },
+    { left: 0, right: 120, top: 52, bottom: 98, width: 120, height: 46 },
+    { left: 126, right: 246, top: 52, bottom: 98, width: 120, height: 46 },
+    { left: 0, right: 120, top: 104, bottom: 150, width: 120, height: 46 },
+  ];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("picks targets across rows and columns with hysteresis and handles partial first and last rows", () => {
+    // Dragging slot 0 over fixed All (row 0 col 0) keeps slot 0.
+    expect(computeGridTargetIndex(60, 23, slotRects, 0)).toBe(0);
+    // Dragging slot 1 up over fixed All targets slot 0 (first movable slot).
+    expect(computeGridTargetIndex(60, 23, slotRects, 1)).toBe(0);
+    // Dragging slot 0 down-left into slot 1 vs down-right into slot 2.
+    expect(computeGridTargetIndex(60, 75, slotRects, 0)).toBe(1);
+    expect(computeGridTargetIndex(186, 75, slotRects, 0)).toBe(2);
+    // Dragging into the empty trailing cell (row 2 col 1) targets the final slot (3).
+    expect(computeGridTargetIndex(186, 127, slotRects, 0)).toBe(3);
+    // Hysteresis dead band across horizontal midpoint (123) prevents flicker.
+    expect(computeGridTargetIndex(125, 75, slotRects, 1)).toBe(1);
+    expect(computeGridTargetIndex(128, 75, slotRects, 1)).toBe(2);
+    expect(computeGridTargetIndex(121, 75, slotRects, 2)).toBe(2);
+    expect(computeGridTargetIndex(118, 75, slotRects, 2)).toBe(1);
+  });
+
+  it("commits 2D card drags, blocks synthetic post-drop click, and cancels cleanly on Escape", () => {
+    const listeners = new Map<string, (event: unknown) => void>();
+    const body = { style: { cursor: "default", userSelect: "auto" }, dataset: {} as Record<string, string> };
+    vi.stubGlobal("window", {
+      addEventListener: (type: string, fn: (event: unknown) => void) => listeners.set(type, fn),
+      removeEventListener: (type: string) => listeners.delete(type),
+      getSelection: () => null,
+    });
+    vi.stubGlobal("document", { body });
+
+    const ids = ["archived", "a", "b", "c"];
+    let order = ids;
+    const getItems = () => order.map((id, idx) => ({
+      id,
+      element: { getBoundingClientRect: () => slotRects[idx] } as HTMLElement,
+    }));
+
+    const onCommit = vi.fn();
+    const onEnd = vi.fn();
+    startGridReorderDrag({ clientX: 186, clientY: 23, button: 0 }, {
+      sourceId: "archived",
+      sourceIndex: 0,
+      sourceElement: getItems()[0].element,
+      getItems,
+      onDragStart: vi.fn(),
+      onPointerMove: vi.fn(),
+      onTargetIndexChange: (targetIndex) => { order = applyPreviewOrder(ids, 0, targetIndex); },
+      onCommit,
+      onEnd,
+    });
+
+    // Drag Archived from slot 0 (186, 23) to slot 2 (186, 75) and drop.
+    listeners.get("mousemove")!({ clientX: 186, clientY: 75 });
+    expect(body.dataset.helmDragging).toBe("true");
+    listeners.get("mouseup")!({ clientX: 186, clientY: 75 });
+    expect(onCommit).toHaveBeenCalledWith(2);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect("helmDragging" in body.dataset).toBe(false);
+
+    // Capture click listener suppresses accidental click right after drop.
+    const preventDefault = vi.fn();
+    const stopPropagation = vi.fn();
+    listeners.get("click")?.({ preventDefault, stopPropagation });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+
+    // Escape cancels without committing.
+    order = ids;
+    const onCommitEsc = vi.fn();
+    const onEndEsc = vi.fn();
+    startGridReorderDrag({ clientX: 60, clientY: 127, button: 0 }, {
+      sourceId: "c",
+      sourceIndex: 3,
+      sourceElement: getItems()[3].element,
+      getItems,
+      onDragStart: vi.fn(),
+      onPointerMove: vi.fn(),
+      onTargetIndexChange: (targetIndex) => { order = applyPreviewOrder(ids, 3, targetIndex); },
+      onCommit: onCommitEsc,
+      onEnd: onEndEsc,
+    });
+    listeners.get("mousemove")!({ clientX: 60, clientY: 75 });
+    listeners.get("keydown")!({ key: "Escape" });
+    expect(onCommitEsc).not.toHaveBeenCalled();
+    expect(onEndEsc).toHaveBeenCalledTimes(1);
+    expect("helmDragging" in body.dataset).toBe(false);
   });
 });
 

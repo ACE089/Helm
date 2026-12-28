@@ -632,6 +632,7 @@ export function Sidebar() {
     toggleProjectCollapsed,
     moveSessionOrder,
     moveProjectOrder,
+    moveProjectCard,
     openWorktreeDialog,
     openWorktreeRemoveDialog,
     showToast,
@@ -1916,7 +1917,9 @@ export function Sidebar() {
           </span>
         </div>}
         {cardsLayout && !filter && <ProjectCards cards={cards} selected={selectedCardId} projectLabel={projectLabel}
-          onSelect={handleSelectCard} onNewChat={newChat} onCreateWorktree={openWorktreeDialog} removable={removable} onRemove={removeProject} />}
+          onSelect={handleSelectCard} onNewChat={newChat} onCreateWorktree={openWorktreeDialog} removable={removable} onRemove={removeProject}
+          canReorder={workspace.sidebarSort === "manual"} scrollContainerRef={scrollListRef}
+          onReorder={(fromId, toId) => moveProjectCard(fromId, toId, cards.filter((card) => card.kind !== "all").map((card) => card.id))} />}
         {filter && (selectedProject || (cardsLayout && workspace.sidebarTab === "archived")) && (
           <button
             type="button"
