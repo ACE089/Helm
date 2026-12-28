@@ -81,8 +81,37 @@ for await (const line of createInterface({input: process.stdin})) {
         reply({rateLimits:{limitId:"codex",primary:{usedPercent:34,windowDurationMins:300,resetsAt:2000000000}}});
         break;
       case "thread/list":
+        if (p.attachedToThreadId) {
+          assert.equal(p.attachedToThreadId, "019b7a2c-4f10-7b31-8000-000000000003");
+          reply({data:[{id:"019b7a2c-4f10-7b31-8000-000000000031"}]});
+          break;
+        }
         assert.equal(p.currentAccountOnly, true);
         reply({data:[{id:"saved",name:"任务",updatedAt:123,cwd:"/tmp",source:"cli",privateField:"private"}]});
+        break;
+      case "thread/delete":
+        if (process.env.MOCK_CODEX_DELETE === "unsupported") {
+          send({id, error:{code:-32601, message:"Method not found"}});
+          break;
+        }
+        if (p.threadId === "019b7a2c-4f10-7b31-8000-000000000002") {
+          send({id, error:{code:-32600, message:`no rollout found for thread id ${p.threadId}`}});
+          break;
+        }
+        if (p.threadId === "019b7a2c-4f10-7b31-8000-000000000003" && !p.savedSideChatIds) {
+          send({id, error:{code:-32600, message:"cannot delete thread while attached thread 019b7a2c-4f10-7b31-8000-000000000031 (tui_side_chat) exists; delete the attached thread first"}});
+          break;
+        }
+        if (p.threadId === "019b7a2c-4f10-7b31-8000-000000000003") {
+          assert.deepEqual(p.savedSideChatIds, ["019b7a2c-4f10-7b31-8000-000000000031"]);
+          reply({});
+          break;
+        }
+        if (p.threadId === "019b7a2c-4f10-7b31-8000-000000000009") {
+          send({id, error:{code:-32603, message:"failed to delete thread state: database is locked"}});
+          break;
+        }
+        reply({});
         break;
       case "thread/unsubscribe":
         if (permissionProbe && p.threadId === permissionProbe.id) {
@@ -286,6 +315,15 @@ for await (const line of createInterface({input: process.stdin})) {
           break;
         }
         if (turnId === "stop") break;
+        if (turnId === "reconnect") {
+          const error = { message: "Reconnecting... 2/5", additionalDetails: "private diagnostic" };
+          notify("error", { threadId: "other", willRetry: true, error });
+          notify("error", { willRetry: false, error });
+          notify("error", { willRetry: true, error });
+          notify("item/agentMessage/delta", { itemId: "text", delta: "Recovered" });
+          finish("completed");
+          break;
+        }
         if (turnId === "multi-file-edit") {
           notify("item/completed", {
             item: { type: "fileChange", id: "patch", status: "completed", changes: [

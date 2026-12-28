@@ -23,6 +23,7 @@ import { acpForkItemId, groupChatItems, processParts, type AssistantTurnGroup, t
 import { type SubagentRecord } from "../chat/subagents";
 import { navigationTurns } from "../chat/turn-navigation";
 import type { Block, Item } from "../chat/types";
+import { retryLabel, type RequestRetry } from "../chat/retry";
 import { formatSeconds, formatTokens } from "../format";
 import {
   IconArrowDown,
@@ -661,6 +662,7 @@ function AttachmentIcon({ kind }: { kind: AttachmentItem["kind"] }) {
 interface TurnActivity {
   label: string;
   tone: "active" | "waiting";
+  retry?: RequestRetry;
 }
 
 function toolActivityLabel(name: string, pluginTool?: boolean): string {
@@ -689,7 +691,15 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
   );
 
   if (pending[0]?.question) return { label: msg("等待你的回答"), tone: "waiting" };
-  if (status === "starting" || (!init && !tab.chat.acp?.agentName && assistantItems.length === 0)) {
+  if (!pending.length && tab.chat.retry) {
+    return { label: retryLabel(tab.chat.retry), tone: "waiting", retry: tab.chat.retry };
+  }
+  if (!pending.length && tab.sending && assistantItems.length === 0) {
+    return tab.sending === "reconnecting"
+      ? { label: msg("正在重新连接会话并重试发送"), tone: "waiting" }
+      : { label: msg("正在准备发送"), tone: "active" };
+  }
+  if (status === "starting" || (!init && !tab.chat.acp && assistantItems.length === 0)) {
     return {
       label: sessionId ? msg("正在恢复会话") : msg("正在创建聊天"),
       tone: "active",
@@ -789,7 +799,7 @@ function TurnActivityHeader({
         ✦
       </span>
       <span className={isWaiting ? "font-medium text-warn" : "status-shimmer font-medium"}>
-        {activity.label}
+        {activity.retry ? retryLabel(activity.retry, Date.now()) : activity.label}
       </span>
       <span className="text-subtle">· {elapsed}</span>
     </div>
@@ -816,7 +826,7 @@ function TurnActivityInline({
         ✦
       </span>
       <span className={isWaiting ? "font-medium text-warn" : "status-shimmer font-medium"}>
-        {activity.label}
+        {activity.retry ? retryLabel(activity.retry, Date.now()) : activity.label}
       </span>
       <span className="text-subtle">· {elapsed}</span>
     </span>
@@ -1487,7 +1497,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
 
   const handleMessageContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
-    if (target?.closest("input, textarea, [contenteditable='true']")) return;
+    if (target?.closest("img, input, textarea, [contenteditable='true']")) return;
     const selected = readActiveChatSelection();
     if (!selected) return;
 
@@ -2127,6 +2137,12 @@ const NoticeItemView = memo(function NoticeItemView({
         }`}
       >
         {item.text}
+        {item.unsent && (
+          <button type="button" className="ml-2 rounded-md px-1.5 text-ui-sm text-blue hover:bg-hover"
+            onClick={() => useApp.getState().recoverUnsent(tabId, item.id)}>
+            {msg("恢复未发送的消息")}
+          </button>
+        )}
       </div>
       {item.detail && (
         <details className="group/err rounded-[10px] border border-line bg-surface/60">
@@ -2472,6 +2488,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
           }`}
         >
           {copyText && <CopyButton text={copyText} title={msg("复制回复")} />}
+          {group.turnEnd?.retried && <span>{msg("本轮已重试")}</span>}
           {allowFork && (acpFork || group.lastAssistant) && (
             <button
               type="button"

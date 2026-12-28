@@ -386,6 +386,16 @@ describe("robustness", () => {
     const block = { type: "text", text };
     const recovery = { type: "user", isSynthetic: true, isReplay: true, uuid: "retry", message: { role: "user", content: text } };
 
+    it("shows a recovery after partial output without inserting a synthetic user message", () => {
+      const pending = reduceChat(createChatState(), { kind: "local_user", text: "hello", images: [] }, 1);
+      const partial = reduceChat(pending, { kind: "cli", value: { type: "assistant", message: {
+        id: "partial", content: [{ type: "text", text: "part" }],
+      } } }, 2);
+      const next = reduceChat(partial, { kind: "cli", value: recovery }, 3);
+      expect(next.retry?.reason).toBe("connection");
+      expect(next.items).toBe(partial.items);
+    });
+
     it("ignores the synthetic prompt before matching a local echo and keeps a manual copy", () => {
       const pending = reduceChat(createChatState(), { kind: "local_user", text, images: [] }, 1);
       expect(reduceChat(pending, { kind: "cli", value: recovery }, 2)).toBe(pending);

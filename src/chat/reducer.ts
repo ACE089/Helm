@@ -2,6 +2,7 @@ import type { SessionEvent, UiMode } from "../bridge/types";
 import { harnessLabel } from "../harness";
 import { msg } from "../locale";
 import { reduceAcpEvent } from "./acp-reducer";
+import { requestRetry } from "./retry";
 import { normalizeQuestions } from "./questions";
 import { setDirectToolStatus, observeExternalTool, receiveExternal } from "./external-subagents";
 import { isExternalTask, findShellCommand, isTerminalTaskStatus, recordFinishedTask, reduceShellTasks, removeShellTask, shellTaskName, shellTaskOutcome } from "./shell-tasks";
@@ -110,9 +111,33 @@ export function toUiMode(permissionMode: unknown): UiMode {
 }
 
 export function reduceChat(state: ChatState, event: ChatEvent, now: number): ChatState {
-  const next = reduceEvent(state, event, now);
+  if (state.status === "running" && !state.interruptRequested && !state.acp?.replay) {
+    const retry = requestRetry(event, now);
+    if (retry) return { ...state, retry: retry.recovered ? undefined : retry, retried: true };
+  }
+  let next = reduceEvent(state, event, now);
+  if (state.retried) {
+    if (next.status !== "running" || next.interruptRequested || event.kind === "local_user") {
+      next = { ...next, retry: undefined, retried: undefined };
+    } else if (state.retry && (next.pending.length || isModelProgress(event))) {
+      next = { ...next, retry: undefined };
+    }
+  }
   if (next.shellTasks === state.shellTasks || event.kind === "local_history") return next;
   return keepFinishedTasks(state, next, event, now);
+}
+
+function isModelProgress(event: ChatEvent): boolean {
+  if (event.kind === "cli" && event.value.parent_tool_use_id == null) {
+    if (event.value.type === "assistant") return true;
+    if (event.value.type !== "stream_event") return false;
+    const type = (event.value.event as StreamEvent | undefined)?.type;
+    return type === "message_start" || type === "content_block_start" || type === "content_block_delta";
+  }
+  if (event.kind !== "acp_update") return false;
+  const type = (event.update as { sessionUpdate?: string } | null)?.sessionUpdate;
+  return type === "agent_message_chunk" || type === "agent_thought_chunk" || type === "tool_call" ||
+    type === "tool_call_update" || type === "plan";
 }
 
 /** Commands leave the running list in many ways; all of them end up in the finished list here. */
@@ -780,7 +805,10 @@ function reduceUser(state: ChatState, message: Record<string, unknown>, now?: nu
     return state;
   }
   // A recovery replay must never acknowledge a pending user prompt.
-  if (isStreamRecoveryPrompt(message)) return state;
+  if (isStreamRecoveryPrompt(message)) {
+    if (state.status !== "running" || state.interruptRequested || !hasAssistantInCurrentTurn(state.items)) return state;
+    return { ...state, retried: true, retry: state.retry ?? { reason: "connection" } };
+  }
   if (message.isSynthetic === true) {
     const { text } = extractUserPayload(message);
     const trimmedStart = text.trimStart();
@@ -1049,6 +1077,7 @@ function reduceResult(state: ChatState, message: Record<string, unknown>, now: n
 
   return appendItem(finished, (id) => ({
     kind: "turn_end",
+    ...(state.retried ? { retried: true } : {}),
     id,
     durationMs,
     costUsd,

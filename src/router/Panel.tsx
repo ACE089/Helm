@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
+import { retryLabel } from "../chat/retry";
 import { HARNESSES, hasCapability, harnessLabel, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { IconAlertCircle, IconChevronDown, IconFolderPlus, IconPlus, IconPencil, IconRouter, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
@@ -179,7 +180,7 @@ function Transcript({ selected }: { selected?: Exchange }) {
   const pending = useRouter(s => s.chat?.pending[0]?.requestId);
   const report = useRouter(s => s.report);
   const busy = useRouter(s => s.busy);
-  const activity = useRouter(s => s.activity);
+  const activity = useRouter(s => s.chat?.retry ? retryLabel(s.chat.retry) : s.activity);
   const hasMore = useRouter(s => s.hasMore);
   const topicSince = useRouter(s => s.topicSince);
   const all = useRouter((s) => s.entries);

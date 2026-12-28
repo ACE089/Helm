@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useApp } from "../app-store";
 import { msg } from "../locale";
+import { copyImageItemToClipboard, type MediaPreviewItem } from "./MediaPreview";
 import { writeClipboardText } from "./clipboard";
 import { isImeComposing } from "./ime";
 import { clampPopoverPosition } from "./quote-menu-position";
@@ -10,17 +12,35 @@ export function needsNativeContextMenu(target: { closest?: (selector: string) =>
   return Boolean(target?.closest?.('input, textarea, [contenteditable="true"], .xterm, video, audio'));
 }
 
+// Use the original attachment bytes, even when the thumbnail is cropped or scaled.
+export function inlineClipboardImage(src: string): MediaPreviewItem | null {
+  const header = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(src);
+  if (!header || src.length === header[0].length) return null;
+  return {
+    id: "clipboard", kind: "image", label: msg("复制图片"),
+    mediaType: header[1].toLowerCase(), data: src.slice(header[0].length),
+  };
+}
+
+type Menu = { left: number; top: number } & ({ image: MediaPreviewItem } | { text: string });
+
 export function AppContextMenu() {
-  const [menu, setMenu] = useState<{ left: number; top: number; text: string } | null>(null);
+  const [menu, setMenu] = useState<Menu | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
       // A surface with its own menu owns this event, including portaled menus.
-      if (event.defaultPrevented || needsNativeContextMenu(event.target as HTMLElement | null)) return;
+      const target = event.target as HTMLElement | null;
+      if (event.defaultPrevented || needsNativeContextMenu(target)) return;
+      const img = target?.closest("img");
+      const image = img && inlineClipboardImage(img.src);
+      if (img && !image) return;
       event.preventDefault();
-      const text = window.getSelection()?.toString() ?? "";
-      setMenu(text ? { text, ...clampPopoverPosition({ x: event.clientX, y: event.clientY,
-        width: 160, height: 40, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }) } : null);
+      const position = clampPopoverPosition({ x: event.clientX, y: event.clientY,
+        width: 160, height: 40, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight });
+      if (image) return setMenu({ image, ...position });
+      const text = window.getSelection()?.toString();
+      setMenu(text ? { text, ...position } : null);
     };
     document.addEventListener("contextmenu", onContextMenu);
     return () => document.removeEventListener("contextmenu", onContextMenu);
@@ -48,10 +68,17 @@ export function AppContextMenu() {
     };
   }, [menu]);
   if (!menu) return null;
-  return createPortal(<div ref={menuRef} role="menu" data-app-context-menu aria-label={msg("代码操作菜单")}
+  const label = "image" in menu ? msg("复制图片") : msg("复制");
+  const copy = async () => {
+    setMenu(null);
+    if ("text" in menu) return writeClipboardText(menu.text);
+    const ok = await copyImageItemToClipboard(menu.image, null).catch(() => false);
+    useApp.getState().showToast(ok ? msg("已复制图片") : msg("复制图片失败"), ok ? "info" : "error");
+  };
+  return createPortal(<div ref={menuRef} role="menu" data-app-context-menu aria-label={label}
     style={{ left: menu.left, top: menu.top }} className="popover-panel fixed z-[110] w-40 p-1"
     onContextMenu={event => event.preventDefault()}>
     <button type="button" role="menuitem" className="w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-      onClick={() => { setMenu(null); void writeClipboardText(menu.text); }}>{msg("复制")}</button>
+      onClick={() => void copy()}>{label}</button>
   </div>, document.body);
 }

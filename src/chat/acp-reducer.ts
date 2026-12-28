@@ -1318,6 +1318,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           cacheTokens: state.sessionUsage.cacheTokens + cacheTokens, outputTokens: state.sessionUsage.outputTokens + outputTokens,
           turns: state.sessionUsage.turns + 1 } },
       (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)),
+        ...(state.retried ? { retried: true } : {}),
         costUsd: 0, inputTokens, cacheTokens, outputTokens, isError: false, interrupted }));
       const message = event.stopReason === "refusal"
         ? msg("模型拒绝了这次请求")
@@ -1338,7 +1339,9 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           ...(subagents !== state.subagents ? { subagents } : {}),
           pending: [], status: "idle", interruptRequested: false,
           acp: { ...acp, optionalQuestions: [] } },
-          (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)), costUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, isError: true, text: event.message }));
+          (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)),
+            ...(state.retried ? { retried: true } : {}),
+            costUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, isError: true, text: event.message }));
       }
       if (event.during === "start") {
         const { replay: _replay, ...rest } = acp;

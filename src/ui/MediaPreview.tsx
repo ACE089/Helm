@@ -326,16 +326,18 @@ export async function copyImageItemToClipboard(
   cwd?: string,
 ): Promise<boolean> {
   const isSvg = item.mediaType?.toLowerCase() === "image/svg+xml";
-  if (isSvg) {
-    const src = resolvedUrl ?? imageDataUrl(item);
-    if (src && bridge?.copyImageToClipboard) {
-      const pngBase64 = await rasterizeImageUrlToPngBase64(src);
-      if (pngBase64) {
+  let src = resolvedUrl ?? imageDataUrl(item);
+  if (isSvg && src) {
+    const pngBase64 = await rasterizeImageUrlToPngBase64(src);
+    if (pngBase64) {
+      // The browser may not support decoding SVG with createImageBitmap.
+      src = `data:image/png;base64,${pngBase64}`;
+      if (bridge?.copyImageToClipboard) {
         try {
           await bridge.copyImageToClipboard({ data: pngBase64, mediaType: "image/png" });
           return true;
         } catch {
-          // Fall through to Web Clipboard API below.
+          // Use the same PNG for the web clipboard below.
         }
       }
     }
@@ -361,7 +363,6 @@ export async function copyImageItemToClipboard(
     }
   }
 
-  const src = resolvedUrl ?? imageDataUrl(item);
   if (
     !src ||
     typeof navigator === "undefined" ||

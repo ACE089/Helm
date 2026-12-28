@@ -137,6 +137,11 @@ export function Header({ tab }: { tab: TabState }) {
             <span className="h-1.5 w-1.5 rounded-full bg-warn" />
             <span>{msg("待确认")}</span>
           </span>
+        ) : isRunning && tab.chat.retry ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-warn-soft px-2 py-0.5 text-ui-xs font-medium text-warn">
+            <span className="pulse-dot bg-warn" />
+            {msg("正在重试请求")}
+          </span>
         ) : isRunning ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-blue-soft px-2 py-0.5 text-ui-xs font-medium text-blue">
             <span className="pulse-dot bg-blue" />

@@ -1,4 +1,5 @@
 import type { Block, ChatState, Item } from "../chat/types";
+import { retryLabel } from "../chat/retry";
 import { msg } from "../locale";
 
 export function isVisibleSideChatBlock(block: Block): boolean {
@@ -94,6 +95,7 @@ export function resolveSideChatLiveStatus(chat: ChatState | undefined): SideChat
     };
   }
   if (chat.status !== "running") return null;
+  if (chat.retry) return { label: retryLabel(chat.retry), waiting: true };
   if (currentTurnHasLiveVisual(chat.items)) return null;
   return { label: msg("正在思考"), waiting: false };
 }

@@ -66,6 +66,25 @@ fn items(value: &Value) -> &[Value] {
 fn string(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
+
+// Codex includes the reconnect counter in its human-readable error. Send
+// only the counters, never the URL or additional diagnostic text.
+fn retry_update(error: &Value) -> Value {
+    let message = string(&error["message"]);
+    let mut event = json!({ "sessionUpdate": "api_retry" });
+    if message.to_ascii_lowercase().contains("reconnect") {
+        event["error"] = json!("connection");
+        if let Some((attempt, limit)) = message.split_whitespace().find_map(|word| {
+            let (left, right) = word.trim_matches(|c: char| !c.is_ascii_digit()).split_once('/')?;
+            let (attempt, limit) = (left.parse::<u32>().ok()?, right.parse::<u32>().ok()?);
+            (attempt > 0 && attempt <= limit).then_some((attempt, limit))
+        }) {
+            event["attempt"] = json!(attempt);
+            event["maxAttempts"] = json!(limit);
+        }
+    }
+    event
+}
 fn io(e: impl std::fmt::Display) -> SessionError {
     SessionError::Io(e.to_string())
 }
@@ -700,6 +719,145 @@ pub async fn fork(launch: &AcpLaunch, cwd: &Path, id: &str, last_turn: Option<&s
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| io("Codex 未返回分叉 ID"))
+}
+
+fn is_codex_thread_absent(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("no rollout found for thread id")
+        || lower.contains("no rollout found for conversation id")
+        || lower.contains("thread not found:")
+        || lower.contains("thread is not persisted and cannot be deleted:")
+        || lower.contains("thread_store_not_found")
+}
+
+fn is_codex_delete_unsupported(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower == "method not found"
+        || lower.contains("unknown variant `thread/delete`")
+        || lower.contains("unknown method `thread/delete`")
+}
+
+async fn list_attached_thread_ids(
+    client: &mut CodexClient,
+    parent_thread_id: &str,
+) -> Result<Vec<String>, SessionError> {
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        let page = client
+            .request(
+                "thread/list",
+                json!({
+                    "attachedToThreadId": parent_thread_id,
+                    "limit": 100,
+                    "cursor": cursor,
+                }),
+            )
+            .await?;
+        for thread in items(&page["data"]) {
+            if let Some(id) = thread["id"].as_str().filter(|id| !id.is_empty()) {
+                if !out.iter().any(|existing| existing == id) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+        let next = page["nextCursor"].as_str().filter(|s| !s.is_empty());
+        if next.is_none() || next == cursor.as_deref() {
+            break;
+        }
+        cursor = next.map(str::to_owned);
+    }
+    Ok(out)
+}
+
+async fn delete_one_thread(client: &mut CodexClient, thread_id: &str) -> Result<(), SessionError> {
+    match client
+        .request("thread/delete", json!({"threadId": thread_id}))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let message = err.to_string();
+            if is_codex_thread_absent(&message) {
+                return Ok(());
+            }
+            if is_codex_delete_unsupported(&message) {
+                return Err(io("当前 Codex CLI 版本不支持永久删除会话，请先更新 Codex CLI"));
+            }
+            if message.to_ascii_lowercase().contains("attached thread") {
+                let attached = list_attached_thread_ids(client, thread_id).await.unwrap_or_default();
+                if !attached.is_empty() {
+                    match client
+                        .request(
+                            "thread/delete",
+                            json!({"threadId": thread_id, "savedSideChatIds": attached}),
+                        )
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(retry_err) if is_codex_thread_absent(&retry_err.to_string()) => {
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            for side_id in &attached {
+                                match client
+                                    .request("thread/delete", json!({"threadId": side_id}))
+                                    .await
+                                {
+                                    Ok(_) => {}
+                                    Err(side_err) if is_codex_thread_absent(&side_err.to_string()) => {}
+                                    Err(side_err) => return Err(side_err),
+                                }
+                            }
+                            return match client
+                                .request("thread/delete", json!({"threadId": thread_id}))
+                                .await
+                            {
+                                Ok(_) => Ok(()),
+                                Err(final_err) if is_codex_thread_absent(&final_err.to_string()) => {
+                                    Ok(())
+                                }
+                                Err(final_err) => Err(final_err),
+                            };
+                        }
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+pub async fn delete_sessions(
+    launch: &AcpLaunch,
+    session_ids: &[String],
+) -> Result<usize, SessionError> {
+    if session_ids
+        .iter()
+        .any(|id| !crate::harness::valid_session_id(id))
+    {
+        return Err(io("无效的会话 ID"));
+    }
+    if session_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut client = CodexClient::connect(launch, None).await?;
+    let mut deleted = 0usize;
+    let mut failure = None;
+    for id in session_ids {
+        match delete_one_thread(&mut client, id).await {
+            Ok(()) => deleted += 1,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+    client.close().await;
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(deleted),
+    }
 }
 
 fn model_list(result: &Value) -> Vec<Value> {
@@ -2282,6 +2440,9 @@ impl State {
             }
         }
         match method {
+            "error" if p["willRetry"] == true && !turn.cancelled => {
+                update(shared, retry_update(&p["error"]));
+            }
             "turn/started" if turn.compacting => {
                 turn.id = p["turn"]["id"].as_str().map(str::to_owned);
                 if turn.cancelled {

@@ -1541,7 +1541,7 @@ function SideChatItem({
       }
       return (
         <div data-sidechat-interactive className="font-mono text-[11px] text-subtle">
-          <span>{formatSeconds(item.durationMs)}</span>
+          <span>{formatSeconds(item.durationMs)}{item.retried && ` · ${msg("本轮已重试")}`}</span>
         </div>
       );
     case "notice":

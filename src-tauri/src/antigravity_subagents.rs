@@ -23,6 +23,10 @@ const MAX_UPDATES: usize = 800;
 const MAX_META_CACHE_ENTRIES: usize = 64;
 const MAX_LOAD_CACHE_ENTRIES: usize = 16;
 
+pub(crate) fn brain_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".gemini/antigravity-cli/brain"))
+}
+
 fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
@@ -334,6 +338,64 @@ fn session_transcript(root: &Path, session: &str) -> Option<PathBuf> {
     transcript
         .filter(|path| path.is_file())
         .or_else(|| full.filter(|path| path.is_file()))
+}
+
+// Some Antigravity versions record transient API failures in the local
+// transcript without sending an ACP update. Only inspect new, complete rows
+// for this prompt. Never forward transcript text or a provider error.
+pub(crate) struct RetryProbe {
+    root: PathBuf,
+    session: String,
+    offset: u64,
+}
+
+impl RetryProbe {
+    pub(crate) fn new(root: PathBuf, session: String) -> Option<Self> {
+        if !is_uuid(&session) {
+            return None;
+        }
+        let offset = session_transcript(&root, &session)
+            .and_then(|path| file_sig(&path))
+            .map_or(0, |sig| sig.len);
+        Some(Self { root, session, offset })
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<Value> {
+        let path = session_transcript(&self.root, &self.session)?;
+        let len = file_sig(&path)?.len;
+        if len <= self.offset {
+            self.offset = len;
+            return None;
+        }
+        let start = self.offset.max(len.saturating_sub(MAX_STATUS_TRANSCRIPT_BYTES));
+        let (records, consumed) = read_lines_from_offset(&path, start, MAX_STATUS_TRANSCRIPT_BYTES, len)?;
+        self.offset = consumed;
+        let mut recovered = false;
+        let record = records.iter().rev().take_while(|row| row["type"] != "USER_INPUT").find(|row| {
+            if matches!(row["type"].as_str(), Some("PLANNER_RESPONSE" | "GENERIC")) {
+                recovered = true;
+            }
+            row["type"] == "ERROR_MESSAGE"
+        })?;
+        let text = record_error_text(record)?.trim();
+        let (number, message) = text.strip_prefix("API error (attempt ")?.split_once("):")?;
+        let attempt = number.parse::<u32>().ok().filter(|n| *n > 0)?;
+        let mut update = json!({ "sessionUpdate": "api_retry", "attempt": attempt });
+        let message = message.to_ascii_lowercase();
+        if recovered {
+            update["recovered"] = json!(true);
+        }
+        if ["rate limit", "rate_limit", "overloaded", "too many requests"]
+            .iter().any(|word| message.contains(word))
+        {
+            update["error"] = json!("overloaded");
+        } else if ["unexpected eof", "connection", "timeout", "timed out", "network"]
+            .iter().any(|word| message.contains(word))
+        {
+            update["error"] = json!("connection");
+        }
+        Some(update)
+    }
 }
 
 /// Extracts delegated task/message content from a `SYSTEM_MESSAGE` sent by `parent_id`.
@@ -2031,6 +2093,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn retry_probe_only_reports_new_complete_api_errors_once() {
+        let fixture = Fixture::new();
+        let old = json!({"type":"ERROR_MESSAGE", "error":"API error (attempt 4): old"});
+        let mut log = format!("{old}\n");
+        fixture.write_log(PARENT, &log);
+        assert!(RetryProbe::new(fixture.root.clone(), "../other".into()).is_none());
+        let mut probe = RetryProbe::new(fixture.root.clone(), PARENT.into()).unwrap();
+        assert_eq!(probe.poll(), None);
+        log.push_str(&json!({"type":"USER_INPUT", "content":"API error (attempt 1): text"}).to_string());
+        log.push('\n');
+        log.push_str(&json!({"type":"ERROR_MESSAGE", "error":"API error (attempt 2): unexpected EOF, details"}).to_string());
+        fixture.write_log(PARENT, &log);
+        assert_eq!(probe.poll(), None);
+        log.push('\n');
+        fixture.write_log(PARENT, &log);
+        assert_eq!(probe.poll(), Some(json!({"sessionUpdate":"api_retry","attempt":2,"error":"connection"})));
+        assert_eq!(probe.poll(), None);
+        log.push_str(&format!("{old}\n{}\n", json!({"type":"PLANNER_RESPONSE","status":"DONE"})));
+        fixture.write_log(PARENT, &log);
+        assert_eq!(probe.poll(), Some(json!({"sessionUpdate":"api_retry","attempt":4,"recovered":true})));
+        log.push_str(&format!("{old}\n{}\n", json!({"type":"USER_INPUT","content":"follow-up"})));
+        fixture.write_log(PARENT, &log);
+        assert_eq!(probe.poll(), None);
     }
 
     #[test]

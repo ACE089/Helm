@@ -3,6 +3,7 @@ import { createMockBridge } from "./bridge/mock";
 import type { Bridge } from "./bridge/types";
 import type { SessionEventPayload } from "./bridge/types";
 import { codexIds, codexMode, codexOptions, linkCodex, mergeCodex } from "./codex";
+import { removesLocally } from "./harness";
 import { loadAcpDefaults } from "./settings";
 import { useApp } from "./app-store";
 import { useReviewStore } from "./review/store";
@@ -31,7 +32,9 @@ beforeAll(async () => {
 });
 afterAll(() => vi.unstubAllGlobals());
 
-it("links only selected IDs and keeps archive and removal local to Helm", async () => {
+it("links only selected IDs, keeps archive local to Helm, and permanently deletes Codex sessions", async () => {
+  expect(removesLocally("codex")).toBe(false);
+  expect(removesLocally("kimi")).toBe(true);
   const {data} = await mock.codexHistory({ recent: true });
   const id = data[0].id;
   expect(mergeCodex([], data)).toEqual([]);
@@ -51,12 +54,21 @@ it("links only selected IDs and keeps archive and removal local to Helm", async 
   useApp.getState().toggleArchive(id);
   expect(useApp.getState().workspace.archivedIds).toContain(id);
   expect(codexIds()).toContain(id);
+
+  remove.mockRejectedValueOnce(new Error("delete failed"));
+  expect(await useApp.getState().deleteArchivedSession(id)).toBe(false);
+  expect(codexIds()).toContain(id);
+  expect(useApp.getState().workspace.archivedIds).toContain(id);
+  expect(useApp.getState().toast?.text).toContain("delete failed");
+
   useApp.getState().toggleArchive(id);
   expect(useApp.getState().workspace.archivedIds).not.toContain(id);
   expect(await useApp.getState().deleteArchivedSession(id)).toBe(true);
-  expect(codexIds()).not.toContain(id);
-  expect(remove).not.toHaveBeenCalled();
+  expect(remove).toHaveBeenLastCalledWith("codex", [id]);
   expect(original).not.toHaveBeenCalled();
+  expect(codexIds()).not.toContain(id);
+  expect(useApp.getState().toast?.text).toBe("已永久删除会话");
+  expect((await mock.codexHistory({ recent: true })).data.some(t => t.id === id)).toBe(false);
   expect(mergeCodex([], data)).toEqual([]);
 });
 

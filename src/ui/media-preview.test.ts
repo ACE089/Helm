@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { inlineClipboardImage } from "./AppContextMenu";
 
 const { registerMediaFileMock, copyImageToClipboardMock } = vi.hoisted(() => ({
   registerMediaFileMock: vi.fn(),
@@ -54,6 +55,19 @@ afterEach(() => {
   registerMediaFileMock.mockReset();
   copyImageToClipboardMock.mockReset();
   vi.unstubAllGlobals();
+});
+
+describe("thumbnail clipboard", () => {
+  it("passes the original inline image to the native copy path", async () => {
+    const image = inlineClipboardImage("data:image/webp;base64,YWJj");
+    expect(image).toBeTruthy();
+    expect(await copyImageItemToClipboard(image!, null)).toBe(true);
+    expect(copyImageToClipboardMock).toHaveBeenCalledExactlyOnceWith({ mediaType: "image/webp", data: "YWJj" });
+  });
+
+  it.each(["data:text/plain;base64,YWJj", "data:image/png;base64,", "https://example.com/img.png"])(
+    "leaves non-attachment sources alone (%s)", src => expect(inlineClipboardImage(src)).toBeNull(),
+  );
 });
 
 describe("videoFrameSrc", () => {

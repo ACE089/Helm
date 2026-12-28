@@ -3223,6 +3223,21 @@ export function createMockBridge(scenario: string): Bridge {
           }
         }
         const turnMessageId = state.harness === "antigravity" ? `step-${++acpStepSeq}` : undefined;
+        if (text === "/mock-retry") {
+          acpUpdate(tabId, { sessionUpdate: "api_retry", attempt: 1, maxAttempts: 3, error: "connection", retryDelayMs: 5000 });
+          await delay(5000);
+          if (!current()) return;
+          acpChunk(tabId, "agent_message_chunk", [
+            "连接已恢复。", "", "```mermaid", "flowchart TD",
+            '  A["发送消息"] --> B{"会话已就绪？"}',
+            '  B -- "是" --> C["接收回复"]',
+            '  B -- "否" --> D["保留草稿<br/>重新连接"]',
+            "  D -.-> B", "  style D fill:#fff3cd,stroke:#d97706,stroke-width:2px", "```",
+          ].join("\n"), turnMessageId);
+          state.active = false;
+          emit(tabId, { kind: "acp_turn_end", stopReason: "end_turn", usage: null });
+          return;
+        }
         acpChunk(tabId, "agent_thought_chunk", "让我想一想。", turnMessageId);
         await delay(130);
         if (!current()) return;
@@ -3366,10 +3381,12 @@ export function createMockBridge(scenario: string): Bridge {
       const source = acpSessions.find((session) => session.sessionId === sessionId);
       const forkId = `${harness === "antigravity" ? "agy" : harness}-fork-${++acpForkSeq}`;
       if (harness === "codex") {
+        const codexSource = codexHistory.find((thread) => thread.id === sessionId);
         const history = acpHistories.get(sessionId) ?? [];
         const cut = messageId ? history.findIndex(item => item.turnId === messageId) + 1 : history.length;
         if (messageId && !cut) throw new Error("未知轮次");
         acpHistories.set(forkId, structuredClone(history.slice(0, cut)));
+        codexHistory.push({ id: forkId, title: codexSource?.title ?? "新会话", source: "Helm", cwd, modifiedAtMs: Date.now() });
         return forkId;
       }
       const sourceHistory = acpHistories.get(sessionId) ?? [];
@@ -3398,7 +3415,21 @@ export function createMockBridge(scenario: string): Bridge {
       acpHistories.set(forkId, structuredClone(forkedHistory));
       return forkId;
     },
-    acpDeleteSessions: async (_harness, ids) => {
+    acpDeleteSessions: async (harness, ids) => {
+      if (harness === "codex") {
+        let removed = 0;
+        for (const id of ids) {
+          const idx = codexHistory.findIndex((thread) => thread.id === id);
+          if (idx >= 0) {
+            codexHistory.splice(idx, 1);
+            removed += 1;
+          } else if (acpHistories.has(id)) {
+            removed += 1;
+          }
+          acpHistories.delete(id);
+        }
+        return removed;
+      }
       const before = acpSessions.length;
       acpSessions = acpSessions.filter((session) => !ids.includes(session.sessionId));
       for (const id of ids) acpHistories.delete(id);

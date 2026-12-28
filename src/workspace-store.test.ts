@@ -8,6 +8,7 @@ const { deleteSession, acpDeleteSessions } = vi.hoisted(() => ({
 vi.mock("./bridge", () => ({ bridge: { deleteSession, acpDeleteSessions } }));
 
 import { useApp, type TabState } from "./app-store";
+import { codexIds, linkCodex } from "./codex";
 
 const session = (id: string, harness: SessionSummary["harness"]): SessionSummary => ({
   id, harness, path: "", cwd: "/project", projectName: "project", title: id, modifiedAtMs: 1,
@@ -21,9 +22,10 @@ beforeEach(() => {
   });
   deleteSession.mockReset().mockResolvedValue(true);
   acpDeleteSessions.mockReset().mockResolvedValue(1);
+  linkCodex(["codex-1"]);
   useApp.setState((state) => ({
-    workspace: { ...state.workspace, archivedIds: ["claude-1", "agy-1"] },
-    sessions: [session("claude-1", "claude"), session("agy-1", "antigravity")],
+    workspace: { ...state.workspace, archivedIds: ["claude-1", "codex-1", "agy-1"] },
+    sessions: [session("claude-1", "claude"), session("codex-1", "codex"), session("agy-1", "antigravity")],
     tabs: {}, activeTabId: null, toast: null,
   }));
 });
@@ -34,20 +36,22 @@ afterEach(() => {
 });
 
 describe("bulk archived-session deletion", () => {
-  it("deletes Claude and Antigravity sessions using their respective bridges", async () => {
-    expect(await useApp.getState().deleteAllArchivedSessions()).toBe(2);
+  it("deletes Claude, Codex, and Antigravity sessions using their respective bridges", async () => {
+    expect(await useApp.getState().deleteAllArchivedSessions()).toBe(3);
     expect(deleteSession).toHaveBeenCalledExactlyOnceWith("claude-1");
-    expect(acpDeleteSessions).toHaveBeenCalledExactlyOnceWith("antigravity", ["agy-1"]);
+    expect(acpDeleteSessions).toHaveBeenCalledWith("codex", ["codex-1"]);
+    expect(acpDeleteSessions).toHaveBeenCalledWith("antigravity", ["agy-1"]);
+    expect(codexIds()).toEqual([]);
     expect(useApp.getState().workspace.archivedIds).toEqual([]);
-    expect(useApp.getState().toast?.text).toBe("已删除 2 个已归档会话");
+    expect(useApp.getState().toast?.text).toBe("已删除 3 个已归档会话");
   });
 
   it("keeps unknown sessions and reports failures without misidentifying their harness", async () => {
-    useApp.setState((state) => ({ workspace: { ...state.workspace, archivedIds: ["claude-1", "agy-1", "unknown"] } }));
+    useApp.setState((state) => ({ workspace: { ...state.workspace, archivedIds: ["claude-1", "codex-1", "agy-1", "unknown"] } }));
     deleteSession.mockRejectedValueOnce(new Error("delete failed"));
-    expect(await useApp.getState().deleteAllArchivedSessions()).toBe(1);
+    expect(await useApp.getState().deleteAllArchivedSessions()).toBe(2);
     expect(useApp.getState().workspace.archivedIds).toEqual(["claude-1", "unknown"]);
-    expect(useApp.getState().toast?.text).toBe("已删除 1 个已归档会话，1 个删除失败");
+    expect(useApp.getState().toast?.text).toBe("已删除 2 个已归档会话，1 个删除失败");
   });
 });
 

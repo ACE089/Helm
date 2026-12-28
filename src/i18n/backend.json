@@ -156,6 +156,7 @@
   "此环境未提供账户额度": ["This runtime does not provide account quota","この実行環境はアカウントの利用枠を提供していません","이 실행 환경은 계정 한도를 제공하지 않습니다"],
   "仅支持在 Helm 中移除此会话": ["This session can only be removed from Helm","このセッションは Helm からのみ削除できます","이 세션은 Helm에서만 제거할 수 있습니다"],
   "无法删除会话": ["Could not delete the session","セッションを削除できません","세션을 삭제할 수 없습니다"],
+  "当前 Codex CLI 版本不支持永久删除会话，请先更新 Codex CLI": ["The current Codex CLI version does not support permanent session deletion. Update Codex CLI first.","現在の Codex CLI バージョンはセッションの完全削除に対応していません。先に Codex CLI を更新してください。","현재 Codex CLI 버전은 세션 영구 삭제를 지원하지 않습니다. 먼저 Codex CLI를 업데이트하세요."],
   "无法读取该成员的 Swarm 会话": ["Could not read this member’s Swarm session","このメンバーの Swarm セッションを読み込めません","이 구성원의 Swarm 세션을 읽을 수 없습니다"],
   "当前运行环境不支持查看子代理独立会话": ["This runtime does not support viewing separate subagent sessions","この実行環境はサブエージェントの個別セッションの表示に対応していません","이 실행 환경은 서브에이전트의 개별 세션 보기를 지원하지 않습니다"],
   "ClaudeGuard 未运行，应用前需先启动": ["Start ClaudeGuard before applying these settings","設定を適用する前に ClaudeGuard を起動してください","설정을 적용하기 전에 ClaudeGuard를 시작하세요"],

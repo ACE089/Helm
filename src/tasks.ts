@@ -2,6 +2,7 @@ import type { TabState } from "./app-store";
 import type { AttachmentItem } from "./chat/composer-model";
 import type { ChatState, Item, UserImage } from "./chat/types";
 import { toolSummary } from "./chat/tool-summary";
+import { retryLabel } from "./chat/retry";
 import { isHarnessId, type HarnessId } from "./harness";
 import { msg } from "./locale";
 import {
@@ -42,7 +43,6 @@ export interface TaskInfo {
   queuedAttachments?: AttachmentItem[][];
   queuedIds?: string[];
   started?: number;
-  retry?: string;
   finished?: number;
   activity?: number;
   pendingSince?: Record<string, number>;
@@ -112,7 +112,6 @@ export function recentSteps(chat: ChatState, cwd: string) {
       break;
     }
     if (item.kind === "turn_end" && i < chat.items.length - 2) break;
-    if (item.kind === "notice" && /重试/.test(item.text)) current ||= item.text;
     if (item.kind !== "assistant") continue;
     for (let j = item.blocks.length - 1; j >= 0; j--) {
       const block = item.blocks[j];
@@ -167,7 +166,8 @@ export function recentSteps(chat: ChatState, cwd: string) {
     steps,
     prompt,
     reply,
-    current: chat.interruptRequested ? msg("正在停止") : chat.status === "starting" ? msg("正在启动") : current || msg("等待模型响应"),
+    current: chat.interruptRequested ? msg("正在停止") : chat.status === "starting" ? msg("正在启动")
+      : chat.retry ? retryLabel(chat.retry) : current || msg("等待模型响应"),
   };
 }
 
@@ -176,7 +176,6 @@ export function startTask(tab: TabState, now: number): TaskInfo {
     ...tab.task,
     routerJob: undefined,
     started: now,
-    retry: undefined,
     finished: undefined,
     activity: now,
     failedAt: undefined,
@@ -251,8 +250,8 @@ export function trackTask(
   turnIndex: number,
 ) {
   let task = tab.task;
-  if (chat.items !== tab.chat.items || chat.pending !== tab.chat.pending) {
-    task = { ...task, activity: now, retry: undefined };
+  if (chat.items !== tab.chat.items || chat.pending !== tab.chat.pending || chat.retry !== tab.chat.retry) {
+    task = { ...task, activity: now };
     if (chat.pending !== tab.chat.pending) {
       task.pendingSince = Object.fromEntries(
         chat.pending.map((r) => [r.requestId, tab.task?.pendingSince?.[r.requestId] ?? now]),

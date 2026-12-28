@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, OnceCell, RwLock, RwLockReadGuard};
 
 use crate::acp::{self, AcpConfigChoice, AcpManager, AcpSessionInfo, AcpStartArgs};
+use crate::antigravity_subagents::brain_root as antigravity_brain_root;
 use crate::cli_env::{build_child_env, effective_claude_bin, pin_claude_root, read_login_path, require_guard_proxy, CliEnvironment};
 use crate::harness::{self, AcpLaunch};
 use crate::extensions::{self, ExtensionsSnapshot};
@@ -133,10 +134,6 @@ impl From<ProjectFileError> for CommandError {
 
 fn io_error(error: impl std::fmt::Display) -> CommandError {
     CommandError::new("io", error.to_string())
-}
-
-fn antigravity_brain_root() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".gemini/antigravity-cli/brain"))
 }
 
 fn ensure_launchable(state: &AppState) -> Result<(), CommandError> {
@@ -1578,13 +1575,20 @@ pub async fn harness_usage(
 
 #[tauri::command]
 pub async fn acp_delete_sessions(state: State<'_, AppState>, harness: String, session_ids: Vec<String>) -> Result<usize, CommandError> {
-    if harness != "antigravity" { return Err(CommandError::new("bad_request", "仅支持在 Helm 中移除此会话")); }
+    if harness != "antigravity" && harness != "codex" {
+        return Err(CommandError::new("bad_request", "仅支持在 Helm 中移除此会话"));
+    }
     if session_ids.iter().any(|id| !harness::valid_session_id(id)) {
         return Err(CommandError::new("bad_request", "无效的会话 ID"));
     }
     if session_ids.is_empty() { return Ok(0); }
-    let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     let launch = acp_launch(&state, &harness).await?;
+    if harness == "codex" {
+        return acp::codex::delete_sessions(&launch, &session_ids)
+            .await
+            .map_err(|err| CommandError::new("delete_failed", err.to_string()));
+    }
+    let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     let args: Vec<&str> = spec.delete_args.iter().copied().chain(session_ids.iter().map(String::as_str)).collect();
     let (_, stdout, stderr) = run_harness_command(&launch, &args).await;
     let combined = format!("{stdout}\n{stderr}");

@@ -36,6 +36,8 @@ import {
 import { FileTypeBadge } from "./FileTypeBadge";
 import { IconCheck, IconChevronRight, IconCopy } from "./Icons";
 import { MediaLightbox, isRasterImagePath, type MediaPreviewItem } from "./MediaPreview";
+import { isMermaidBlock } from "./mermaid";
+import { MermaidBlock } from "./MermaidBlock";
 import { parseMarkdownDetails, type MarkdownSegment } from "./details-markdown";
 import {
   hastTableToMarkdown,
@@ -107,6 +109,7 @@ function IconShrinkHorizontal({ size = 14, className }: { size?: number; classNa
 }
 
 const InsidePreContext = createContext(false);
+const DiagramPreviewContext = createContext(true);
 const InsideLinkContext = createContext(false);
 
 export interface MarkdownNavigationContextValue {
@@ -623,6 +626,7 @@ export function hasNonCollapsedSelection(): boolean {
 
 export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
   useUiLanguage();
+  const previewDiagrams = useContext(DiagramPreviewContext);
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const text = extractText(props.children);
@@ -644,6 +648,15 @@ export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
     }
   };
 
+  const source = <pre className="!my-0 overflow-x-auto p-3 font-mono text-code leading-[1.6]" {...props} />;
+  const code = isValidElement<{ className?: string }>(props.children) ? props.children : null;
+  if (previewDiagrams && code && isMermaidBlock(text, code.props.className)) {
+    return (
+      <InsidePreContext.Provider value={true}>
+        <MermaidBlock key={text} text={text} source={source} copied={copied} onCopy={() => void handleCopy()} />
+      </InsidePreContext.Provider>
+    );
+  }
   return (
     <InsidePreContext.Provider value={true}>
       <div className="group/code relative my-3 min-w-0 max-w-full overflow-hidden rounded-[10px] border border-line bg-code-block">
@@ -658,7 +671,7 @@ export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
         >
           {copied ? msg("已复制") : msg("复制")}
         </button>
-        <pre className="!my-0 overflow-x-auto p-3 font-mono text-code leading-[1.6]" {...props} />
+        {source}
       </div>
     </InsidePreContext.Provider>
   );
@@ -1663,7 +1676,9 @@ export const Markdown = memo(function Markdown({
 
   const body = (
     <div className="prose-chat min-w-0 select-text text-ink">
-      {renderMarkdownSegments(segments, components)}
+      <DiagramPreviewContext.Provider value={!streaming && !hideImages}>
+        {renderMarkdownSegments(segments, components)}
+      </DiagramPreviewContext.Provider>
     </div>
   );
 

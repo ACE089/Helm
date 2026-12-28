@@ -105,7 +105,7 @@ export function isExternalAcp(id: string): id is "pi" | "opencode" | "kimi" | Pl
 }
 
 export function removesLocally(id: HarnessId) {
-  return id === "codex" || isExternalAcp(id);
+  return isExternalAcp(id);
 }
 
 export function isAcp(id: HarnessId): boolean {

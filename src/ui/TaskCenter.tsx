@@ -588,7 +588,7 @@ function TaskRow({
     group === "pending"
       ? requestText
       : group === "running"
-        ? task?.retry || current
+        ? current
         : group === "error"
           ? task?.error || msg("运行异常")
           : group === "queued"

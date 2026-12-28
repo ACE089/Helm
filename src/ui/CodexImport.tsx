@@ -115,8 +115,8 @@ export function CodexImport({ recent, close }: { recent?: CodexThread[]; close: 
           </div>
           <p className="mt-2 text-[12.5px] leading-5 text-muted">
             {recent
-              ? msg("勾选后可在 Helm 继续原对话，消息会同步到 Codex。归档和移除仅影响 Helm。稍后可在设置中导入更多历史。")
-              : msg("勾选后可在 Helm 继续原对话，消息会同步到 Codex。归档和移除仅影响 Helm。")}
+              ? msg("勾选后可在 Helm 继续原对话，消息会同步到 Codex。归档仅在 Helm 生效，永久删除会同时删除 Codex 本地记录。稍后可在设置中导入更多历史。")
+              : msg("勾选后可在 Helm 继续原对话，消息会同步到 Codex。归档仅在 Helm 生效，永久删除会同时删除 Codex 本地记录。")}
           </p>
           {!recent && <label className="mt-3 flex items-center gap-2 rounded-lg border border-line bg-canvas px-3 py-2 text-muted">
             <IconSearch size={14} />

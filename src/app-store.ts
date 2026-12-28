@@ -63,6 +63,7 @@ import {
   resolveComposerPermissionMode,
   resolveQueuedItemAttachments,
   resolveQueuedItemIndex,
+  segmentsStructurallyEqual,
   segmentsToPlainText,
   serializeDraftForSend,
   serializeQueuedPrompt,
@@ -246,6 +247,7 @@ export interface TabState {
   injectedImages?: UserImage[][];
   injectedAttachments?: AttachmentItem[][];
   startingPrompt: string | null;
+  sending?: "waiting" | "reconnecting";
   live: boolean;
   lastActiveAt: number;
   /** Timestamp of creation or last real conversation activity (not changed by clicking/selecting the tab). */
@@ -673,6 +675,7 @@ export interface AppState {
   openSession: (summary: SessionSummary, initialAcpConfig?: Record<string, string>) => Promise<void>;
   selectTab: (tabId: string) => void;
   setDraft: (text: string) => void;
+  recoverUnsent: (tabId: string, noticeId: string) => void;
   setDraftSegments: (segments: DraftSegment[], tabId?: string) => void;
   applyComposerHistory: (
     tabId: string,
@@ -997,6 +1000,16 @@ function freshAcpConfig(defaults: AcpDefaults, harness: HarnessId): Record<strin
   const config = { ...defaults[harness] };
   if (harness === "kimi") delete config.mode;
   return config;
+}
+
+function resumedAcpConfig(defaults: AcpDefaults, harness: HarnessId): Record<string, string> {
+  if (harness === "codex") return { mode: defaults.codex?.mode ?? "review" };
+  // Native model, effort and mode come from the session. Antigravity's Turbo
+  // choice exists only on the process command line and cannot be replayed.
+  if (harness === "antigravity" && defaults.antigravity?.mode === ACP_TURBO_MODE) {
+    return { mode: ACP_TURBO_MODE };
+  }
+  return {};
 }
 
 function clearAcpThought(config: Record<string, string>, thoughtId: string): void {
@@ -1722,10 +1735,16 @@ function flushEvents() {
       const tab = tabs[tabId];
       if (!tab) continue;
       if (cancelledMainProcesses.has(tabId)) continue;
-      if (event.kind === "init" || event.kind === "acp_ready" || event.kind === "exit") mainStarting.delete(tabId);
+      const startFailed = event.kind === "acp_error" && event.during === "start";
+      if (event.kind === "init" || event.kind === "acp_ready" || event.kind === "exit" || startFailed) mainStarting.delete(tabId);
       if (event.kind === "init") recordInit(event.response);
       let chat = reduceChat(tab.chat, event.kind === "acp_ready" && isPluginId(tab.harness)
         ? { ...event, sessionId: sessionKeyFor(tab.harness, event.sessionId) } : event, now);
+      // The ready notification may beat the start command's return, including
+      // on an image-only send. The original send still owns the next prompt.
+      if (event.kind === "acp_ready" && chat.status === "idle" && preparingMainPrompts.has(tabId)) {
+        chat = { ...chat, status: "starting" };
+      }
       collectUsage(usageBatch, tab.chat, chat, event, now, tab.cwd, worktreeSpaces);
       if (tab.harness === "codex" && event.kind === "acp_ready") {
         try { linkCodex([event.sessionId]); } catch {
@@ -1784,14 +1803,14 @@ function flushEvents() {
         recordAcpCatalog(tab.harness, tab.cwd, chat.acp);
       }
       const ended = cliTurnFinished || isAcpEnd;
+      // A complete turn can arrive before the IPC call acknowledging its
+      // prompt. A late rejection must not replay it or affect the next turn.
+      if (ended && tab.sending && tab.chat.status === "running") preparingMainPrompts.delete(tabId);
       const stopped = ended && (turnEnd?.interrupted || tab.chat.interruptRequested);
       const unexpectedInterruption = ended && turnEnd?.interrupted && !tab.chat.interruptRequested && !tab.task?.paused;
       const unseen = ended && (state.tasksOpen || tabId !== state.activeTabId || document.hasFocus?.() === false)
         && !isArchived(state.workspace.archivedIds, tabId, chat.sessionId);
       let task = trackTask(tab,chat,now,ended ? turnEnd : null,unseen,ended ? resolveLatestRealUserTurn(chat.items).turnIndex : 0);
-      if (event.kind==="cli" && event.value.type==="system" && event.value.subtype==="api_retry") {
-        task = {...task,activity:now,retry:event.value.attempt ? msg("正在重试请求 · 第 {count} 次", { count: String(event.value.attempt) }) : msg("正在重试请求")};
-      }
       let nextUnread = tab.unread;
       let nextLastError = tab.lastError;
       let nextLastQuotaOrAuthError = tab.lastQuotaOrAuthError ?? false;
@@ -1877,7 +1896,11 @@ function flushEvents() {
       }
       if (event.kind === "exit" && tab.live && !tab.chat.interruptRequested && !tab.lastError &&
           (tab.chat.status === "running" || tab.chat.status === "starting" || tab.chat.pending.length || (event.code !== 0 && event.code !== null))) {
-        task = failure(tab, lastItem?.kind === "notice" ? lastItem.text + (lastItem.detail ? " · "+lastItem.detail.slice(-400) : "") : msg("进程意外退出"),now);
+        const exitNotice = lastItem?.kind === "notice" && lastItem !== tab.chat.items.at(-1) ? lastItem : null;
+        if (!exitNotice) {
+          chat = reduceChat(chat, { kind: "local_notice", level: "error", text: msg("进程意外退出") }, now);
+        }
+        task = failure(tab, exitNotice ? exitNotice.text + (exitNotice.detail ? " · "+exitNotice.detail.slice(-400) : "") : msg("进程意外退出"),now);
         nextLastError = true;
       }
       if (event.kind === "exit" && tab.harness === "antigravity") shouldRefreshAcpSessions = true;
@@ -2014,7 +2037,9 @@ function flushEvents() {
         injectedPrompts: nextInjectedPrompts,
         injectedImages: nextInjectedImages?.length ? nextInjectedImages : undefined,
         injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
-        live: event.kind === "exit" || recycleStaleTab ? false : tab.live,
+        live: event.kind === "exit" || startFailed || recycleStaleTab ? false : tab.live,
+        ...(ended || startFailed || event.kind === "exit" ? { sending: undefined } : {}),
+        ...(startFailed ? { startingPrompt: null } : {}),
         ...(event.kind === "exit" ? { startingPrompt: null, authStale: false } : {}),
         ...(recycleStaleTab ? { authStale: false, lastQuotaOrAuthError: false } : {}),
         task: poppedQueue
@@ -3193,6 +3218,7 @@ export const useApp = create<AppState>((set, get) => {
     if (sessionId) {
       try {
         if (harness === "codex") {
+          if (await bridge.acpDeleteSessions(harness, [sessionId]) !== 1) throw new Error(msg("未删除会话"));
           unlinkCodex(sessionId);
         } else if (harness === "kimi") {
           unlinkKimi(sessionId);
@@ -3344,6 +3370,8 @@ export const useApp = create<AppState>((set, get) => {
   for (const {sessionId,task,...saved} of readTasks()) {
     restoredTabs[saved.id] = makeTab({
       ...saved, task:{ ...task, paused:true, restored:!!sessionId },
+      ...(sessionId && saved.harness === "antigravity"
+        ? { acpConfig: resumedAcpConfig(loadAcpDefaults(), saved.harness) } : {}),
       lastError: !!task.error,
       chat:createChatState({cwd:saved.cwd, sessionId, harness:saved.harness}),
     },initialSettings);
@@ -3683,10 +3711,7 @@ export const useApp = create<AppState>((set, get) => {
                 harness,
                 updatedAt: matchedSession.modifiedAtMs,
                 task: { restored: true, paused: true },
-                acpConfig:
-                  harness === "codex"
-                    ? { mode: get().acpDefaults.codex?.mode ?? "review" }
-                    : {},
+                acpConfig: resumedAcpConfig(get().acpDefaults, harness),
                 chat: createChatState({
                   cwd: matchedSession.cwd,
                   sessionId: matchedSession.id,
@@ -4550,7 +4575,7 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
       if (isModelChange && !hasCapability(harness, "model.switch")) return;
-      const targetTurbo = !isPluginId(harness) && isModeChange && value === ACP_TURBO_MODE;
+      const targetTurbo = harness === "antigravity" && isModeChange && value === ACP_TURBO_MODE;
       const currentlyTurbo = tab.live
         ? Boolean(tab.acpSkipPermissions)
         : tab.acpConfig[modeId] === ACP_TURBO_MODE;
@@ -4574,33 +4599,14 @@ export const useApp = create<AppState>((set, get) => {
         if (liveHasThought && thoughtOption?.currentValue) liveMergedConfig[thoughtId] = thoughtOption.currentValue;
         liveMergedConfig[modeId] = value;
 
-        const nextHarnessDefaults = { ...state.acpDefaults[harness], [configId]: value };
-        const acpDefaults = harness === "codex" ? state.acpDefaults : { ...state.acpDefaults, [harness]: nextHarnessDefaults };
-        saveAcpDefaults(acpDefaults);
-
-        set((s) => ({
-          ...withTab(s, tabId, (t) => ({
-            ...t,
-            acpConfig: liveMergedConfig,
-            acpSkipPermissions: targetTurbo,
-          })),
-          acpDefaults,
-        }));
-
         try {
           const stopped = harness === "codex" ? await get().stopProcess(tabId) : await bridge.acpStopWait(tabId);
           if (!stopped) {
-            set((s) =>
-              withTab(s, tabId, (t) => ({
-                ...t,
-                acpConfig: previousConfig,
-                acpSkipPermissions: previousSkip,
-              })),
-            );
             notice(tabId, msg("会话进程尚未退出，暂无法切换权限模式"), "warn");
             return;
           }
 
+          flushEvents();
           const latestTab = get().tabs[tabId];
           if (!latestTab) return;
           const latestCatalog = getHarnessCatalogEntry(get().harnessCatalog, harness, latestTab.cwd);
@@ -4614,7 +4620,10 @@ export const useApp = create<AppState>((set, get) => {
           });
           const resumeSessionId = latestTab.chat.sessionId ? nativeSessionId(harness, latestTab.chat.sessionId) : null;
 
-          dispatchLocal(tabId, { kind: "local_status", status: "starting" });
+          set(s => withTab(s, tabId, t => ({
+            ...t, live: true, acpConfig: liveMergedConfig, acpSkipPermissions: targetTurbo,
+            chat: reduceChat(t.chat, { kind: "local_status", status: "starting" }, Date.now()),
+          })));
           await bridge.acpStart({
             tabId,
             harness,
@@ -4624,13 +4633,7 @@ export const useApp = create<AppState>((set, get) => {
             dangerouslySkipPermissions: targetTurbo,
             initialConfig: orderAcpInitialConfig(liveMergedConfig, supportedLevels),
           });
-          set((s) =>
-            withTab(s, tabId, (t) => ({
-              ...t,
-              live: true,
-              acpSkipPermissions: targetTurbo,
-            })),
-          );
+          if (harness === "antigravity") get().setAcpDefault(harness, modeId, value);
         } catch (error) {
           set((s) =>
             withTab(s, tabId, (t) => ({
@@ -4715,7 +4718,7 @@ export const useApp = create<AppState>((set, get) => {
       }
       // Changing permissions in a chat must not enable automatic approval in a new project.
       const sessionOnly = (harness === "codex" && (isModeChange || configId === "collaboration")) ||
-        (harness === "kimi" && isModeChange);
+        ((harness === "kimi" || harness === "antigravity") && isModeChange);
       const acpDefaults = sessionOnly ? state.acpDefaults : { ...state.acpDefaults, [harness]: nextHarnessDefaults };
       saveAcpDefaults(acpDefaults);
 
@@ -4741,6 +4744,9 @@ export const useApp = create<AppState>((set, get) => {
         try {
           await bridge.acpSetConfig(tabId, configId, value);
           flushEvents();
+          if (harness === "antigravity" && isModeChange && get().tabs[tabId]?.acpConfig[configId] === value) {
+            get().setAcpDefault(harness, modeId, value);
+          }
           if (isModelChange && deferToServerDefaultThought) {
             if (get().tabs[tabId]?.acpConfig[modelId] !== value) return;
             const latestOptions = get().tabs[tabId]?.chat.acp?.configOptions ?? [];
@@ -4792,6 +4798,8 @@ export const useApp = create<AppState>((set, get) => {
           }));
           notice(tabId, msg("设置未生效：{error}", { error: errorText(error) }), "warn");
         }
+      } else if (harness === "antigravity" && isModeChange) {
+        get().setAcpDefault(harness, modeId, value);
       }
     },
 
@@ -5169,7 +5177,15 @@ export const useApp = create<AppState>((set, get) => {
         set((prev) => ({
           activeTabId: existing.id,
           recentProjects: rememberProject(prev.recentProjects, cwd),
-          ...withTab(prev, existing.id, (t) => ({ ...t, lastActiveAt: now, updatedAt: now, unread: false })),
+          ...withTab(prev, existing.id, (t) => {
+            const acpConfig = { ...t.acpConfig };
+            if (t.harness === "antigravity") {
+              const mode = prev.acpDefaults.antigravity?.mode;
+              if (mode) acpConfig.mode = mode;
+              else delete acpConfig.mode;
+            }
+            return { ...t, acpConfig, lastActiveAt: now, updatedAt: now, unread: false };
+          }),
           ...(prev.rightPanels[existing.id]?.fullscreen === true
             ? withPanels(prev, existing.id, (sidePanel, rightPanel) => ({
                 sidePanel,
@@ -5380,7 +5396,7 @@ export const useApp = create<AppState>((set, get) => {
       const tab = makeTab({
         id, cwd, title, harness, updatedAt,
         ...(acp ? { acpConfig: initialAcpConfig ? { ...initialAcpConfig }
-          : harness === "codex" ? { mode: state.acpDefaults.codex?.mode ?? "review" } : {} }
+          : resumedAcpConfig(state.acpDefaults, harness) }
           : { task: { restored: true } }),
         chat: createChatState({ cwd, sessionId: summary.id, harness }),
       }, state.settings, acp ? undefined : defaultNewChatModelAndEffort(state));
@@ -5465,6 +5481,21 @@ export const useApp = create<AppState>((set, get) => {
         }
         return state;
       });
+    },
+
+    recoverUnsent: (tabId, noticeId) => {
+      set(state => withTab(state, tabId, t => {
+        const item = t.chat.items.find(i => i.id === noticeId);
+        if (item?.kind !== "notice" || !item.unsent) return t;
+        const draft = item.unsent;
+        const history = preserveDisplacedDraftOnRecall(collectPromptHistory(t.chat.items), t.composerHistory, t, draft);
+        mainComposerUndoRegistry.onHistoryStep(tabId, {
+          segments: draft.segments, attachments: draft.attachments, caret: { kind: "end" },
+        }, history !== null, Boolean(t.composerHistory));
+        return {
+          ...t, ...draft, composerHistory: history, composerFocusSeq: (t.composerFocusSeq ?? 0) + 1,
+        };
+      }));
     },
 
     applyComposerHistory: (tabId, draft, history) => {
@@ -6223,13 +6254,32 @@ export const useApp = create<AppState>((set, get) => {
       }
       let tab = tabId ? state.tabs[tabId] : undefined;
       if (!tab || !tabId) return;
+      if (modeSwitchInFlight.has(tabId) && tab.chat.status !== "starting") {
+        get().showToast(msg("正在切换权限模式，消息已保留"), "info");
+        return;
+      }
       if (tab.task?.restored) {
-        if (!await restoreHistory(tabId) || get().activeTabId !== tabId) return;
+        const loaded = await restoreHistory(tabId);
         state = get();
         const restored = state.tabs[tabId];
+        if (!restored) return;
+        if (!loaded) {
+          if (!restored.lastError && restored.chat.status === "starting") {
+            get().showToast(msg("会话未就绪，请重新发送"), "warn");
+          }
+          return;
+        }
+        // An explicit send belongs to its original conversation even if the
+        // user switches tabs while it loads. Keep UI commands in the foreground.
+        if (state.activeTabId !== tabId && tab.draft.trimStart().startsWith("/")) return;
         // Never send a replacement draft typed while the transcript was loading.
-        if (!restored || restored.draft !== tab.draft || restored.segments !== tab.segments ||
-            restored.attachments !== tab.attachments) return;
+        const originalAttachments = tab.attachments;
+        if (restored.draft !== tab.draft || !segmentsStructurallyEqual(restored.segments, tab.segments) ||
+            restored.attachments.length !== originalAttachments.length ||
+            restored.attachments.some((item, index) => item !== originalAttachments[index])) {
+          if (tabHasDraftContent(restored)) get().showToast(msg("加载期间草稿有更新，请确认后重新发送"), "info");
+          return;
+        }
         tab = restored;
       }
       freezeManualProjectOrder([tab.cwd]);
@@ -6475,15 +6525,21 @@ export const useApp = create<AppState>((set, get) => {
       const optimisticPrompt = !tab.live ? (displayText || prevDraft.trim() || null) : null;
       // ACP can reject a cached selection after process launch, before the
       // first prompt is accepted. Preserve any newer input typed meanwhile.
-      const restoreUnsentDraft = (timestamp?: number) => {
+      const restoreUnsentDraft = (userItemId?: string) => {
         set((current) => withTab(current, tabId, (t) => {
+          let chat = removeUnsentUser(t.chat, userItemId);
           if (t.draft || t.segments.length || t.attachments.length || t.images.length) {
-            return { ...t, startingPrompt: null };
+            if (preparation.cancelled) return { ...t, startingPrompt: null };
+            // Keep the user's new input in place. The rejected draft can be
+            // recalled explicitly, without becoming a queued or sent prompt.
+            if (chat.items.at(-1)?.kind !== "notice") {
+              chat = reduceChat(chat, { kind: "local_notice", level: "warn", text: msg("会话未就绪，请重新发送") }, Date.now());
+            }
+            const unsent = { draft: prevDraft, segments: prevSegments, attachments: prevAttachments, images: prevImages };
+            const items = chat.items.map((item, index) => index === chat.items.length - 1 && item.kind === "notice"
+              ? { ...item, unsent } : item);
+            return { ...t, chat: { ...chat, items }, startingPrompt: null };
           }
-          const chat = timestamp === undefined ? t.chat : {
-            ...t.chat,
-            items: t.chat.items.filter(item => !(item.kind === "user" && item.timestamp === timestamp)),
-          };
           return {
             ...t, chat, draft: prevDraft, segments: prevSegments, attachments: prevAttachments,
             images: prevImages, composerHistory: prevComposerHistory, startingPrompt: null,
@@ -6518,6 +6574,7 @@ export const useApp = create<AppState>((set, get) => {
             lastError: false,
             task:startTask(t,Date.now()),
             startingPrompt: optimisticPrompt,
+            sending: "waiting",
             chat: { ...t.chat, status: "starting" },
           })),
         );
@@ -6536,6 +6593,11 @@ export const useApp = create<AppState>((set, get) => {
             restoreUnsentDraft();
             return;
           }
+        }
+        flushEvents();
+        if (!get().tabs[tabId]?.live) {
+          restoreUnsentDraft();
+          return;
         }
         const now = Date.now();
         set((current) =>
@@ -6559,29 +6621,14 @@ export const useApp = create<AppState>((set, get) => {
           })),
         );
         localUserAdded = true;
+        const userItemId = get().tabs[tabId]?.chat.items.at(-1)?.id;
         await triggerTurnStartCapture(tabId, displayText || text, undefined, prefetchedCapture);
         if (preparation.cancelled) return;
-        const firstAcpSend = isAcp(tab.harness) && !tab.live && !tab.chat.sessionId;
-        if (cancelBeforeSend(tabId)) {
-          if (firstAcpSend && get().tabs[tabId]?.lastError) restoreUnsentDraft(now);
-          return;
-        }
-        try {
-          await sendTabPromptWithAuthRetry(tabId, tab.harness, text, payloadImages, () => preparation.cancelled);
-        } catch (error) {
-          if (preparation.cancelled) return;
-          if (get().tabs[tabId]?.task?.paused && !get().tabs[tabId]?.lastError) return;
-          if (isAcp(tab.harness) && (error as { code?: string })?.code === "not_running") {
-            if (firstAcpSend) restoreUnsentDraft(now);
-          } else {
-            notice(tabId, msg("消息未发出：{error}", { error: errorText(error) }));
-          }
-          failTask(tabId,errorText(error));
-          dispatchLocal(tabId, { kind: "local_interrupt", active: false });
-          dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+        if (!await sendPreparedPrompt(tab, text, payloadImages, preparation, false) && !preparation.cancelled) {
+          restoreUnsentDraft(userItemId);
         }
       } finally {
-        if (preparingMainPrompts.get(tabId) === preparation) preparingMainPrompts.delete(tabId);
+        finishPreparingPrompt(tabId, preparation);
       }
     },
 
@@ -6605,7 +6652,7 @@ export const useApp = create<AppState>((set, get) => {
         cancelledMainProcesses.add(tabId);
         mainStarting.delete(tabId);
         set(state => withTab(state, tabId, t => ({
-          ...restoreInjectedFields(t), live: false, startingPrompt: null, lastError: false,
+          ...restoreInjectedFields(t), live: false, startingPrompt: null, sending: undefined, lastError: false,
           task: { ...t.task, paused: true },
           chat: reduceChat(t.chat, { kind: "local_cancel" }, Date.now()),
         })));
@@ -9625,35 +9672,88 @@ async function ensureFreshAuthBeforeSend(tabId: string): Promise<void> {
   await stopProcessForAuthRecycle(tabId, latest.harness);
 }
 
-async function sendTabPromptWithAuthRetry(
-  tabId: string,
-  harness: HarnessId,
+function removeUnsentUser(chat: ChatState, id: string | undefined): ChatState {
+  if (!id) return chat;
+  return { ...chat, items: chat.items.filter(item => item.kind !== "user" || item.id !== id) };
+}
+
+function finishPreparingPrompt(tabId: string, preparation: { cancelled: boolean }) {
+  if (preparingMainPrompts.get(tabId) !== preparation) return;
+  preparingMainPrompts.delete(tabId);
+  useApp.setState(s => withTab(s, tabId, tab => ({ ...tab, sending: undefined })));
+}
+
+async function sendPreparedPrompt(
+  tab: TabState,
   text: string,
   images: ImagePayload[],
-  cancelled: () => boolean = () => false,
-): Promise<void> {
-  const sendOnce = () =>
-    isAcp(harness) ? bridge.acpPrompt(tabId, text, images) : bridge.sendUserMessage(tabId, text, images);
+  preparation: { cancelled: boolean },
+  queued: boolean,
+): Promise<boolean> {
+  const { id: tabId, harness } = tab;
+  const current = () => useApp.getState().tabs[tabId];
+  const sendOnce = async () => {
+    try {
+      if (isAcp(harness)) await bridge.acpPrompt(tabId, text, images);
+      else await bridge.sendUserMessage(tabId, text, images);
+    } catch (error) {
+      flushEvents();
+      if (preparingMainPrompts.get(tabId) === preparation) throw error;
+    }
+  };
+  flushEvents();
+  if (preparation.cancelled || cancelBeforeSend(tabId)) return false;
   try {
-    await sendOnce();
-  } catch (error) {
-    if (cancelled()) return;
-    if ((error as { code?: string })?.code !== "auth_stale") throw error;
-    useApp.setState((s) =>
-      withTab(s, tabId, (t) => ({
-        ...t,
-        live: false,
-        authStale: false,
-        lastQuotaOrAuthError: false,
-      })),
-    );
-    await stopProcessForAuthRecycle(tabId, harness);
-    if (cancelled()) return;
+    try {
+      await sendOnce();
+      return true;
+    } catch (error) {
+      if (preparation.cancelled) return false;
+      const code = (error as { code?: string })?.code;
+      // These failures occur before writing the prompt. Never replay a timeout,
+      // an ambiguous write failure, or a request already accepted by the agent.
+      const staleProcess = code === "not_running" && tab.live && tab.chat.sessionId &&
+        !tab.authStale && !mainStarting.has(tabId) && hasCapability(harness, "session.resume");
+      if (code !== "auth_stale" && !staleProcess) throw error;
+    }
+    if (!current() || current().chat.interruptRequested) return false;
+    useApp.setState(s => withTab(s, tabId, t => ({
+      ...t, live: false, sending: "reconnecting", authStale: false, lastQuotaOrAuthError: false,
+      chat: { ...t.chat, status: "starting" },
+    })));
+    await stopMainProcessAndWait(tabId, harness);
+    if (preparation.cancelled) return false;
+    flushEvents();
     const restarted = await startLiveProcess(tabId, undefined, { resumeWithoutReplay: true });
-    if (cancelled() || !restarted || useApp.getState().tabs[tabId]?.chat.interruptRequested) return;
-    dispatchLocal(tabId, { kind: "local_status", status: "running" });
-    if (cancelBeforeSend(tabId)) return;
+    flushEvents();
+    if (preparation.cancelled || !restarted || !current()?.live || current().chat.interruptRequested) return false;
+    useApp.setState(s => withTab(s, tabId, t => ({
+      ...t, lastError: false, task: { ...startTask(t, Date.now()), routerJob: t.task?.routerJob },
+      chat: { ...t.chat, status: "running", retried: true },
+    })));
     await sendOnce();
+    return true;
+  } catch (error) {
+    if (preparation.cancelled) return false;
+    flushEvents();
+    const latest = current();
+    if (!latest || (latest.task?.paused && !latest.lastError)) return false;
+    const code = (error as { code?: string })?.code;
+    const disconnected = code === "not_running";
+    const reason = disconnected ? msg("会话未就绪，请重新发送") : errorText(error);
+    if (!latest.lastError) {
+      failTask(tabId, reason);
+      notice(tabId, code === "io" ? msg("发送结果未确认，请检查会话后再决定是否重发。{error}", { error: reason })
+        : queued ? msg("排队消息未发出：{error}", { error: reason })
+        : msg("消息未发出：{error}", { error: reason }));
+    }
+    if (disconnected) {
+      mainStarting.delete(tabId);
+      useApp.setState(s => withTab(s, tabId, t => ({ ...t, live: false })));
+    }
+    dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+    dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+    return false;
   }
 }
 
@@ -9683,6 +9783,7 @@ async function startLiveProcess(
       if (!launch.cancelled) {
         dispatchLocal(tabId, { kind: "local_status", status: "idle" });
         failTask(tabId, errorText(error));
+        notice(tabId, msg("消息未发出：{error}", { error: errorText(error) }));
       }
       return false;
     } finally {
@@ -9780,8 +9881,8 @@ async function launchLiveProcess(
       const initialConfig = orderAcpInitialConfig(tab.acpConfig, discovered ? null : supportedLevels).filter(({ configId, value }) =>
         !discovered || (!isAcpThoughtConfigId(configId) && configId !== previousThought?.id) || supportedLevels?.includes(value),
       );
-      const dangerouslySkipPermissions =
-        !isPluginId(tab.harness) && tab.acpConfig[modeOpt?.id ?? "mode"] === ACP_TURBO_MODE;
+      const dangerouslySkipPermissions = tab.harness === "antigravity" &&
+        (tab.acpConfig[modeOpt?.id ?? "mode"] ?? tab.acpConfig.mode) === ACP_TURBO_MODE;
       useApp.setState((s) =>
         withTab(s, tabId, (t) => ({ ...t, acpSkipPermissions: dangerouslySkipPermissions })),
       );
@@ -9855,7 +9956,7 @@ async function sendQueuedPrompt(
         ? imagesToAttachments(images)
         : [];
   const initialImgs = attachments !== undefined ? attachmentsToUserImages(initialAttachments) : (images ?? []);
-  const restorePrompt = () => {
+  const restorePrompt = (userItemId?: string) => {
     useApp.setState((current) =>
       withTab(current, tabId, (t) => {
         const nextQueuedImages =
@@ -9872,6 +9973,7 @@ async function sendQueuedPrompt(
             : undefined;
         return {
           ...t,
+          chat: removeUnsentUser(t.chat, userItemId),
           queuedPrompts: [prompt, ...t.queuedPrompts],
           ...(operation || t.task?.routerQueue || nextQueuedImages || nextQueuedAttachments
             ? {
@@ -9955,7 +10057,7 @@ async function sendQueuedPrompt(
   };
   preparingMainPrompts.set(tabId, preparation);
   try {
-    useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,task:{...startTask(t,Date.now()),routerJob:operation ?? undefined},
+    useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,sending:"waiting",task:{...startTask(t,Date.now()),routerJob:operation ?? undefined},
       chat: { ...t.chat, status: "starting" },
     })));
     let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
@@ -9980,6 +10082,11 @@ async function sendQueuedPrompt(
         return;
       }
     }
+    flushEvents();
+    if (!useApp.getState().tabs[tabId]?.live) {
+      restorePrompt();
+      return;
+    }
     const now = Date.now();
     useApp.setState((current) =>
       withTab(current, tabId, (t) => ({
@@ -10002,25 +10109,14 @@ async function sendQueuedPrompt(
       })),
     );
     localUserAdded = true;
+    const userItemId = useApp.getState().tabs[tabId]?.chat.items.at(-1)?.id;
     await triggerTurnStartCapture(tabId, displayPrompt, undefined, prefetchedCapture);
     if (preparation.cancelled) return;
-    if (cancelBeforeSend(tabId)) {
-      restorePrompt();
-      return;
-    }
-    try {
-      await sendTabPromptWithAuthRetry(tabId, tab.harness, serialized.text, imgs, () => preparation.cancelled);
-    } catch (error) {
-      if (preparation.cancelled) return;
-      if (useApp.getState().tabs[tabId]?.task?.paused && !useApp.getState().tabs[tabId]?.lastError) return;
-      if (!useApp.getState().tabs[tabId]?.task?.paused) failTask(tabId,errorText(error));
-      restorePrompt();
-      notice(tabId, msg("排队消息未发出：{error}", { error: errorText(error) }));
-      dispatchLocal(tabId, { kind: "local_interrupt", active: false });
-      dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+    if (!await sendPreparedPrompt(tab, serialized.text, imgs, preparation, true) && !preparation.cancelled) {
+      restorePrompt(userItemId);
     }
   } finally {
-    if (preparingMainPrompts.get(tabId) === preparation) preparingMainPrompts.delete(tabId);
+    finishPreparingPrompt(tabId, preparation);
   }
 }
 
@@ -10052,7 +10148,8 @@ function restoreHistory(id:string, source?: SessionSummary): Promise<boolean> {
       if (useApp.getState().tabs[id]?.chat.status==="starting") {
         await new Promise<void>(resolve=>{
           const done=()=>{clearTimeout(timeout);unsubscribe();resolve()};
-          const timeout=setTimeout(done,60_000);
+          // Allow the backend to report its own startup timeout first.
+          const timeout=setTimeout(done,95_000);
           const unsubscribe=useApp.subscribe(s=>{if(s.tabs[id]?.chat.status!=="starting") done()});
         });
       }

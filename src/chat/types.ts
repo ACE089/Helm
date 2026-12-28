@@ -1,4 +1,6 @@
 import type { TurnPlan } from "./plan";
+import type { RequestRetry } from "./retry";
+import type { ComposerDraftSnapshot } from "./input-history";
 import type { AcpConfigOption, CommandInfo, HistoryPreviewMessage, ImagePayload, InitResponse, QuestionField, SubagentSummary, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
@@ -76,6 +78,7 @@ export type Item =
     }
   | {
       kind: "turn_end";
+      retried?: boolean;
       id: string;
       durationMs: number;
       costUsd: number;
@@ -86,7 +89,7 @@ export type Item =
       interrupted?: boolean;
       text?: string;
     }
-  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; detail?: string; divider?: boolean; taskNotification?: true; task?: { id: string; name: string } };
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; detail?: string; divider?: boolean; taskNotification?: true; task?: { id: string; name: string }; unsent?: ComposerDraftSnapshot };
 
 export interface PermissionRequest {
   requestId: string;
@@ -151,6 +154,8 @@ export interface HarnessQuota {
 }
 
 export interface ChatState {
+  retry?: RequestRetry;
+  retried?: boolean;
   harness: HarnessId;
   acp?: AcpChatState;
   items: Item[];

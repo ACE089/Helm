@@ -5,6 +5,7 @@ import type { Bridge, SessionEventPayload } from "./bridge/types";
 import type { HarnessId } from "./harness";
 import { useReviewStore } from "./review/store";
 import { createChatState, reduceChat } from "./chat/reducer";
+import { loadAcpDefaults } from "./settings";
 
 const mock = createMockBridge("default");
 vi.mock("./bridge", () => ({
@@ -51,6 +52,202 @@ function makeTab(harness: HarnessId) {
   const id = app().activeTabId!;
   return { id, tab: () => app().tabs[id] };
 }
+
+const image = { id: "attachment", mediaType: "image/png", data: "YWJj" };
+const ready = {
+  kind: "acp_ready", sessionId: "session-main", loaded: false,
+  agentName: "Mock", agentVersion: null, configOptions: [], supportsImages: true,
+} as const;
+
+function warmTab() {
+  const handle = makeTab("antigravity");
+  const { id, tab } = handle;
+  useApp.setState(s => ({ tabs: { ...s.tabs, [id]: {
+    ...tab(), live: true, chat: reduceChat(tab().chat, { ...ready, configOptions: [] }, 1),
+  } } }));
+  return handle;
+}
+
+it("finishes an explicit send in its original tab when history loads after switching tabs", async () => {
+  const { id, tab } = makeTab("antigravity");
+  useApp.setState(s => ({ tabs: { ...s.tabs, [id]: {
+    ...tab(), task: { paused: true, restored: true },
+    chat: { ...tab().chat, sessionId: "session-main" },
+  } } }));
+  const start = vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+  const sending = app().send();
+  await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+  app().setDraft("first message");
+  app().newChat("/path/to/other");
+  app().setDraft("another conversation");
+  const other = app().activeTabId!;
+  expect(other).not.toBe(id);
+  emit({ tabId: id, event: { ...ready, loaded: true, configOptions: [] } });
+  await sending;
+  expect(mock.acpPrompt).toHaveBeenCalledExactlyOnceWith(id, "first message", []);
+  expect(app().activeTabId).toBe(other);
+  expect(app().tabs[other].draft).toBe("another conversation");
+  expect(tab().draft).toBe("");
+});
+
+it("keeps the first image-only send ahead of a queued message when readiness arrives before start returns", async () => {
+  const { id, tab } = makeTab("antigravity");
+  app().setDraft("");
+  app().addImages([image]);
+  const gate = deferred();
+  const start = vi.spyOn(mock, "acpStart").mockImplementation(() => gate.promise);
+  const first = app().send();
+  await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+  app().setDraft("follow-up");
+  await app().send();
+  emit({ tabId: id, event: { ...ready, configOptions: [] } });
+  await flush();
+  expect(tab().chat.status).toBe("starting");
+  expect(tab().queuedPrompts).toEqual(["follow-up"]);
+  expect(mock.acpPrompt).not.toHaveBeenCalled();
+  gate.resolve();
+  await first;
+  expect(mock.acpPrompt).toHaveBeenCalledExactlyOnceWith(id, expect.any(String), [{ data: image.data, mediaType: image.mediaType }]);
+  emit({ tabId: id, event: { kind: "acp_turn_end", stopReason: "end_turn", usage: null } });
+  await vi.waitFor(() => expect(mock.acpPrompt).toHaveBeenCalledTimes(2));
+  expect(mock.acpPrompt).toHaveBeenLastCalledWith(id, "follow-up", []);
+  expect(tab().queuedPrompts).toEqual([]);
+});
+
+it("reconnects a stale warm session only on a pre-write rejection and keeps one visible message", async () => {
+  const { id, tab } = warmTab();
+  const gate = deferred();
+  const start = vi.spyOn(mock, "acpStart").mockImplementation(() => gate.promise);
+  vi.mocked(mock.acpPrompt).mockRejectedValueOnce({ code: "not_running" });
+  const sending = app().send();
+  await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+  expect(tab().sending).toBe("reconnecting");
+  expect(start.mock.calls[0][0]).toMatchObject({ resumeSessionId: "session-main", resumeWithoutReplay: true });
+  gate.resolve();
+  await sending;
+  expect(mock.acpPrompt).toHaveBeenCalledTimes(2);
+  expect(mock.acpPrompt).toHaveBeenLastCalledWith(id, "first message", []);
+  expect(tab().chat.items.filter(i => i.kind === "user")).toHaveLength(1);
+  expect(tab().sending).toBeUndefined();
+  expect(tab().chat.status).toBe("running");
+});
+
+it.each(["auth_stale", "not_running", "io"])("preserves text and attachments on %s without unbounded or ambiguous replay", async code => {
+  const { tab } = warmTab();
+  app().addImages([image]);
+  const start = vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+  vi.mocked(mock.acpPrompt).mockRejectedValue({ code, message: "send failed" });
+  await app().send();
+  expect(start).toHaveBeenCalledTimes(code === "io" ? 0 : 1);
+  expect(mock.acpPrompt).toHaveBeenCalledTimes(code === "io" ? 1 : 2);
+  expect(tab()).toMatchObject({ draft: "first message", lastError: true, chat: { status: "idle" } });
+  expect(tab().attachments[0]).toMatchObject({ data: image.data });
+  expect(tab().chat.items.some(i => i.kind === "user")).toBe(false);
+  expect(tab().chat.items.at(-1)).toMatchObject({ kind: "notice", level: "error" });
+});
+
+it("returns a rejected queue entry and its image to the front, ready for a manual resend", async () => {
+  const { id, tab } = makeTab("antigravity");
+  app().enqueuePrompt("queued", id, [image]);
+  app().enqueuePrompt("later", id);
+  vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+  vi.mocked(mock.acpPrompt).mockRejectedValueOnce({ code: "not_running" });
+  await app().continueQueue(id);
+  expect(tab().queuedPrompts).toEqual(["queued", "later"]);
+  expect(tab().task?.queuedImages?.[0]?.[0]?.data).toBe(image.data);
+  expect(tab().chat.items.some(i => i.kind === "user")).toBe(false);
+  expect(tab().task?.paused).toBe(true);
+  await app().continueQueue(id);
+  expect(mock.acpPrompt).toHaveBeenLastCalledWith(id, "queued", [image]);
+  expect(tab().queuedPrompts).toEqual(["later"]);
+  expect(tab().chat.items.filter(i => i.kind === "user")).toHaveLength(1);
+});
+
+it("keeps a newer draft and lets the user recover a rejected prompt with images without sending it", async () => {
+  const { tab, id } = warmTab();
+  app().addImages([image]);
+  vi.mocked(mock.acpPrompt).mockImplementationOnce(async () => {
+    app().setDraft("next draft");
+    throw { code: "io", message: "write failed" };
+  });
+  await app().send();
+  expect(tab().draft).toBe("next draft");
+  expect(tab().chat.items.some(item => item.kind === "user")).toBe(false);
+  const notice = tab().chat.items.at(-1)!;
+  expect(notice).toMatchObject({ kind: "notice", unsent: { draft: "first message" } });
+  app().recoverUnsent(id, notice.id);
+  expect(tab().draft).toBe("first message");
+  expect(tab().images).toEqual([image]);
+  expect(tab().composerHistory?.savedDraft.draft).toBe("next draft");
+  expect(tab().queuedPrompts).toEqual([]);
+  expect(mock.acpPrompt).toHaveBeenCalledOnce();
+});
+
+it("preserves a startup error and returns the draft when the process fails before start resolves", async () => {
+  const { id, tab } = makeTab("antigravity");
+  vi.spyOn(mock, "acpStart").mockImplementationOnce(async () => {
+    emit({ tabId: id, event: { kind: "acp_error", during: "start", message: "start failed", code: null, authRequired: false } });
+  });
+  await app().send();
+  expect(tab()).toMatchObject({ live: false, draft: "first message", lastError: true, startingPrompt: null });
+  expect(mock.acpPrompt).not.toHaveBeenCalled();
+  expect(tab().chat.items.at(-1)).toMatchObject({ kind: "notice", text: expect.stringContaining("start failed") });
+});
+
+it("shows a startup exit even when the agent exits with code zero", async () => {
+  const { id, tab } = makeTab("antigravity");
+  vi.spyOn(mock, "acpStart").mockImplementationOnce(async () => {
+    emit({ tabId: id, event: { kind: "exit", code: 0 } });
+  });
+  await app().send();
+  expect(tab().live).toBe(false);
+  expect(tab().draft).toBe("first message");
+  expect(tab().chat.items.at(-1)).toMatchObject({ kind: "notice", text: "进程意外退出" });
+  expect(mock.acpPrompt).not.toHaveBeenCalled();
+});
+
+it("does not retry an already completed prompt or interfere with a deliberate identical follow-up", async () => {
+  const { id, tab } = warmTab();
+  const gate = deferred();
+  vi.mocked(mock.acpPrompt).mockImplementationOnce(() => gate.promise);
+  const first = app().send();
+  await vi.waitFor(() => expect(mock.acpPrompt).toHaveBeenCalledOnce());
+  emit({ tabId: id, event: { kind: "acp_turn_end", stopReason: "end_turn", usage: null } });
+  await flush();
+  app().setDraft("first message");
+  await app().send();
+  gate.reject({ code: "not_running" });
+  await first;
+  expect(mock.acpPrompt).toHaveBeenCalledTimes(2);
+  expect(tab().chat.items.filter(item => item.kind === "user")).toHaveLength(2);
+  expect(tab().chat.status).toBe("running");
+  expect(tab().lastError).toBe(false);
+  expect(tab().draft).toBe("");
+});
+
+it("restores the selected Turbo launch flag on history without replacing the session model", async () => {
+  const start = vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+  app().setAcpDefault("antigravity", "model", "new-chat-model");
+  app().setAcpDefault("antigravity", "mode", "bypass");
+  await app().openSession({
+    id: "session-main", cwd: "/path/to/workspace", projectName: "workspace", path: "",
+    title: "Example", modifiedAtMs: 0, harness: "antigravity",
+  });
+  const id = app().activeTabId!;
+  expect(start.mock.calls[0][0]).toMatchObject({ dangerouslySkipPermissions: true, initialConfig: [] });
+  emit({ tabId: id, event: { ...ready, loaded: true, configOptions: [] } });
+  await flush();
+  expect(app().tabs[id].acpSkipPermissions).toBe(true);
+  vi.mocked(mock.acpStopWait).mockResolvedValueOnce(false);
+  await app().setAcpConfig("mode", "default");
+  expect(loadAcpDefaults().antigravity?.mode).toBe("bypass");
+  expect(app().tabs[id].acpSkipPermissions).toBe(true);
+  await app().setAcpConfig("mode", "default");
+  expect(loadAcpDefaults().antigravity?.mode).toBe("default");
+  expect(app().tabs[id].acpSkipPermissions).toBe(false);
+  app().setAcpDefault("antigravity", "mode", null);
+  app().setAcpDefault("antigravity", "model", null);
+});
 
 it.each(["claude", "codex", "antigravity"] as const)(
   "%s cancels immediately before launch completes and serializes an immediate resend",

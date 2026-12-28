@@ -563,6 +563,14 @@ impl AcpManager {
             return if response["outcome"] == "injected" { Ok(()) }
                 else { Err(SessionError::Refused("当前运行环境未接受插入消息".into())) };
         }
+        let probe = if shared.harness_id == "antigravity" && shared.is_antigravity.load(Ordering::SeqCst) {
+            let id = session_id.clone();
+            tokio::time::timeout(Duration::from_millis(250), tokio::task::spawn_blocking(move || {
+                crate::antigravity_subagents::RetryProbe::new(crate::antigravity_subagents::brain_root()?, id)
+            })).await.ok().and_then(Result::ok).flatten()
+        } else {
+            None
+        };
         let response = match shared.begin_request("session/prompt", json!({"sessionId":session_id,"prompt":prompt})).await {
             Ok(response) => response,
             Err(error) => {
@@ -579,7 +587,7 @@ impl AcpManager {
         drop(requests);
 
         let completion = tokio::spawn(async move {
-            let result = response.await.unwrap_or_else(|_| Err(RpcError::io("ACP 进程已退出")));
+            let result = await_prompt_response(&shared, response, probe).await;
             let mut requests = shared.agy_prompts.lock().await;
             // Agy may complete the previous RPC as soon as a steer takes over.
             // Use the newest accepted prompt's result once all outstanding RPCs settle.
@@ -997,13 +1005,45 @@ pub(crate) fn plugin_session_capability(init: &Value, name: &str) -> bool {
     value.is_object() || value.as_bool() == Some(true)
 }
 
-async fn startup(shared: Arc<Shared>, args: AcpStartArgs) {
-    let result = if shared.external {
-        tokio::time::timeout(PLUGIN_START_TIMEOUT, startup_inner(&shared, args))
-            .await.unwrap_or_else(|_| Err(RpcError::io("插件启动会话超时")))
-    } else {
-        startup_inner(&shared, args).await
+async fn await_prompt_response(
+    shared: &Shared,
+    mut response: oneshot::Receiver<Result<Value, RpcError>>,
+    mut probe: Option<crate::antigravity_subagents::RetryProbe>,
+) -> Result<Value, RpcError> {
+    // Poll once at completion too: a short outage can fit between two polls.
+    // Slow or unavailable diagnostic files must not block the prompt.
+    let reply = loop {
+        let Some(mut active) = probe.take() else { break response.await };
+        let ready = tokio::time::timeout(Duration::from_secs(2), &mut response).await.ok();
+        if shared.alive.load(Ordering::SeqCst) && !shared.stopped.load(Ordering::SeqCst) {
+            let read = tokio::task::spawn_blocking(move || {
+                let update = active.poll();
+                (active, update)
+            });
+            if let Ok(Ok((next, update))) = tokio::time::timeout(Duration::from_millis(250), read).await {
+                probe = Some(next);
+                if let Some(update) = update {
+                    shared.emit(SessionEvent::AcpUpdate { update });
+                }
+            }
+        }
+        if let Some(reply) = ready { break reply }
     };
+    reply.unwrap_or_else(|_| Err(RpcError::io("ACP 进程已退出")))
+}
+
+async fn startup(shared: Arc<Shared>, args: AcpStartArgs) {
+    // Resolve readiness before wait_ready's 90 s deadline even if no prompt
+    // has been submitted yet (e.g. a queued message during session/load).
+    let (limit, message) = if shared.external {
+        (PLUGIN_START_TIMEOUT, "插件启动会话超时")
+    } else if shared.codex.is_some() {
+        (Duration::from_secs(85), "Codex 启动超时")
+    } else {
+        (Duration::from_secs(85), "启动超时")
+    };
+    let result = tokio::time::timeout(limit, startup_inner(&shared, args))
+        .await.unwrap_or_else(|_| Err(RpcError::io(message)));
     if let Err(error) = result {
         shared.emit_error("start", error);
         shared.ready.send_replace(ReadyState::Failed);
@@ -1017,8 +1057,7 @@ async fn startup(shared: Arc<Shared>, args: AcpStartArgs) {
 
 async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcError> {
     if shared.codex.is_some() {
-        return tokio::time::timeout(Duration::from_secs(85), codex::start(shared, args))
-            .await.map_err(|_| RpcError::io("Codex 启动超时"))?;
+        return codex::start(shared, args).await;
     }
     let init = shared.request("initialize", initialize_params(shared.external, shared.forms_enabled)).await
         .map_err(|error| if shared.external { plugin_initialize_error(error) } else { error })?;

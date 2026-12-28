@@ -237,6 +237,24 @@ async fn manual_compaction_uses_native_request_and_waits_for_completion() {
 }
 
 #[tokio::test]
+async fn reports_only_retryable_errors_for_the_active_thread_without_diagnostics() {
+    let (manager, mut rx) = client();
+    start_ultra(&manager, &mut rx).await;
+    manager.prompt("main", "reconnect", &[]).await.unwrap();
+    let events = through_turn_end(&mut rx).await;
+    let retries: Vec<_> = events.iter().filter_map(|event| match event {
+        SessionEvent::AcpUpdate { update } if update["sessionUpdate"] == "api_retry" => Some(update),
+        _ => None,
+    }).collect();
+    assert_eq!(retries, [&serde_json::json!({
+        "sessionUpdate": "api_retry", "attempt": 2, "maxAttempts": 5, "error": "connection"
+    })]);
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "Recovered")));
+    manager.stop("main");
+}
+
+#[tokio::test]
 async fn reports_each_file_in_a_completed_codex_patch() {
     let (manager, mut rx) = client();
     start_ultra(&manager, &mut rx).await;
@@ -1309,4 +1327,30 @@ async fn commit_message_rejects_insecure_thread_start_without_sending_prompt() {
     assert!(!entries.iter().any(|e| e["event"] == "commit_turn_start"));
     assert!(!entries.iter().any(|e| e["event"] == "thread_unsubscribe"));
     manager.stop_all();
+}
+
+#[tokio::test]
+async fn delete_sessions_permanently_deletes_threads_and_handles_missing_and_attached_side_chats() {
+    let cli = mock();
+    assert_eq!(codex::delete_sessions(&cli, &[]).await.unwrap(), 0);
+    assert!(codex::delete_sessions(&cli, &["../bad".into()]).await.is_err());
+
+    let ids = vec![
+        "019b7a2c-4f10-7b31-8000-000000000001".to_string(),
+        "019b7a2c-4f10-7b31-8000-000000000002".to_string(),
+        "019b7a2c-4f10-7b31-8000-000000000003".to_string(),
+    ];
+    assert_eq!(codex::delete_sessions(&cli, &ids).await.unwrap(), 3);
+
+    let err = codex::delete_sessions(&cli, &["019b7a2c-4f10-7b31-8000-000000000009".into()])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("database is locked"), "{err}");
+
+    let mut unsupported = mock();
+    unsupported.env.insert("MOCK_CODEX_DELETE".into(), "unsupported".into());
+    let err = codex::delete_sessions(&unsupported, &["019b7a2c-4f10-7b31-8000-000000000001".into()])
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "当前 Codex CLI 版本不支持永久删除会话，请先更新 Codex CLI");
 }
