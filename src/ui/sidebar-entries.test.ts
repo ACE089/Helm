@@ -19,9 +19,16 @@ const makeTab = (id: string, sessionId: string | null, patch: Partial<TabState> 
     chat: { sessionId, status: "idle", items: [], pending: [], ...chat } }) as TabState;
 
 describe("summarizeGroupStatus", () => {
-  it("returns null when no entries are pending, error, or running", () => {
+  it("leaves idle groups quiet and keeps unread replies visible when collapsed", () => {
     expect(summarizeGroupStatus([])).toBeNull();
-    expect(summarizeGroupStatus(withStatus("idle", "live", "unread"))).toBeNull();
+    expect(summarizeGroupStatus(withStatus("idle", "live"))).toBeNull();
+    expect(summarizeGroupStatus(withStatus("idle", "unread"))).toEqual({ status: "unread", count: 1 });
+  });
+
+  it("shows a runtime mark only when the active sessions share one runtime", () => {
+    const running = { status: "running", harness: "pi" } as const;
+    expect(summarizeGroupStatus([running, running])).toEqual({ status: "running", count: 2, harness: "pi" });
+    expect(summarizeGroupStatus([running, { ...running, harness: "codex" }])).toEqual({ status: "running", count: 2 });
   });
 
   it("prioritizes pending over error and running and counts only the winning status", () => {

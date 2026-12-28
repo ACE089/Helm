@@ -26,7 +26,7 @@ const stateRef: {
   settingsOpen: boolean;
   recentProjects: string[];
   sessions: never[];
-  workspace: { managedProjects: string[]; worktreeSpaces: never[] };
+  workspace: { managedProjects: string[]; worktreeSpaces: never[]; sidebarView: "grouped" };
   harnessUsage: Record<string, undefined>;
   harnessStatuses: Record<string, { installed: boolean; version?: string; binPath?: string }>;
   harnessCatalog: Record<
@@ -88,7 +88,7 @@ const stateRef: {
   settingsOpen: true,
   recentProjects: [],
   sessions: [],
-  workspace: { managedProjects: [], worktreeSpaces: [] },
+  workspace: { managedProjects: [], worktreeSpaces: [], sidebarView: "grouped" },
   harnessUsage: {},
   harnessStatuses: { codex: { installed: false } },
   harnessCatalog: {},
@@ -153,6 +153,15 @@ function renderSection(section: SettingsSection, settingsPatch?: Partial<typeof 
 }
 
 describe("Settings UX & accessibility regressions", () => {
+  it("offers a selected layout and three sidebar previews in Appearance", () => {
+    const html = renderSection("appearance");
+    expect(html).toContain('role="group" aria-label="侧边栏布局"');
+    expect(html.match(/class="theme-scene sidebar-sample"/g)).toHaveLength(3);
+    expect(html).toContain('aria-label="按项目分组" aria-pressed="true"');
+    expect(html).toContain('aria-label="项目卡片" aria-pressed="false"');
+    expect(html).toContain('aria-label="平铺列表" aria-pressed="false"');
+  });
+
   it("keeps glass separate from the three appearance modes", () => {
     const html = renderSection("appearance", { theme: "dark", liquidGlass: true });
     expect(html.match(/data-preview="(system|light|dark)"/g)).toHaveLength(3);

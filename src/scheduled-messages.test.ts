@@ -9,20 +9,43 @@ const mockBridge = createMockBridge("default");
 vi.mock("./bridge", () => ({
   bridge: new Proxy({} as Bridge, { get: (_, key) => mockBridge[key as keyof Bridge] }),
 }));
+vi.mock("./app-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./app-store")>();
+  const useApp = Object.assign(
+    <T,>(selector?: (state: ReturnType<typeof actual.useApp.getState>) => T) =>
+      selector ? selector(actual.useApp.getState()) : actual.useApp.getState(),
+    actual.useApp,
+  );
+  return { ...actual, useApp };
+});
 
-import { sendScheduledMessage, useApp } from "./app-store";
+import { resetAppPersistenceForTest, sendScheduledMessage, useApp, type TabState } from "./app-store";
+import { createChatState } from "./chat/reducer";
+import { registerPlugins } from "./harness";
+import {
+  draftSessionKey,
+  loadWorkspaceState,
+  saveMainDraft,
+  saveSideChatDraft,
+  saveWorkspaceState,
+} from "./persistence";
 import * as scheduleStore from "./scheduled-messages";
 import {
   deleteSchedule,
   installSchedules,
+  isScheduleTargetAvailable,
   loadSchedules,
   openScheduledChat,
+  openScheduledTarget,
   pauseSchedule,
+  resolveScheduleTargetTitle,
   runDueMessages,
   saveSchedule,
+  scheduleTargetForTab,
   useSchedules,
 } from "./scheduled-messages";
 import { useRouter } from "./router/ledger";
+import { Composer, canScheduleInComposer } from "./ui/Composer";
 import { ScheduleEditor, initialScheduleCwd } from "./ui/ScheduleEditor";
 import { readAttachments } from "./schedule-images";
 import { scheduleRuntime } from "./ui/ScheduleRuntimePicker";
@@ -650,6 +673,906 @@ describe("scheduled messages store & lifecycle", () => {
       }
     } finally {
       spy.mockRestore();
+    }
+  });
+});
+
+describe("session-targeted scheduled messages (Composer current chat)", () => {
+  function makeChatTab(overrides: Partial<TabState> = {}): TabState {
+    const base = useApp.getState().welcomeTab;
+    const cwd = overrides.cwd ?? "/path/to/workspace";
+    const harness = overrides.harness ?? "antigravity";
+    return {
+      ...base,
+      id: "tab-existing",
+      cwd,
+      projectName: "workspace",
+      harness,
+      title: "Fix login bug",
+      live: false,
+      draft: "",
+      segments: [],
+      attachments: [],
+      images: [],
+      queuedPrompts: [],
+      injectedPrompts: [],
+      chat: createChatState({ cwd, harness }),
+      ...overrides,
+    };
+  }
+
+  it("saves without sending immediately, delivers into the original live chat continuing context, preserves drafts and active workspace, and jumps back to it", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const starts = vi.spyOn(mockBridge, "acpStart");
+    const prompts = vi.spyOn(mockBridge, "acpPrompt");
+    const dispose = installSchedules();
+    try {
+      const existingId = "tab-live-agy";
+      const otherId = "tab-other-workspace";
+      const cwd = "/path/to/workspace";
+
+      // Start a real live Antigravity conversation with one prior completed turn.
+      await mockBridge.acpStart({
+        tabId: existingId,
+        harness: "antigravity",
+        cwd,
+        resumeSessionId: "agy-existing-1",
+        initialConfig: [],
+      });
+      const existingTab = makeChatTab({
+        id: existingId,
+        cwd,
+        harness: "antigravity",
+        title: "Refactor auth",
+        live: true,
+        draft: "Unsent draft inside target chat",
+        task: { started: Date.now() - 10_000, finished: Date.now() - 5_000 },
+        chat: {
+          ...createChatState({ cwd, harness: "antigravity", sessionId: "agy-existing-1" }),
+          items: [
+            { kind: "user", id: "u1", text: "First turn", images: [], timestamp: 1 },
+            { kind: "assistant", id: "a1", messageId: "m1", streamed: false, blocks: [{ kind: "text", text: "First reply" }] },
+          ],
+        },
+      });
+      const otherTab = makeChatTab({
+        id: otherId,
+        cwd: "/path/to/another-project",
+        projectName: "another-project",
+        harness: "claude",
+        title: "Other work",
+        draft: "Foreground draft in another workspace",
+      });
+      useApp.setState({
+        tabs: { [existingId]: existingTab, [otherId]: otherTab },
+        activeTabId: otherId,
+      });
+
+      starts.mockClear();
+      prompts.mockClear();
+
+      const now = Date.now();
+      const dueAtMs = now + 120_000;
+      const target = scheduleTargetForTab(existingTab);
+      expect(target).toEqual({
+        kind: "session",
+        tabId: existingId,
+        sessionId: "agy-existing-1",
+        title: "Refactor auth",
+      });
+
+      const saved = await saveSchedule(
+        makeInput({
+          title: "Follow up auth tests",
+          message: "Run the auth regression suite now.",
+          cwd,
+          runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+          rule: { frequency: "once", at: dueAtMs },
+          target,
+        }),
+        undefined,
+        now,
+      );
+      expect(saved).toBe(true);
+
+      // Saving must NOT send immediately or create any new tab.
+      expect(starts).not.toHaveBeenCalled();
+      expect(prompts).not.toHaveBeenCalled();
+      expect(Object.keys(useApp.getState().tabs).sort()).toEqual([existingId, otherId].sort());
+
+      // Firing when due sends directly into the original live chat, without starting a new session.
+      runDueMessages(dueAtMs);
+      const run = () => useSchedules.getState().plans[0].runs[0];
+      expect(run()?.status).toBe("running");
+      expect(run()?.tabId).toBe(existingId);
+
+      await waitFor(() => run()?.status === "completed");
+      expect(starts).not.toHaveBeenCalled();
+      expect(prompts).toHaveBeenCalledExactlyOnceWith(existingId, "Run the auth regression suite now.", []);
+      expect(Object.keys(useApp.getState().tabs).sort()).toEqual([existingId, otherId].sort());
+
+      // Prior context is preserved and new turn is appended in the same chat.
+      const updatedTarget = useApp.getState().tabs[existingId];
+      expect(updatedTarget.chat.items.some((item) => item.kind === "user" && item.text === "First turn")).toBe(true);
+      expect(updatedTarget.chat.items.some((item) => item.kind === "user" && item.text === "Run the auth regression suite now.")).toBe(true);
+      // Both target draft and foreground workspace/tab remain completely untouched.
+      expect(updatedTarget.draft).toBe("Unsent draft inside target chat");
+      expect(useApp.getState().activeTabId).toBe(otherId);
+      expect(useApp.getState().tabs[otherId].draft).toBe("Foreground draft in another workspace");
+      expect(run().sessionId).toBe("agy-existing-1");
+
+      // History jump navigates back to the original chat.
+      await openScheduledChat(run());
+      expect(useApp.getState().activeTabId).toBe(existingId);
+
+      await useApp.getState().stopProcess(existingId);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("waits while the target session is busy (running, pending approval, or queued) and fires once idle even at maxLiveProcesses=1", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const prompts = vi.spyOn(mockBridge, "acpPrompt");
+    const dispose = installSchedules();
+    try {
+      const tabId = "tab-busy-session";
+      const cwd = "/path/to/workspace";
+      await mockBridge.acpStart({
+        tabId,
+        harness: "antigravity",
+        cwd,
+        resumeSessionId: "agy-busy-1",
+        initialConfig: [],
+      });
+      const busyTab = makeChatTab({
+        id: tabId,
+        cwd,
+        harness: "antigravity",
+        live: true,
+        chat: {
+          ...createChatState({ cwd, harness: "antigravity", sessionId: "agy-busy-1" }),
+          status: "running",
+        },
+      });
+      useApp.setState((s) => ({
+        settings: { ...s.settings, maxLiveProcesses: 1 },
+        tabs: { [tabId]: busyTab },
+        activeTabId: tabId,
+      }));
+
+      const now = Date.now();
+      expect(
+        await saveSchedule(
+          makeInput({
+            cwd,
+            message: "Continue after current turn",
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: now + 60_000 },
+            target: scheduleTargetForTab(busyTab),
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+      // Make plan immediately due.
+      useSchedules.setState((s) => ({
+        plans: s.plans.map((p) => ({ ...p, cursor: now - 60_000, rule: { frequency: "once", at: now - 1_000 } })),
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Still waiting while running.
+      expect(useSchedules.getState().plans[0].runs).toHaveLength(0);
+      expect(prompts).not.toHaveBeenCalled();
+
+      // Transition to idle with a pending permission prompt — must still wait.
+      useApp.setState((s) => ({
+        tabs: {
+          [tabId]: {
+            ...s.tabs[tabId],
+            chat: {
+              ...s.tabs[tabId].chat,
+              status: "idle",
+              pending: [{ kind: "permission", requestId: "req-1", toolName: "Bash", input: {}, toolUseId: "tu-1", description: null }],
+            },
+          },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(useSchedules.getState().plans[0].runs).toHaveLength(0);
+
+      // Clear pending but leave a queued prompt — must still wait.
+      useApp.setState((s) => ({
+        tabs: {
+          [tabId]: {
+            ...s.tabs[tabId],
+            queuedPrompts: ["User queued follow-up"],
+            chat: { ...s.tabs[tabId].chat, pending: [] },
+          },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(useSchedules.getState().plans[0].runs).toHaveLength(0);
+
+      // Once queue drains and tab is idle, schedule wakes up and delivers on the already-live tab even with maxLiveProcesses=1.
+      useApp.setState((s) => ({
+        tabs: { [tabId]: { ...s.tabs[tabId], queuedPrompts: [] } },
+      }));
+      await waitFor(() => useSchedules.getState().plans[0].runs[0]?.status === "completed");
+      expect(prompts).toHaveBeenCalledExactlyOnceWith(tabId, "Continue after current turn", []);
+      expect(Object.keys(useApp.getState().tabs)).toEqual([tabId]);
+      await useApp.getState().stopProcess(tabId);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("disallows scheduling in newly opened blank chats without sessionId, and tracks reopened tabs and Claude rewinds for established chats", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const dispose = installSchedules();
+    try {
+      const tabId = "tab-fresh-before-id";
+      const cwd = "/path/to/workspace";
+      const freshTab = makeChatTab({
+        id: tabId,
+        cwd,
+        harness: "claude",
+        title: null,
+        live: false,
+        chat: createChatState({ cwd, harness: "claude" }),
+      });
+      useApp.setState({ tabs: { [tabId]: freshTab }, activeTabId: tabId });
+
+      // Neither welcome screen nor a newly opened blank chat exposes Composer scheduling.
+      expect(canScheduleInComposer(useApp.getState().welcomeTab)).toBe(false);
+      expect(canScheduleInComposer(freshTab)).toBe(false);
+      expect(scheduleTargetForTab(useApp.getState().welcomeTab)).toBeUndefined();
+      expect(scheduleTargetForTab(freshTab)).toBeUndefined();
+
+      const now = Date.now();
+      const dueAtMs = now + 60_000;
+      expect(
+        await saveSchedule(
+          makeInput({
+            cwd,
+            message: "Should reject target without sessionId",
+            runtime: { harness: "claude", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs },
+            target: { kind: "session", tabId } as unknown as ScheduleInput["target"],
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(false);
+      expect(useSchedules.getState().plans).toHaveLength(0);
+
+      // Once the session is established with a persisted sessionId, Composer scheduling is enabled.
+      const establishedTab = makeChatTab({
+        id: tabId,
+        cwd,
+        harness: "claude",
+        title: "Deployment check",
+        live: true,
+        chat: createChatState({ cwd, harness: "claude", sessionId: "claude-sess-1" }),
+      });
+      useApp.setState({ tabs: { [tabId]: establishedTab }, activeTabId: tabId });
+      expect(canScheduleInComposer(establishedTab)).toBe(true);
+      expect(
+        await saveSchedule(
+          makeInput({
+            cwd,
+            message: "Check deployment after first turn",
+            runtime: { harness: "claude", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs },
+            target: scheduleTargetForTab(establishedTab),
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+      expect(useSchedules.getState().plans[0].target).toEqual({
+        kind: "session",
+        tabId,
+        sessionId: "claude-sess-1",
+        title: "Deployment check",
+      });
+
+      // Rewinding to an earlier turn updates target.sessionId to the new persisted sessionId.
+      useApp.setState((s) => ({
+        tabs: {
+          ...s.tabs,
+          [tabId]: {
+            ...s.tabs[tabId],
+            chat: { ...s.tabs[tabId].chat, sessionId: "claude-sess-rewound" },
+          },
+        },
+      }));
+      expect(useSchedules.getState().plans[0].target?.sessionId).toBe("claude-sess-rewound");
+
+      // Reopening under a new tabId updates target.tabId.
+      const reopenedId = "tab-reopened-claude";
+      useApp.setState({
+        tabs: {
+          [reopenedId]: makeChatTab({
+            id: reopenedId,
+            cwd,
+            harness: "claude",
+            title: "Deployment check",
+            live: false,
+            chat: createChatState({ cwd, harness: "claude", sessionId: "claude-sess-rewound" }),
+          }),
+        },
+      });
+      expect(useSchedules.getState().plans[0].target?.tabId).toBe(reopenedId);
+
+      // Rewinding all turns back to empty keeps the stored plan valid (retaining sessionId)
+      // and marks the target unavailable instead of binding to the empty tab.
+      useApp.setState((s) => ({
+        tabs: {
+          [reopenedId]: {
+            ...s.tabs[reopenedId],
+            chat: { ...s.tabs[reopenedId].chat, sessionId: undefined, items: [] },
+          },
+        },
+        sessions: [],
+        sessionsLoaded: { ...s.sessionsLoaded, claude: true },
+      }));
+      expect(loadSchedules()).toBe(true);
+      expect(useSchedules.getState().plans[0].target?.sessionId).toBe("claude-sess-rewound");
+      expect(isScheduleTargetAvailable(useSchedules.getState().plans[0])).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("resumes a closed Claude session after reload without disturbing foreground tab and waits for ACP session discovery", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const startSessionSpy = vi.spyOn(mockBridge, "startSession");
+    const loadSessionSpy = vi.spyOn(mockBridge, "loadSession");
+    const acpStartSpy = vi.spyOn(mockBridge, "acpStart");
+    const dispose = installSchedules();
+    try {
+      const now = Date.now();
+      const dueAtMs = now + 60_000;
+      const listed = await mockBridge.listSessions();
+      const mockA = listed.find((s) => s.id === "mock-a")!;
+      const claudeSummary: SessionSummary = { ...mockA, harness: "claude" };
+      const claudeSessionKey = draftSessionKey("claude", claudeSummary.id);
+      resetAppPersistenceForTest();
+      saveMainDraft(claudeSessionKey, {
+        draft: "Saved draft before closing",
+        segments: [{ type: "text", text: "Saved draft before closing" }],
+        attachments: [],
+      });
+      saveSideChatDraft(claudeSessionKey, "side-1", {
+        draft: "Saved side question",
+        quotes: [],
+      });
+      saveWorkspaceState({
+        ...loadWorkspaceState({ now }),
+        sessions: {
+          [claudeSessionKey]: {
+            rightPanelOpen: true,
+            rightPanelWidth: 620,
+            activeWorkbenchTabKey: "files:src/retry.ts",
+            fileTabs: [{ path: "src/retry.ts" }],
+            updatedAtMs: now,
+          },
+        },
+        updatedAtMs: now,
+      }, { now });
+      const fgTab = makeChatTab({ id: "tab-fg", cwd: "/path/to/other", harness: "claude", draft: "Keep me" });
+      useApp.setState((s) => ({
+        tabs: { "tab-fg": fgTab },
+        activeTabId: "tab-fg",
+        rightPanels: {},
+        sideChats: {},
+        workspace: { ...s.workspace, rightPanelWidth: 420 },
+        sessions: [claudeSummary],
+        sessionsLoaded: { ...s.sessionsLoaded, claude: true, antigravity: false },
+      }));
+
+      // 1. Closed Claude session plan restores history & resumes mock-a in the background.
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Continue retry tuning",
+            message: "Summarize the final backoff parameters.",
+            cwd: claudeSummary.cwd,
+            runtime: { harness: "claude", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs },
+            target: { kind: "session", tabId: "tab-closed-claude", sessionId: claudeSummary.id, title: claudeSummary.title },
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+
+      // 2. Closed Antigravity session while discovery is still in flight (sessionsLoaded.antigravity = false).
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Wait for discovery",
+            message: "Resume after startup list loads.",
+            cwd: "/path/to/workspace",
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs },
+            target: { kind: "session", tabId: "tab-closed-agy", sessionId: "agy-discovered-later", title: "Discovered chat" },
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+
+      runDueMessages(dueAtMs);
+
+      const claudePlan = () => useSchedules.getState().plans.find((p) => p.title === "Continue retry tuning")!;
+      const agyPlan = () => useSchedules.getState().plans.find((p) => p.title === "Wait for discovery")!;
+
+      // Antigravity plan stays waiting while sessionsLoaded.antigravity is false (does not falsely fail!).
+      expect(agyPlan().runs).toHaveLength(0);
+      expect(acpStartSpy).not.toHaveBeenCalled();
+
+      // Claude plan loads mock-a history and resumes mock-a.
+      const claudeTabId = claudePlan().runs[0].tabId;
+      await waitFor(() => (useApp.getState().tabs[claudeTabId]?.chat.pending.length ?? 0) > 0);
+      const pending = useApp.getState().tabs[claudeTabId].chat.pending[0];
+      await useApp.getState().respond(pending.requestId, { behavior: "allow" }, false, claudeTabId);
+      await waitFor(() => claudePlan().runs[0]?.status === "completed");
+
+      expect(loadSessionSpy).toHaveBeenCalledWith(claudeSummary.path);
+      expect(startSessionSpy).toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: "mock-a" }));
+      expect(claudePlan().runs[0].sessionId).toBe("mock-a");
+      expect(useApp.getState().tabs[claudeTabId].chat.items.some((i) => i.kind === "user" && i.text === "优化轮询的重试间隔")).toBe(true);
+      expect(useApp.getState().tabs[claudeTabId].draft).toBe("Saved draft before closing");
+      expect(useApp.getState().sideChats[claudeTabId]?.threads[0]?.draft).toBe("Saved side question");
+      expect(useApp.getState().rightPanels[claudeTabId]?.tabs.some((rt) => rt.kind === "files" && rt.fileTabs?.some((f) => f.path === "src/retry.ts"))).toBe(true);
+      expect(useApp.getState().activeTabId).toBe("tab-fg");
+      expect(useApp.getState().tabs["tab-fg"].draft).toBe("Keep me");
+      expect(useApp.getState().workspace.rightPanelWidth).toBe(420);
+
+      // Now ACP discovery finishes and exposes agy-discovered-later -> waiting plan fires and resumes it.
+      useApp.setState((s) => ({
+        sessions: [
+          ...s.sessions,
+          {
+            id: "agy-discovered-later",
+            path: "",
+            cwd: "/path/to/workspace",
+            projectName: "workspace",
+            title: "Discovered chat",
+            modifiedAtMs: now,
+            harness: "antigravity",
+          },
+        ],
+        sessionsLoaded: { ...s.sessionsLoaded, antigravity: true },
+      }));
+      // Ensure the due time is <= Date.now() for the live wakeup check.
+      useSchedules.setState((s) => ({
+        plans: s.plans.map((p) =>
+          p.title === "Wait for discovery" ? { ...p, cursor: now - 60_000, rule: { frequency: "once", at: now - 1_000 } } : p,
+        ),
+      }));
+      await waitFor(() => agyPlan().runs[0]?.status === "completed");
+      expect(acpStartSpy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ resumeSessionId: "agy-discovered-later" }));
+
+      await useApp.getState().stopProcess(claudeTabId);
+      await useApp.getState().stopProcess(agyPlan().runs[0].tabId);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("fails explicitly and never silently falls back to a new chat when target is closed without sessionId, deleted, or lacks session.resume", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const acpStartSpy = vi.spyOn(mockBridge, "acpStart");
+    const startSessionSpy = vi.spyOn(mockBridge, "startSession");
+    const refreshSpy = vi.spyOn(useApp.getState(), "refreshSessions").mockResolvedValue();
+    const dispose = installSchedules();
+    const noResumePlugin: PluginInfo = {
+      id: "plugin.no-resume",
+      name: "OneShot Plugin",
+      version: "1.0.0",
+      apiVersion: "1",
+      source: "local",
+      root: "/path/to/plugin",
+      enabled: true,
+      status: "ready",
+      message: "",
+      capabilities: ["chat.files"],
+      settings: [],
+      values: {},
+    };
+    registerPlugins([noResumePlugin]);
+    try {
+      const now = Date.now();
+      const dueAtMs = now + 60_000;
+      useApp.setState((s) => ({
+        tabs: {
+          "tab-no-resume": makeChatTab({
+            id: "tab-no-resume",
+            cwd: "/path/to/workspace",
+            harness: "plugin.no-resume",
+            live: false,
+            chat: createChatState({ cwd: "/path/to/workspace", harness: "plugin.no-resume", sessionId: "plugin.no-resume:s1" }),
+          }),
+        },
+        sessions: [],
+        sessionsLoaded: { ...s.sessionsLoaded, claude: true, antigravity: true },
+        plugins: [noResumePlugin],
+        pluginsLoaded: true,
+      }));
+
+      // 1. Target without sessionId is explicitly rejected at save time.
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Missing unsaved tab",
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs },
+            target: { kind: "session", tabId: "tab-vanished", title: "Vanished" } as unknown as ScheduleInput["target"],
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(false);
+
+      // 2. Deleted session with sessionId.
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Deleted session",
+            runtime: { harness: "claude", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs + 1_000 },
+            target: { kind: "session", tabId: "tab-deleted", sessionId: "sess-deleted", title: "Deleted" },
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+
+      // 3. Stopped plugin tab lacking session.resume capability.
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Non-resumable plugin",
+            runtime: { harness: "plugin.no-resume", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs + 2_000 },
+            target: { kind: "session", tabId: "tab-no-resume", sessionId: "plugin.no-resume:s1", title: "Plugin chat" },
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+
+      runDueMessages(dueAtMs + 5_000);
+      await waitFor(() =>
+        useSchedules.getState().plans.every((p) => p.runs[0]?.status === "failed"),
+      );
+
+      const byTitle = (t: string) => useSchedules.getState().plans.find((p) => p.title === t)!;
+      expect(byTitle("Deleted session").runs[0].error).toContain("找不到原会话");
+      expect(byTitle("Non-resumable plugin").runs[0].error).toContain("不支持恢复会话");
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(acpStartSpy).not.toHaveBeenCalled();
+      expect(startSessionSpy).not.toHaveBeenCalled();
+      expect(Object.keys(useApp.getState().tabs)).toEqual(["tab-no-resume"]);
+    } finally {
+      registerPlugins([]);
+      dispose();
+    }
+  });
+
+  it("serializes consecutive schedules and recurring runs on the same session, supports attachments, and rejects unsupported live images", async () => {
+    const images = mockScheduleImages();
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const prompts = vi.spyOn(mockBridge, "acpPrompt");
+    const dispose = installSchedules();
+    try {
+      const tabId = "tab-serial-agy";
+      const cwd = "/path/to/workspace";
+      await mockBridge.acpStart({
+        tabId,
+        harness: "antigravity",
+        cwd,
+        resumeSessionId: "agy-serial-1",
+        initialConfig: [],
+      });
+      const sharedTab = makeChatTab({
+        id: tabId,
+        cwd,
+        harness: "antigravity",
+        title: "Shared thread",
+        live: true,
+        chat: createChatState({ cwd, harness: "antigravity", sessionId: "agy-serial-1" }),
+      });
+      useApp.setState({ tabs: { [tabId]: sharedTab }, activeTabId: tabId });
+
+      // Live ACP tab reporting supportsImages: false rejects image schedules at save time.
+      useApp.setState((s) => ({
+        tabs: {
+          [tabId]: {
+            ...s.tabs[tabId],
+            chat: { ...s.tabs[tabId].chat, acp: { commands: [], configOptions: [], supportsImages: false } },
+          },
+        },
+      }));
+      const clipImage = { id: "clip", name: "shot.png", index: 1, kind: "image" as const, mediaType: "image/png", data: "c2hvdA==" };
+      expect(
+        await saveSchedule(
+          makeInput({
+            cwd,
+            message: "Look at image",
+            attachments: [clipImage],
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: Date.now() + 60_000 },
+            target: scheduleTargetForTab(sharedTab),
+          }),
+        ),
+      ).toBe(false);
+      expect(images.size).toBe(0);
+
+      // Re-enable image support and schedule two consecutive messages + a daily recurring message.
+      useApp.setState((s) => ({
+        tabs: {
+          [tabId]: {
+            ...s.tabs[tabId],
+            chat: { ...s.tabs[tabId].chat, acp: { commands: [], configOptions: [], supportsImages: true } },
+          },
+        },
+      }));
+
+      const now = Date.now();
+      const fileAtt = { id: "f1", kind: "doc" as const, name: "plan.md", index: 1, path: cwd + "/plan.md" };
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "First with attachments",
+            message: "Step 1",
+            cwd,
+            attachments: [clipImage, fileAtt],
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: now + 60_000 },
+            target: scheduleTargetForTab(sharedTab),
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Second follow-up",
+            message: "Step 2",
+            cwd,
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: now + 120_000 },
+            target: scheduleTargetForTab(sharedTab),
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+
+      // Make both due now; First runs first while Second waits, then Second runs automatically once First completes.
+      useSchedules.setState((s) => ({
+        plans: s.plans.map((p) =>
+          p.title === "First with attachments"
+            ? { ...p, cursor: now - 120_000, rule: { frequency: "once", at: now - 2_000 } }
+            : { ...p, cursor: now - 120_000, rule: { frequency: "once", at: now - 1_000 } },
+        ),
+      }));
+
+      await waitFor(() =>
+        useSchedules.getState().plans.every((p) => p.runs[0]?.status === "completed"),
+      );
+      expect(prompts.mock.calls.map(([id, text]) => [id, text])).toEqual([
+        [tabId, "@plan.md\n\nStep 1"],
+        [tabId, "Step 2"],
+      ]);
+      expect(prompts.mock.calls[0][2]).toEqual([expect.objectContaining({ mediaType: "image/png", data: "c2hvdA==" })]);
+      expect(Object.keys(useApp.getState().tabs)).toEqual([tabId]);
+
+      // Recurring daily schedule runs twice in the same tab with distinct run IDs and does not prematurely complete on stale finished timestamp.
+      const futureBase = new Date(now + 3 * 86_400_000);
+      const day1 = new Date(futureBase.getFullYear(), futureBase.getMonth(), futureBase.getDate(), 9, 0).getTime();
+      const day2 = new Date(futureBase.getFullYear(), futureBase.getMonth(), futureBase.getDate() + 1, 9, 0).getTime();
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Daily in thread",
+            message: "Daily status check",
+            cwd,
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "daily", time: "09:00" },
+            target: scheduleTargetForTab(useApp.getState().tabs[tabId]),
+          }),
+          undefined,
+          day1 - 60_000,
+        ),
+      ).toBe(true);
+      const daily = () => useSchedules.getState().plans.find((p) => p.title === "Daily in thread")!;
+
+      runDueMessages(day1);
+      await waitFor(() => daily().runs.length === 1 && daily().runs[0].status === "completed");
+      runDueMessages(day2);
+      await waitFor(() => daily().runs.length === 2 && daily().runs[0].status === "completed");
+
+      expect(daily().runs[0].id).toBeTruthy();
+      expect(daily().runs[1].id).toBeTruthy();
+      expect(daily().runs[0].id).not.toBe(daily().runs[1].id);
+      expect(daily().runs[0].tabId).toBe(tabId);
+      expect(daily().runs[1].tabId).toBe(tabId);
+      expect(Object.keys(useApp.getState().tabs)).toEqual([tabId]);
+
+      await useApp.getState().stopProcess(tabId);
+    } finally {
+      dispose();
+      vi.stubGlobal("indexedDB", undefined);
+    }
+  });
+
+  it("renders session-targeted ScheduleEditor, SchedulesPage rows, and Composer menu consistently without breaking new-chat UI", async () => {
+    const tabId = "tab-ui-session";
+    const cwd = "/path/to/workspace";
+    const chatTab = makeChatTab({
+      id: tabId,
+      cwd,
+      harness: "antigravity",
+      title: "API migration",
+      live: true,
+      acpSkipPermissions: true,
+      acpConfig: { mode: "plan", model: "gemini-carbon" },
+      chat: {
+        ...createChatState({ cwd, harness: "antigravity", sessionId: "agy-ui-1" }),
+        acp: {
+          commands: [],
+          supportsImages: true,
+          configOptions: [
+            { id: "mode", name: "Mode", currentValue: "default", options: [{ value: "default", name: "Default" }] },
+            { id: "model", name: "Model", currentValue: "gemini-carbon", options: [{ value: "gemini-carbon", name: "Carbon" }] },
+          ],
+        },
+      },
+    });
+    useApp.setState({ tabs: { [tabId]: chatTab }, activeTabId: tabId });
+
+    const target = scheduleTargetForTab(chatTab)!;
+    const sessionPlan: ScheduledMessage = {
+      ...makeInput({
+        title: "Follow up migration",
+        cwd,
+        runtime: scheduleRuntime("antigravity", cwd, chatTab),
+        rule: { frequency: "daily", time: "10:00" },
+        target,
+      }),
+      id: "plan-session-ui",
+      antigravityAutoSend: true,
+      status: "active",
+      cursor: new Date(2026, 6, 1, 8, 0).getTime(),
+      runs: [
+        { id: "r2", at: new Date(2026, 6, 2, 10, 0).getTime(), tabId, cwd, harness: "antigravity", sessionId: "agy-ui-1", status: "completed" },
+        { id: "r1", at: new Date(2026, 6, 1, 10, 0).getTime(), tabId, cwd, harness: "antigravity", sessionId: "agy-ui-1", status: "completed" },
+      ],
+    };
+
+    expect(scheduleTargetForTab(useApp.getState().welcomeTab)).toBeUndefined();
+    const spy = vi.spyOn(scheduleStore, "useSchedules").mockImplementation(((selector?: (state: ReturnType<typeof useSchedules.getState>) => unknown) => {
+      const snapshot = { plans: [sessionPlan], ready: true, storageError: false };
+      return selector ? selector(snapshot) : snapshot;
+    }) as typeof useSchedules);
+    try {
+      const editorHtml = renderToStaticMarkup(createElement(ScheduleEditor, { source: chatTab, target, close: () => {} }));
+      expect(editorHtml).toContain("定时发送到当前会话");
+      expect(editorHtml).toContain("目标会话");
+      expect(editorHtml).toContain("API migration");
+      expect(editorHtml).toContain("沿用当前会话设置");
+      expect(editorHtml).toContain("全放行");
+      expect(editorHtml).toContain("我允许此消息每次运行时使用完全访问权限");
+      expect(editorHtml).toContain("自动发送到此 Antigravity 会话");
+      expect(editorHtml).not.toContain('id="schedule-workspace"');
+
+      // Missing target warns cleanly when editing.
+      useApp.setState({ tabs: {}, sessions: [], sessionsLoaded: { antigravity: true } });
+      const missingHtml = renderToStaticMarkup(createElement(ScheduleEditor, { plan: sessionPlan, close: () => {} }));
+      expect(missingHtml).toContain("暂时找不到原会话，可能已被移除");
+
+      // SchedulesPage shows original chat label, borderless open action, and accurate description.
+      useApp.setState({ tabs: { [tabId]: chatTab }, activeTabId: tabId });
+      const pageHtml = renderToStaticMarkup(createElement(SchedulesPage));
+      expect(pageHtml).toContain("原会话：API migration");
+      expect(pageHtml).toContain("打开原会话");
+      expect(pageHtml).toContain("从此处新建会发送到新会话，从聊天创建会发送到原会话");
+
+      // Opening target from SchedulesPage selects the live chat tab.
+      useApp.setState({ activeTabId: null });
+      await openScheduledTarget(sessionPlan);
+      expect(useApp.getState().activeTabId).toBe(tabId);
+
+      // Fresh blank chat tab omits Composer schedule option and keeps runtime switcher unlocked.
+      const freshBlank = makeChatTab({ id: "tab-fresh-ui", title: null, live: false, chat: createChatState({ cwd, harness: "antigravity" }) });
+      expect(canScheduleInComposer(useApp.getState().welcomeTab)).toBe(false);
+      expect(canScheduleInComposer(freshBlank)).toBe(false);
+      expect(canScheduleInComposer(chatTab)).toBe(true);
+      expect(scheduleTargetForTab(freshBlank)).toBeUndefined();
+      const unnamedEstablished = makeChatTab({
+        id: "tab-unnamed-established",
+        title: null,
+        live: true,
+        chat: createChatState({ cwd, harness: "antigravity", sessionId: "agy-unnamed-1" }),
+      });
+      expect(scheduleTargetForTab(unnamedEstablished)).toEqual({
+        kind: "session",
+        tabId: "tab-unnamed-established",
+        sessionId: "agy-unnamed-1",
+      });
+      expect(
+        resolveScheduleTargetTitle({
+          cwd,
+          runtime: sessionPlan.runtime,
+          target: { kind: "session", tabId: "tab-unnamed-established", sessionId: "agy-unnamed-1" },
+        }, { tabs: { "tab-unnamed-established": unnamedEstablished }, sessions: [], workspace: useApp.getState().workspace }),
+      ).toBe("当前会话");
+      const composerHtml = renderToStaticMarkup(createElement(Composer, { tab: freshBlank, visible: false }));
+      expect(composerHtml).toContain("Antigravity");
+      expect(composerHtml).not.toContain("当前会话已有定时消息");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("marks a scheduled run interrupted instead of stuck running when send is cancelled cleanly before prompt dispatch", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const dispose = installSchedules();
+    try {
+      const tabId = "tab-cancel-start";
+      const cwd = "/path/to/workspace";
+      const targetTab = makeChatTab({
+        id: tabId,
+        cwd,
+        harness: "antigravity",
+        title: "Cancel check",
+        live: false,
+        chat: createChatState({ cwd, harness: "antigravity", sessionId: "agy-cancel-1" }),
+      });
+      useApp.setState({ tabs: { [tabId]: targetTab }, activeTabId: tabId });
+
+      // Simulate user interrupting right as process startup finishes cleanly.
+      vi.spyOn(mockBridge, "acpStart").mockImplementationOnce(async (args) => {
+        useApp.setState((s) => ({
+          tabs: {
+            ...s.tabs,
+            [args.tabId]: {
+              ...s.tabs[args.tabId],
+              chat: { ...s.tabs[args.tabId].chat, interruptRequested: true, status: "idle" },
+            },
+          },
+        }));
+      });
+
+      const now = Date.now();
+      const dueAtMs = now + 60_000;
+      expect(
+        await saveSchedule(
+          makeInput({
+            title: "Cancelled start",
+            message: "Ping once started.",
+            cwd,
+            runtime: { harness: "antigravity", mode: "default", model: null, effort: null, acpConfig: {} },
+            rule: { frequency: "once", at: dueAtMs },
+            target: scheduleTargetForTab(targetTab),
+          }),
+          undefined,
+          now,
+        ),
+      ).toBe(true);
+
+      runDueMessages(dueAtMs);
+      const plan = () => useSchedules.getState().plans.find((p) => p.title === "Cancelled start")!;
+      await waitFor(() => plan().runs[0]?.status === "interrupted");
+      expect(plan().runs[0].status).toBe("interrupted");
+    } finally {
+      dispose();
     }
   });
 });

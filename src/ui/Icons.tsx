@@ -1,6 +1,6 @@
 import { useId, type ReactNode } from "react";
 
-import type { HarnessId } from "../harness";
+import type { BuiltinHarnessId, HarnessId } from "../harness";
 
 export interface IconProps {
   className?: string;
@@ -93,22 +93,33 @@ const ANTIGRAVITY_ARCH_PATH =
   "C 5.1 16.5 6.1 14.6 7.0 12.1 " +
   "C 8.4 8.1 9.7 4.5 12 4.5 Z";
 
+export const CODEX_PROMPT_PATH = "m8.5 10 3 3-3 3m5 0h3";
+export const harnessPaths: Record<BuiltinHarnessId | "plugin", string> = {
+  claude: CLAUDE_STARBURST_PATH,
+  antigravity: ANTIGRAVITY_ARCH_PATH,
+  codex: "M6.5 19.5a5 5 0 0 1-1.7-9.7A7.4 7.4 0 0 1 19 8.6a5.6 5.6 0 0 1-1 10.9Z",
+  pi: "M3 9q1-3 4-3h14M9 6q0 10-3 14M16 6v11q0 4 5 1",
+  kimi: "M5 4v16M6 14l10-10M10 10l9 10",
+  opencode: "M8 7h8v10H8zM8 13h8",
+  plugin: "M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v3",
+};
+
 export function HarnessIcon({ id, ...props }: IconProps & { id: HarnessId }) {
   switch (id) {
-    case "pi": return <Svg {...props}><path d="M3 9q1-3 4-3h14M9 6q0 10-3 14M16 6v11q0 4 5 1" /></Svg>;
-    case "kimi": return <Svg {...props}><path strokeWidth="2.6" d="M5 4v16M6 14l10-10M10 10l9 10" /><circle cx="19" cy="5" r="1.7" stroke="none" fill="currentColor" /></Svg>;
-    case "opencode": return <Svg {...props}><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 7h8v10H8zM8 13h8" /></Svg>;
+    case "pi": return <Svg {...props}><path d={harnessPaths.pi} /></Svg>;
+    case "kimi": return <Svg {...props}><path strokeWidth="2.6" d={harnessPaths.kimi} /><circle cx="19" cy="5" r="1.7" stroke="none" fill="currentColor" /></Svg>;
+    case "opencode": return <Svg {...props}><rect x="4" y="3" width="16" height="18" rx="2" /><path d={harnessPaths.opencode} /></Svg>;
     case "codex": return <IconHarnessCodex {...props} />;
     case "antigravity": return <IconHarnessAntigravity {...props} />;
     case "claude": return <IconHarnessClaude {...props} />;
-    default: return <Svg {...props}><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v3" /></Svg>;
+    default: return <Svg {...props}><path d={harnessPaths.plugin} /></Svg>;
   }
 }
 
 export function IconHarnessCodex(props: IconProps) {
   return <Svg {...props}>
-    <path d="M6.5 19.5a5 5 0 0 1-1.7-9.7A7.4 7.4 0 0 1 19 8.6a5.6 5.6 0 0 1-1 10.9Z" />
-    <path d="m8.5 10 3 3-3 3m5 0h3" />
+    <path d={harnessPaths.codex} />
+    <path d={CODEX_PROMPT_PATH} />
   </Svg>;
 }
 
@@ -631,6 +642,15 @@ export function IconBarChart(props: IconProps) {
       <path d="M19.5 19V8" />
     </Svg>
   );
+}
+
+export function IconGrid(props: IconProps) {
+  return <Svg {...props}>
+    <rect x="3.5" y="3.5" width="7" height="7" rx="1.5" />
+    <rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
+    <rect x="3.5" y="13.5" width="7" height="7" rx="1.5" />
+    <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
+  </Svg>;
 }
 
 export function IconList(props: IconProps) {

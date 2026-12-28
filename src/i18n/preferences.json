@@ -149,7 +149,7 @@
   "配置运行环境、改动审查视图与快捷键": ["Configure runtimes, review display, and shortcuts","実行環境、変更レビュー表示、ショートカットを設定","실행 환경, 변경 검토 화면 및 단축키 설정"],
   "管理 Router 工作区、会话上限与 macOS 提醒": ["Manage Router workspace, session limits, and macOS notifications","Routerワークスペース、セッション上限、macOS通知を管理","Router 작업 공간, 세션 한도 및 macOS 알림 관리"],
   "外观": ["Appearance","外観","모양"],
-  "设置主题、字体和输入框天气，更改立即生效": ["Set theme, fonts, and composer weather; changes apply immediately","テーマ、フォント、入力欄の天気を設定します。変更はすぐに反映されます","테마, 글꼴 및 입력창 날씨를 설정합니다. 변경 사항은 즉시 적용됩니다"],
+  "设置主题、侧边栏布局、字体和输入框天气，更改立即生效": ["Adjust the theme, sidebar layout, fonts, and composer weather. Changes apply immediately.","テーマ、サイドバーのレイアウト、フォント、入力欄の天気を設定します。変更はすぐに反映されます","테마, 사이드바 레이아웃, 글꼴 및 입력창 날씨를 설정합니다. 변경 사항은 즉시 적용됩니다"],
   "实验性功能": ["Experimental features","実験的機能","실험적 기능"],
   "体验开发中的功能，使用方式可能随版本调整": ["Try features in development; behavior may change between releases","開発中の機能を試せます。使い方はバージョンにより変わる場合があります","개발 중인 기능을 사용해 볼 수 있습니다. 사용 방식은 버전에 따라 변경될 수 있습니다"],
   "按运行环境安装内置技能，安装后在 Helm 和终端中均可使用": ["Install built-in skills per runtime for use in Helm and the terminal","実行環境ごとに組み込みスキルをインストールします。Helmとターミナルの両方で使えます","실행 환경별로 내장 스킬을 설치합니다. 설치 후 Helm과 터미널에서 모두 사용할 수 있습니다"],

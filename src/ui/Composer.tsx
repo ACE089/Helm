@@ -1,6 +1,7 @@
 import { AcpOptionPill } from "./AcpOptionPill";
 import { ScheduleEditor } from "./ScheduleEditor";
-import { supportsScheduling } from "../schedule";
+import { supportsScheduling, type ScheduleTarget } from "../schedule";
+import { scheduleTargetForTab } from "../scheduled-messages";
 import {
   useCallback,
   useEffect,
@@ -20,7 +21,7 @@ import {
   type UiMode,
 } from "../bridge";
 import { msg, useUiLanguage } from "../locale";
-import { rejectsImages, acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, type TabState } from "../app-store";
+import { rejectsImages, acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, WELCOME_TAB_ID, type TabState } from "../app-store";
 import { registerPendingFlush } from "../persistence";
 import {
   ACP_TURBO_MODE,
@@ -993,6 +994,17 @@ function QueuedPromptsDock({
   );
 }
 
+export function canScheduleInComposer(
+  tab: Pick<TabState, "id" | "harness" | "chat">,
+): boolean {
+  return (
+    Boolean(tab.id) &&
+    tab.id !== WELCOME_TAB_ID &&
+    Boolean(tab.chat.sessionId) &&
+    supportsScheduling(tab.harness)
+  );
+}
+
 export function Composer({
   tab,
   draggingOver = false,
@@ -1086,7 +1098,7 @@ export function Composer({
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const [plusOpen, setPlusOpen] = useState(false);
-  const [scheduledDraft, setScheduledDraft] = useState<TabState | null>(null);
+  const [scheduledDraft, setScheduledDraft] = useState<{ source: TabState; target: ScheduleTarget } | null>(null);
   const [plusView, setPlusView] = useState<"root" | "context" | "skills" | "plugins">("root");
   const [plusActiveIndex, setPlusActiveIndex] = useState(0);
   const [contextQuery, setContextQuery] = useState("");
@@ -1142,6 +1154,7 @@ export function Composer({
   const model = models.find((item) => item.value === activeModelValue) ?? models[0];
   const effortLevels = model?.supportedEffortLevels ?? [];
   const acpTab = isAcp(tab.harness);
+  const canScheduleCurrentSession = canScheduleInComposer(tab);
   const allowSide = hasCapability(tab.harness, "chat.side");
   const allowFiles = hasCapability(tab.harness, "chat.files");
   const allowImages = !rejectsImages(tab);
@@ -3924,20 +3937,22 @@ export function Composer({
       });
     }
 
-    if (supportsScheduling(tab.harness)) {
+    if (canScheduleCurrentSession) {
       actions.push({
         id: "schedule",
         tint: MENTION_DECK_TINTS.context,
         icon: <IconClock size={15} />,
         title: msg("定时发送"),
-        subtitle: msg("在新会话中按时发送这条消息"),
+        subtitle: msg("在当前会话中按时发送这条消息"),
         trailing: "return",
         onSelect: () => {
           flushPendingStoreSync();
           setPlusOpen(false);
           const state = useApp.getState();
-          const source = state.tabs[tab.id] ?? state.welcomeTab;
-          setScheduledDraft(source);
+          const source = state.tabs[tab.id];
+          const target = source ? scheduleTargetForTab(source, state) : undefined;
+          if (!source || !target) return;
+          setScheduledDraft({ source, target });
         },
       });
     }
@@ -3963,6 +3978,7 @@ export function Composer({
     allowUploads,
     allowSide,
     acpTab,
+    canScheduleCurrentSession,
     extensions,
     plugins.length,
     tab,
@@ -4984,18 +5000,21 @@ export function Composer({
       </div>
 
       {scheduledDraft && (
-        <ScheduleEditor source={scheduledDraft} close={() => setScheduledDraft(null)}
-          seed={scheduleSeed(scheduledDraft)}
+        <ScheduleEditor
+          source={scheduledDraft.source}
+          target={scheduledDraft.target}
+          close={() => setScheduledDraft(null)}
+          seed={scheduleSeed(scheduledDraft.source)}
           onSaved={() => {
             const state = useApp.getState();
-            const current = state.tabs[scheduledDraft.id] ?? state.welcomeTab;
-            if (current.id === scheduledDraft.id && current.segments === scheduledDraft.segments &&
-                current.attachments === scheduledDraft.attachments && current.images === scheduledDraft.images &&
-                current.draft === scheduledDraft.draft) {
+            const current = state.tabs[scheduledDraft.source.id];
+            if (current && current.segments === scheduledDraft.source.segments &&
+                current.attachments === scheduledDraft.source.attachments && current.images === scheduledDraft.source.images &&
+                current.draft === scheduledDraft.source.draft) {
               mainComposerUndoRegistry.delete(current.id);
               state.applyComposerUndoSnapshot(current.id, [], []);
             }
-            showToast(msg("已添加到定时消息"));
+            showToast(msg("已添加到定时消息，将按时发送到当前会话"));
           }} />
       )}
 

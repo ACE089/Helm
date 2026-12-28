@@ -1,0 +1,77 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { BUILTINS } from "../harness";
+import { harnessPaths } from "./Icons";
+import { SidebarStatus } from "./SidebarStatus";
+import { makeCloud, paintParticles, particlePhase, SUCCESS_MS, UNREAD_MS } from "./sidebar-particles";
+import { avatarImage, firstCharacter, projectInitial } from "./project-avatar";
+
+describe("sidebar particles", () => {
+  it("rotates between short holds of the runtime symbol, with the same shape at the loop boundary", () => {
+    expect(particlePhase("running", 0, false).mark).toBe(1);
+    expect(particlePhase("running", 1800, false).mark).toBe(0);
+    expect(particlePhase("running", 7600, false).mark).toBe(0);
+    expect(particlePhase("running", 7900, false).mark).toBeGreaterThan(0);
+    expect(particlePhase("running", 8200, false).mark).toBe(1);
+  });
+
+  it("uses distinct runtime outlines and a bounded, evenly distributed monochrome cloud", () => {
+    const outlines = BUILTINS.map(({ id }) => harnessPaths[id]);
+    expect(new Set([...outlines, harnessPaths.plugin]).size).toBe(BUILTINS.length + 1);
+    const points = Array.from({ length: 225 }, (_, i) => ({ x: i % 15 - 7, y: Math.floor(i / 15) - 7 }));
+    const cloud = makeCloud(points);
+    expect(cloud).toHaveLength(48);
+    expect(new Set(cloud.map(p => p.mark)).size).toBe(48);
+    for (const time of [0, 920, 2700]) {
+      const arc = vi.fn();
+      const ctx = { clearRect() {}, beginPath() {}, arc, fill() {} } as unknown as CanvasRenderingContext2D;
+      paintParticles(ctx, cloud, "running", time, time, false);
+      expect(ctx.fillStyle).toBe("#000");
+      expect(arc).toHaveBeenCalledTimes(48);
+      for (const [x, y, radius] of arc.mock.calls) {
+        expect(radius).toBeGreaterThan(0.35);
+        expect(radius).toBeLessThan(0.6);
+        expect(Math.max(Math.abs(x), Math.abs(y)) + radius).toBeLessThanOrEqual(8);
+      }
+    }
+  });
+
+  it("settles into a check, then fades for a seen reply or rests as a distinct unread halo", () => {
+    for (const state of ["success", "unread"] as const) {
+      expect(particlePhase(state, 0, false, 3000).check).toBe(0);
+      expect(particlePhase(state, 580, false)).toMatchObject({ check: 1, halo: 0, opacity: 1 });
+    }
+    expect(particlePhase("success", SUCCESS_MS, false).opacity).toBe(0);
+    expect(particlePhase("unread", UNREAD_MS, false)).toMatchObject({ halo: 1, pulse: 0, opacity: 1 });
+    expect(particlePhase("unread", UNREAD_MS + 6000, false)).toEqual(particlePhase("unread", UNREAD_MS, false));
+  });
+
+  it("supports reduced motion and keeps approvals and failures ahead of a previous success", () => {
+    expect(particlePhase("running", 3000, true).mark).toBe(1);
+    expect(particlePhase("success", 1, true).check).toBe(1);
+    expect(particlePhase("unread", 1, true)).toMatchObject({ halo: 1, pulse: 0 });
+    const render = (status: "pending" | "error" | "live" | "unread", finishedAt = Date.now()) =>
+      renderToStaticMarkup(createElement(SidebarStatus, { entry: { status, harness: "codex", finishedAt } }, "12:30"));
+    expect(render("pending")).toContain("等待确认");
+    expect(render("error")).toContain("出错");
+    expect(render("live")).toContain("已完成");
+    expect(render("live", 1)).toBe("12:30");
+    expect(render("unread", 1)).toContain("有新回复");
+  });
+});
+
+describe("project avatars", () => {
+  it("preserves Chinese, emoji sequences and custom letter case", () => {
+    expect(projectInitial(" atlas")).toBe("A");
+    expect(projectInitial("工作台")).toBe("工");
+    expect(projectInitial("👩🏽‍💻 studio")).toBe("👩🏽‍💻");
+    expect(firstCharacter("demo")).toBe("d");
+    expect(projectInitial("   ")).toBe("?");
+  });
+
+  it("rejects unsupported or oversized files before decoding", async () => {
+    await expect(avatarImage({ type: "image/svg+xml", size: 100 } as File)).rejects.toThrow();
+    await expect(avatarImage({ type: "image/png", size: 11 * 1024 * 1024 } as File)).rejects.toThrow();
+  });
+});

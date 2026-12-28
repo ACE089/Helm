@@ -19,6 +19,8 @@ export interface Entry {
   tabId: string | null;
   summary: SessionSummary | null;
   status: EntryStatus;
+  startedAt?: number;
+  finishedAt?: number;
   live: boolean;
   pinned: boolean;
   archived: boolean;
@@ -99,7 +101,7 @@ export function buildEntries(
     const status = resolveStatus(tab);
     const time = tab && (status === "running" || status === "pending")
       ? Math.max(summary.modifiedAtMs, tabActivityTime(tab))
-      : summary.modifiedAtMs;
+      : Math.max(summary.modifiedAtMs, tab?.task?.finished ?? 0);
     result.push({
       harness: summary.harness,
       key,
@@ -111,6 +113,8 @@ export function buildEntries(
       tabId: tab?.id ?? null,
       summary,
       status,
+      startedAt: tab?.task?.started,
+      finishedAt: tab?.task?.finished,
       live: tab?.live ?? false,
       pinned: pinnedSet.has(key),
       archived: archivedSet.has(key),
@@ -139,6 +143,8 @@ export function buildEntries(
       tabId: tab.id,
       summary: null,
       status: resolveStatus(tab),
+      startedAt: tab.task?.started,
+      finishedAt: tab.task?.finished,
       live: tab.live,
       pinned: pinnedSet.has(key),
       archived: archivedSet.has(key),

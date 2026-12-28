@@ -1,14 +1,16 @@
 import type { TabState } from "../app-store";
+import type { HarnessId } from "../harness";
 import { projectNameOf, type Entry, type EntryStatus } from "../sidebar-order";
 import { groupOf } from "../tasks";
 
-export type PriorityStatus = "pending" | "error" | "running";
+export type PriorityStatus = "pending" | "error" | "running" | "unread";
 
-const PRIORITY_ORDER: readonly PriorityStatus[] = ["pending", "error", "running"];
+const PRIORITY_ORDER: readonly PriorityStatus[] = ["pending", "error", "running", "unread"];
 
 export interface GroupStatusSummary {
   status: PriorityStatus;
   count: number;
+  harness?: HarnessId;
 }
 
 export interface ProjectArchivePlan {
@@ -90,23 +92,20 @@ export function computeMenuPosition(
 }
 
 /**
- * Return the highest-priority status (pending > error > running) and the number
+ * Return the highest-priority status (pending > error > running > unread) and the number
  * of entries in the provided matching set with that status, or null when none match.
  */
 export function summarizeGroupStatus(
-  entries: readonly { status: EntryStatus }[],
+  entries: readonly { status: EntryStatus; harness?: HarnessId }[],
 ): GroupStatusSummary | null {
-  let pending = 0;
-  let error = 0;
-  let running = 0;
-  for (const entry of entries) {
-    if (entry.status === "pending") pending += 1;
-    else if (entry.status === "error") error += 1;
-    else if (entry.status === "running") running += 1;
-  }
-  const counts: Record<PriorityStatus, number> = { pending, error, running };
   for (const status of PRIORITY_ORDER) {
-    if (counts[status] > 0) return { status, count: counts[status] };
+    const matches = entries.filter(entry => entry.status === status);
+    if (!matches.length) continue;
+    const harness = matches[0].harness;
+    return {
+      status, count: matches.length,
+      ...(harness && matches.every(entry => entry.harness === harness) ? { harness } : {}),
+    };
   }
   return null;
 }

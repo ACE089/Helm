@@ -1,22 +1,38 @@
 import { useEffect, useRef, useState } from "react";
-import { useApp, type TabState } from "../app-store";
+import { findScheduleTargetTab, rejectsImages, useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import { ACP_TURBO_MODE, HARNESSES } from "../harness";
 import { msg, uiLanguage, useUiLanguage } from "../locale";
 import { routerPath } from "../router/ledger";
 import {
-  dateInput, localTime, nextOccurrence, scheduleAttachmentIssue, supportsScheduling, timeInput, validInput, WEEKDAYS,
-  type ScheduleInput, type ScheduledMessage, type ScheduleRule,
+  dateInput,
+  isSessionSchedule,
+  localTime,
+  nextOccurrence,
+  scheduleAttachmentIssue,
+  supportsScheduling,
+  timeInput,
+  validInput,
+  WEEKDAYS,
+  type ScheduleInput,
+  type ScheduledMessage,
+  type ScheduleRule,
+  type ScheduleTarget,
 } from "../schedule";
-import { saveSchedule, useSchedules } from "../scheduled-messages";
+import {
+  isScheduleTargetAvailable,
+  resolveScheduleTargetTitle,
+  saveSchedule,
+  useSchedules,
+} from "../scheduled-messages";
 import { isWorkspaceCatalogHarness } from "../settings";
-import { IconClock, IconX } from "./Icons";
+import { HarnessIcon, IconClock, IconX } from "./Icons";
 import { isImeComposing } from "./ime";
 import { scheduleFileReferences, useScheduleAttachments } from "./ScheduleAttachments";
-import { ScheduleRuntimePicker, scheduleRuntime } from "./ScheduleRuntimePicker";
+import { ScheduleRuntimePicker, ScheduleRuntimeSummary, scheduleRuntime } from "./ScheduleRuntimePicker";
 import { SelectionThumb } from "./SelectionMotion";
 import { useNow } from "./use-now";
-import { collectKnownProjects, WorkspacePicker } from "./WorkspacePicker";
+import { collectKnownProjects, projectFolderName, WorkspacePicker } from "./WorkspacePicker";
 
 export function scheduleDate(at: number) {
   return new Date(at).toLocaleString(uiLanguage(), {
@@ -46,10 +62,11 @@ export function initialScheduleCwd(
 
 export type ScheduleSeed = Partial<ScheduleInput>;
 
-export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
+export function ScheduleEditor({ plan, seed, source, target, close, onSaved }: {
   plan?: ScheduledMessage;
   seed?: ScheduleSeed;
   source?: TabState;
+  target?: ScheduleTarget;
   close: () => void;
   onSaved?: (input: ScheduleInput) => void;
 }) {
@@ -66,6 +83,8 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
     const state = useApp.getState();
     return source ?? (state.activeTabId ? state.tabs[state.activeTabId] : undefined) ?? state.welcomeTab;
   });
+  const effectiveTarget = plan?.target ?? target ?? seed?.target;
+  const isSessionTarget = effectiveTarget?.kind === "session";
   const [cwd, setCwd] = useState(() =>
     initialScheduleCwd([plan?.cwd, seed?.cwd, origin.cwd, ...managed, ...recent]),
   );
@@ -82,10 +101,18 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
       ))?.id ?? "claude";
     return scheduleRuntime(harness, cwd, origin);
   });
+  const targetPlanProbe = effectiveTarget ? { cwd, runtime, target: effectiveTarget } : undefined;
+  const liveTargetTab = useApp(s => (targetPlanProbe ? findScheduleTargetTab(s, targetPlanProbe) : undefined));
+  const targetAvailable = useApp(s => (targetPlanProbe ? isScheduleTargetAvailable(targetPlanProbe, s) : true));
+  const targetTitle = useApp(s => (targetPlanProbe ? resolveScheduleTargetTitle(targetPlanProbe, s) : ""));
+  const effectiveRuntime = isSessionTarget && liveTargetTab
+    ? scheduleRuntime(liveTargetTab.harness, cwd, liveTargetTab)
+    : runtime;
   const [title, setTitle] = useState(plan?.title ?? seed?.title ?? "");
   const [message, setMessage] = useState(plan?.message ?? seed?.message ?? "");
   const [items, setItems] = useState(plan?.attachments ?? seed?.attachments ?? []);
-  const attachments = useScheduleAttachments(dialog, items, setItems, runtime.harness);
+  const imagesSupported = isSessionTarget && liveTargetTab ? !rejectsImages(liveTargetTab) : undefined;
+  const attachments = useScheduleAttachments(dialog, items, setItems, effectiveRuntime.harness, imagesSupported);
   const [saving, setSaving] = useState(false);
   const original = plan?.rule ?? seed?.rule;
   const [initial] = useState(() => new Date(original?.frequency === "once" && (original.at > now || !!seed?.rule)
@@ -97,23 +124,42 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   const [day, setDay] = useState(original?.frequency === "monthly" ? original.day : initial.getDate());
   const [saveError, setSaveError] = useState<"past" | "storage" | null>(null);
   const [approved, setApproved] = useState(false);
-  const unrestricted = runtime.mode === "bypass" ||
-    (runtime.harness === "codex" && runtime.acpConfig.mode === "full") ||
-    (runtime.harness === "kimi" && runtime.acpConfig.mode === "auto") ||
-    (runtime.harness === "antigravity" && Object.values(runtime.acpConfig).includes("bypass-permissions")) ||
-    Object.values(runtime.acpConfig).includes(ACP_TURBO_MODE);
+  const unrestricted = effectiveRuntime.mode === "bypass" ||
+    (effectiveRuntime.harness === "codex" && effectiveRuntime.acpConfig.mode === "full") ||
+    (effectiveRuntime.harness === "kimi" && effectiveRuntime.acpConfig.mode === "auto") ||
+    (effectiveRuntime.harness === "antigravity" && Object.values(effectiveRuntime.acpConfig).includes("bypass-permissions")) ||
+    Object.values(effectiveRuntime.acpConfig).includes(ACP_TURBO_MODE);
   const rule: ScheduleRule = frequency === "once" ? { frequency, at: localTime(date, time) }
     : frequency === "weekly" ? { frequency, time, weekdays: days }
     : frequency === "monthly" ? { frequency, time, day }
     : { frequency, time };
   const next = nextOccurrence(rule, now);
-  const input = {
-    rule, cwd, runtime, message: message.trim(), attachments: scheduleFileReferences(items),
+  const resolvedTarget: ScheduleTarget | undefined = effectiveTarget
+    ? {
+        ...effectiveTarget,
+        ...(liveTargetTab ? { tabId: liveTargetTab.id } : {}),
+        ...(liveTargetTab?.chat.sessionId ? { sessionId: liveTargetTab.chat.sessionId } : {}),
+        ...(targetTitle ? { title: targetTitle } : {}),
+      }
+    : undefined;
+  const input: ScheduleInput = {
+    rule,
+    cwd,
+    runtime: effectiveRuntime,
+    message: message.trim(),
+    attachments: scheduleFileReferences(items),
     title: title.trim() || (message.trim().split("\n")[0] || items[0]?.name || "").slice(0, 52),
+    ...(resolvedTarget ? { target: resolvedTarget } : {}),
   };
   const hasContent = !!input.message || items.length > 0;
-  const attachmentIssue = !attachments.pending && scheduleAttachmentIssue(runtime.harness, input.attachments);
+  const liveImageBlocked = Boolean(
+    isSessionTarget && liveTargetTab && rejectsImages(liveTargetTab) && input.attachments?.some(item => item.kind === "image"),
+  );
+  const attachmentIssue = !attachments.pending
+    ? (liveImageBlocked ? msg("此运行环境不支持图片") : scheduleAttachmentIssue(effectiveRuntime.harness, input.attachments))
+    : undefined;
   const issue = storageError ? msg("无法读写定时消息，已停止自动发送")
+    : isSessionTarget && !targetAvailable ? msg("暂时找不到原会话，可能已被移除")
     : !cwd || routerPath(cwd) ? msg("请先选择一个项目文件夹")
     : frequency === "weekly" && !days.length ? msg("请至少选择一天")
     : next === null || saveError === "past" ? msg("请选择有效的未来时间")
@@ -136,6 +182,7 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   }, []);
 
   const updateCwd = (path: string) => {
+    if (isSessionTarget) return;
     if (path !== cwd) setApproved(false);
     if (path !== cwd && isWorkspaceCatalogHarness(runtime.harness)) setRuntime(scheduleRuntime(runtime.harness, path));
     setCwd(path);
@@ -165,7 +212,15 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
   const frequencyOptions = [
     ["once", msg("仅一次")], ["daily", msg("每天")], ["weekly", msg("每周")], ["monthly", msg("每月")],
   ] as const;
-  const heading = plan ? msg("编辑定时消息") : msg("新建定时消息");
+  const heading = plan ? msg("编辑定时消息") : isSessionTarget ? msg("定时发送到当前会话") : msg("新建定时消息");
+  const footerHint = isSessionSchedule(input)
+    ? (effectiveRuntime.harness === "antigravity"
+      ? msg("Helm 会按本机时间自动发送到此 Antigravity 会话，使用其额度。会话忙碌时将等待当前轮结束后发出，请保持 Helm 运行。")
+      : msg("按本机时间发送到此会话。会话忙碌时将等待当前轮结束后发出，请保持 Helm 运行。"))
+    : (effectiveRuntime.harness === "antigravity"
+      ? msg("Helm 会按本机时间自动发送到新的 Antigravity 会话，使用其额度。请保持 Helm 运行，错过多次只补发一次。")
+      : msg("按本机时间在新会话中发送。请保持 Helm 运行，错过多次只补发一次。"));
+
   return (
     <dialog ref={dialog} aria-label={heading} aria-modal="true"
       data-queued-edit-drop="schedule"
@@ -195,20 +250,34 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
 
         <div data-popover-bounds className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="min-w-0 space-y-1.5">
-              <label htmlFor="schedule-workspace" className="block text-ui-sm font-medium text-muted">{msg("工作区")}</label>
-              <WorkspacePicker
-                id="schedule-workspace"
-                className="w-full"
-                selectedCwd={cwd || null}
-                projects={projects}
-                align="left"
-                placement="bottom"
-                triggerClassName="drawer-field flex h-9 w-full items-center gap-2 px-3 text-left text-ui font-medium outline-none"
-                onSelect={updateCwd}
-                onPickOther={async () => { const path = await bridge.pickDirectory(); if (path) updateCwd(path); }}
-              />
-            </div>
+            {isSessionTarget ? (
+              <div className="min-w-0 space-y-1.5">
+                <span className="block text-ui-sm font-medium text-muted">{msg("目标会话")}</span>
+                <div
+                  title={`${targetTitle}${cwd ? ` · ${cwd}` : ""}`}
+                  className="drawer-field flex h-9 w-full items-center gap-2 px-3 text-ui"
+                >
+                  <HarnessIcon id={effectiveRuntime.harness} size={14} className="shrink-0" />
+                  <span className="min-w-0 truncate font-medium text-ink">{targetTitle}</span>
+                  {cwd && <span className="shrink-0 truncate text-ui-sm text-muted">· {projectFolderName(cwd)}</span>}
+                </div>
+              </div>
+            ) : (
+              <div className="min-w-0 space-y-1.5">
+                <label htmlFor="schedule-workspace" className="block text-ui-sm font-medium text-muted">{msg("工作区")}</label>
+                <WorkspacePicker
+                  id="schedule-workspace"
+                  className="w-full"
+                  selectedCwd={cwd || null}
+                  projects={projects}
+                  align="left"
+                  placement="bottom"
+                  triggerClassName="drawer-field flex h-9 w-full items-center gap-2 px-3 text-left text-ui font-medium outline-none"
+                  onSelect={updateCwd}
+                  onPickOther={async () => { const path = await bridge.pickDirectory(); if (path) updateCwd(path); }}
+                />
+              </div>
+            )}
             <div className="min-w-0 space-y-1.5">
               <label htmlFor="schedule-title" className="block text-ui-sm font-medium text-muted">{msg("标题")}</label>
               <input id="schedule-title" value={title} onChange={e => setTitle(e.target.value)} maxLength={120}
@@ -272,8 +341,12 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
               <div className="mt-1.5 flex items-center gap-1 border-t border-line/60 pt-1.5">
                 {attachments.picker}
                 <div className="min-w-0 flex-1">
-                  <ScheduleRuntimePicker runtime={runtime} cwd={cwd}
-                    onChange={next => { setRuntime(next); setApproved(false); }} />
+                  {isSessionTarget ? (
+                    <ScheduleRuntimeSummary runtime={effectiveRuntime} cwd={cwd} liveTab={liveTargetTab} />
+                  ) : (
+                    <ScheduleRuntimePicker runtime={runtime} cwd={cwd}
+                      onChange={next => { setRuntime(next); setApproved(false); }} />
+                  )}
                 </div>
               </div>
             </div>
@@ -293,9 +366,7 @@ export function ScheduleEditor({ plan, seed, source, close, onSaved }: {
             {issue ? <p role="alert" className="font-medium text-danger">{issue}</p> :
               <p className="font-medium tabular-nums">{plan?.status === "paused" ? msg("保存后仍保持暂停") :
                 msg("下次发送：{time}", { time: scheduleDate(next!) })}</p>}
-            <p className="text-ui-xs leading-relaxed text-muted">{runtime.harness === "antigravity"
-              ? msg("Helm 会按本机时间自动发送到新的 Antigravity 会话，使用其额度。请保持 Helm 运行，错过多次只补发一次。")
-              : msg("按本机时间在新会话中发送。请保持 Helm 运行，错过多次只补发一次。")}</p>
+            <p className="text-ui-xs leading-relaxed text-muted">{footerHint}</p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <button type="button" onClick={close}

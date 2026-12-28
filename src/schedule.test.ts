@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   dateInput,
   dueAt,
+  isSessionSchedule,
   localTime,
   nextOccurrence,
   supportsScheduling,
@@ -9,6 +10,7 @@ import {
   validInput,
   validPlan,
   validRule,
+  validTarget,
   type ScheduleInput,
   type ScheduledMessage,
 } from "./schedule";
@@ -124,5 +126,42 @@ describe("schedule rules and nextOccurrence", () => {
     expect(dueAt(activePastOnce)).toBeNull();
     expect(validPlan(activePastOnce)).toBe(false);
     expect(validPlan({ ...activePastOnce, status: "completed" })).toBe(true);
+  });
+
+  it("validates session schedule targets requiring sessionId and stays backward compatible with legacy new-chat plans", () => {
+    const sessionOnly = baseInput({ target: { kind: "session", sessionId: "sess-1" } });
+    const both = baseInput({ target: { kind: "session", tabId: "tab-1", sessionId: "sess-1", title: "Existing chat" } });
+
+    expect(isSessionSchedule(baseInput())).toBe(false);
+    expect(isSessionSchedule(sessionOnly)).toBe(true);
+    expect(validInput(sessionOnly)).toBe(true);
+    expect(validInput(both)).toBe(true);
+
+    expect(validTarget({ kind: "session" })).toBe(false);
+    expect(validTarget({ kind: "session", tabId: "tab-1" })).toBe(false);
+    expect(validTarget({ kind: "session", tabId: "", sessionId: "sess-1" })).toBe(false);
+    expect(validTarget({ kind: "session", tabId: "__welcome__", sessionId: "sess-1" })).toBe(false);
+    expect(validTarget({ kind: "session", sessionId: "   " })).toBe(false);
+    expect(validTarget({ kind: "other", tabId: "tab-1", sessionId: "sess-1" })).toBe(false);
+    expect(validTarget({ kind: "session", tabId: "tab-1", sessionId: "sess-1", title: 123 })).toBe(false);
+    expect(validInput(baseInput({ target: { kind: "session", tabId: "__welcome__", sessionId: "sess-1" } }))).toBe(false);
+    expect(validInput(baseInput({ target: { kind: "session", tabId: "tab-1" } as unknown as ScheduleInput["target"] }))).toBe(false);
+
+    const legacyPlan: ScheduledMessage = {
+      ...baseInput(),
+      id: "legacy-1",
+      status: "active",
+      cursor: 1_000,
+      runs: [{ at: 1_000, tabId: "tab-old", cwd: "/path/to/workspace", harness: "claude", status: "completed" }],
+    };
+    const targetedPlan: ScheduledMessage = {
+      ...both,
+      id: "targeted-1",
+      status: "active",
+      cursor: 1_000,
+      runs: [{ id: "run-1", at: 1_000, tabId: "tab-1", cwd: "/path/to/workspace", harness: "claude", sessionId: "sess-1", status: "completed" }],
+    };
+    expect(validPlan(legacyPlan)).toBe(true);
+    expect(validPlan(targetedPlan)).toBe(true);
   });
 });

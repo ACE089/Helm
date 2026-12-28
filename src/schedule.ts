@@ -17,6 +17,13 @@ export interface ScheduleRuntime {
   acpConfig: Record<string, string>;
 }
 
+export interface ScheduleTarget {
+  kind: "session";
+  sessionId: string;
+  tabId?: string;
+  title?: string;
+}
+
 export interface ScheduleInput {
   title: string;
   message: string;
@@ -24,9 +31,11 @@ export interface ScheduleInput {
   cwd: string;
   runtime: ScheduleRuntime;
   rule: ScheduleRule;
+  target?: ScheduleTarget;
 }
 
 export interface ScheduleRun {
+  id?: string;
   at: number;
   tabId: string;
   cwd: string;
@@ -133,6 +142,27 @@ export function scheduleAttachmentIssue(harness: HarnessId, items: AttachmentIte
   }
 }
 
+export function isSessionSchedule<T extends Pick<ScheduleInput, "target">>(
+  input: T,
+): input is T & { target: ScheduleTarget } {
+  return input.target?.kind === "session";
+}
+
+export function validTarget(target: unknown): target is ScheduleTarget {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return false;
+  const candidate = target as Partial<ScheduleTarget>;
+  if (candidate.kind !== "session") return false;
+  if (typeof candidate.sessionId !== "string" || !candidate.sessionId.trim()) return false;
+  if (
+    candidate.tabId !== undefined &&
+    (typeof candidate.tabId !== "string" || !candidate.tabId.trim() || candidate.tabId === "__welcome__")
+  ) {
+    return false;
+  }
+  if (candidate.title !== undefined && typeof candidate.title !== "string") return false;
+  return true;
+}
+
 export function validInput(input: ScheduleInput): boolean {
   const runtime = input?.runtime;
   return !!runtime && supportsScheduling(runtime.harness) &&
@@ -146,6 +176,7 @@ export function validInput(input: ScheduleInput): boolean {
     typeof input.message === "string" && (!!input.message.trim() || !!input.attachments?.length) &&
     !/^\/(btw|compact|usage|fork|rewind)(\s|$)/i.test(input.message.trim()) &&
     typeof input.cwd === "string" && input.cwd.startsWith("/") && !input.cwd.includes("\0") &&
+    (input.target === undefined || validTarget(input.target)) &&
     validRule(input.rule);
 }
 
@@ -155,7 +186,7 @@ export function validPlan(plan: ScheduledMessage): boolean {
     ["active", "paused", "completed"].includes(plan.status) && timestamp(plan.cursor) &&
     (plan.status !== "active" || dueAt(plan) !== null) &&
     Array.isArray(plan.runs) && plan.runs.every(run =>
-      run && timestamp(run.at) && typeof run.tabId === "string" && typeof run.cwd === "string" &&
+      run && (!run.id || typeof run.id === "string") && timestamp(run.at) && typeof run.tabId === "string" && typeof run.cwd === "string" &&
       supportsScheduling(run.harness) && (!run.sessionId || typeof run.sessionId === "string") &&
       (!run.error || typeof run.error === "string") &&
       ["running", "completed", "failed", "interrupted"].includes(run.status));

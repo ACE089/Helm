@@ -151,3 +151,66 @@ export function ScheduleRuntimePicker({ runtime, cwd, onChange }: {
     </div>
   );
 }
+
+export function ScheduleRuntimeSummary({ runtime, cwd, liveTab }: {
+  runtime: ScheduleRuntime;
+  cwd: string;
+  liveTab?: TabState;
+}) {
+  const lastInit = useApp(s => s.lastInit);
+  const initModelCache = useApp(s => s.initModelCache);
+  const provider = useApp(s => s.provider);
+  const guardEnabled = useApp(s => s.guardEnabled);
+  const { harness, acpConfig } = runtime;
+  const catalog = useApp(s => getHarnessCatalogEntry(s.harnessCatalog, harness, cwd));
+  const acp = isAcp(harness);
+  const { model, thought, mode } = acpOptions(harness, catalog, liveTab);
+  const modelKey = model?.id ?? "model";
+  const thoughtKey = thought?.id ?? "thought_level";
+  const claudeModels = acp ? [] : resolveCatalogModels({
+    tabInit: liveTab?.chat.init,
+    lastInit,
+    initModelCache,
+    provider,
+    guardEnabled,
+  });
+  const modelValue = acp ? (acpConfig[modelKey] ?? model?.currentValue ?? "") : (runtime.model ?? "default");
+  const modelLabel = acp
+    ? (model?.options.find(item => item.value === modelValue)?.name || modelValue)
+    : (claudeModels.find(item => item.value === modelValue)?.displayName || (modelValue === "default" ? "" : modelValue));
+  const effortValue = (acp ? acpConfig[thoughtKey] : runtime.effort) ?? "";
+  const effortLabel = effortValue
+    ? (thought ? acpOptionValueLabel(thought, effortValue) : formatEffortLabel(effortValue))
+    : "";
+  const permission = !acp ? PERMISSION_MODE_META.find(item => item.value === runtime.mode) : undefined;
+  const acpModeValue = acp && mode ? (acpConfig[mode.id] ?? acpConfig.mode ?? mode.currentValue) : "";
+  const acpModeLabel = acp && mode
+    ? (harness === "kimi" && !acpModeValue ? msg("跟随 CLI") : acpOptionValueLabel(mode, acpModeValue, harness))
+    : "";
+  const modeWarn = !acp
+    ? Boolean(permission?.warn)
+    : (harness === "codex" && acpModeValue === "full") ||
+      (harness === "kimi" && acpModeValue === "auto") ||
+      acpModeValue === ACP_TURBO_MODE ||
+      acpModeValue === "bypass-permissions";
+  const modelText = [modelLabel, effortLabel].filter(Boolean).join(" · ");
+
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 px-1.5 text-ui-sm text-muted">
+      <span className="inline-flex items-center gap-1.5 font-medium text-ink/90">
+        <HarnessIcon id={harness} size={14} />
+        <span>{harnessLabel(harness)}</span>
+      </span>
+      {!acp && permission ? (
+        <span className={`inline-flex items-center gap-1 ${modeWarn ? "text-warn" : ""}`}>
+          <PermissionModeIcon mode={runtime.mode} size={13} />
+          <span>{permission.label}</span>
+        </span>
+      ) : acpModeLabel ? (
+        <span className={modeWarn ? "text-warn" : ""}>{acpModeLabel}</span>
+      ) : null}
+      {modelText && <span className="min-w-0 truncate">{modelText}</span>}
+      <span className="ml-auto shrink-0 text-ui-xs text-subtle">{msg("沿用当前会话设置")}</span>
+    </div>
+  );
+}

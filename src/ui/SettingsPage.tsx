@@ -23,6 +23,7 @@ import {
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "../chat/acp-thought";
+import { SidebarLayoutPicker } from "./SidebarLayoutPicker";
 import { COMPOSER_WEATHER, THEMES, getHarnessCatalogEntry, type CommitHarness, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
 import { UI_FONTS, CODE_FONTS, FONT_SIZES, DEFAULT_TYPOGRAPHY, type Typography } from "../typography";
 import { ComposerWeather } from "./ComposerWeather";
@@ -656,8 +657,8 @@ export function SettingsPage() {
     {
       id: "appearance",
       label: msg("外观"),
-      subtitle: msg("设置主题、字体和输入框天气，更改立即生效"),
-      keywords: "界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
+      subtitle: msg("设置主题、侧边栏布局、字体和输入框天气，更改立即生效"),
+      keywords: "侧边栏 布局 项目卡片 头像 平铺列表 按项目分组 sidebar layout cards avatar サイドバー 사이드바 界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
       icon: <IconAppearance size={15} />,
     },
     {
@@ -1491,6 +1492,8 @@ export function SettingsPage() {
                     }
                   />
                 </SettingCard>
+                <h3 className="text-ink">{msg("侧边栏布局")}</h3>
+                <SidebarLayoutPicker />
                 <FontSettings settings={settings} update={updateSettings} />
                 <SettingCard>
                   <SettingRow

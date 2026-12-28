@@ -298,5 +298,80 @@
     "Start from an example",
     "サンプルから始める",
     "예시로 시작하기"
+  ],
+  "无法发送定时消息，请检查运行环境": [
+    "Could not send the scheduled message. Check the runtime environment.",
+    "スケジュールメッセージを送信できませんでした。実行環境を確認してください。",
+    "예약 메시지를 보낼 수 없습니다. 실행 환경을 확인하세요."
+  ],
+  "无法恢复原会话，已取消自动发送": [
+    "Could not restore the original chat; automatic send was cancelled",
+    "元のチャットを復元できなかったため、自動送信を中止しました",
+    "원래 대화를 복원할 수 없어 자동 전송을 취소했습니다"
+  ],
+  "原会话正在运行中，本次定时发送未执行": [
+    "Original chat is busy; this scheduled send was skipped",
+    "元のチャットが実行中のため、今回の予約送信は実行されませんでした",
+    "원래 대화가 실행 중이어서 이번 예약 전송이 실행되지 않았습니다"
+  ],
+  "原会话当前无法发送，已取消本次定时发送": [
+    "Original chat cannot receive messages right now; this scheduled send was cancelled",
+    "元のチャットは現在送信できないため、今回の予約送信を中止しました",
+    "현재 원래 대화로 전송할 수 없어 이번 예약 전송을 취소했습니다"
+  ],
+  "在当前会话中按时发送这条消息": [
+    "Send this message on schedule in this chat",
+    "このチャットで予定時刻にこのメッセージを送信します",
+    "현재 대화에서 예약된 시간에 이 메시지를 보냅니다"
+  ],
+  "已添加到定时消息，将按时发送到当前会话": [
+    "Added to scheduled messages; will send in this chat on schedule",
+    "スケジュールメッセージに追加しました。予定時刻にこのチャットへ送信されます",
+    "예약 메시지에 추가되었습니다. 예약된 시간에 현재 대화로 전송됩니다"
+  ],
+  "定时发送到当前会话": [
+    "Schedule in this chat",
+    "このチャットに予約送信",
+    "현재 대화에 예약 전송"
+  ],
+  "目标会话": [
+    "Target chat",
+    "送信先チャット",
+    "대상 대화"
+  ],
+  "沿用当前会话设置": [
+    "Uses this chat's settings",
+    "このチャットの設定を使用",
+    "이 대화의 설정 유지"
+  ],
+  "Helm 会按本机时间自动发送到此 Antigravity 会话，使用其额度。会话忙碌时将等待当前轮结束后发出，请保持 Helm 运行。": [
+    "Helm automatically sends this to this Antigravity chat at the scheduled local time, using its quota. If busy, it waits for the current turn to finish. Keep Helm running.",
+    "ローカル時刻に合わせてこの Antigravity チャットに自動送信し、利用枠を消費します。実行中の場合は現在のターン終了後に送信されます。Helm を起動したままにしてください。",
+    "로컬 시간에 맞춰 이 Antigravity 대화에 자동 전송하며 할당량을 사용합니다. 실행 중이면 현재 턴이 끝난 뒤 전송됩니다. Helm을 계속 실행하세요."
+  ],
+  "按本机时间发送到此会话。会话忙碌时将等待当前轮结束后发出，请保持 Helm 运行。": [
+    "Sends in this chat using local time. If busy, it waits for the current turn to finish. Keep Helm running.",
+    "ローカル時刻に合わせてこのチャットに送信されます。実行中の場合は現在のターン終了後に送信されます。Helm を起動したままにしてください。",
+    "로컬 시간을 기준으로 이 대화에 전송됩니다. 실행 중이면 현재 턴이 끝난 뒤 전송됩니다. Helm을 계속 실행하세요."
+  ],
+  "按本机时间自动发送消息。从此处新建会发送到新会话，从聊天创建会发送到原会话。请保持 Helm 运行，错过多次只补发一次。": [
+    "Sends messages automatically using local time. Schedules created here open a new chat; schedules created from a chat send back to that chat. Keep Helm running; multiple missed runs catch up once.",
+    "ローカル時刻に合わせて自動送信します。ここで作成すると新しいチャットに、チャットから作成すると元のチャットに送信されます。Helm を起動したままにしてください。複数回逃しても補完送信は 1 回のみです。",
+    "로컬 시간에 맞춰 메시지를 자동 전송합니다. 여기서 만들면 새 대화로, 대화 입력창에서 만들면 원래 대화로 전송됩니다. Helm을 계속 실행하세요. 여러 번 놓쳐도 한 번만 보충 전송됩니다."
+  ],
+  "原会话：{title}": [
+    "Chat: {title}",
+    "チャット: {title}",
+    "대화: {title}"
+  ],
+  "打开原会话": [
+    "Open original chat",
+    "元のチャットを開く",
+    "원래 대화 열기"
+  ],
+  "删除这条定时消息？原会话会保留。": [
+    "Delete this scheduled message? The original chat will be kept.",
+    "このスケジュールメッセージを削除しますか？元のチャットは残ります。",
+    "이 예약 메시지를 삭제할까요? 원래 대화는 유지됩니다."
   ]
 }

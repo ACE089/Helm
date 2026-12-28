@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bridge, SessionSummary } from "./bridge/types";
 import { createMockBridge } from "./bridge/mock";
-import { DEFAULT_WORKSPACE_META } from "./settings";
+import { DEFAULT_WORKSPACE_META, loadWorkspaceMeta } from "./settings";
+import { buildProjectCards, cardSections, visibleProjectCards } from "./ui/sidebar-cards";
+import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
 import {
   applyPreviewOrder,
   buildEntries,
@@ -179,6 +181,55 @@ describe("sidebar-order pure helpers", () => {
   });
 });
 
+describe("project card layout", () => {
+  it("combines worktree sessions with their owner, including pinned rows, and respects the runtime filter", () => {
+    const root = "/path/to/atlas";
+    const space = "/path/to/feature";
+    const other = "/path/to/other/atlas";
+    const workspace = {
+      ...DEFAULT_WORKSPACE_META, sidebarHarnessFilter: "claude" as const, manualProjectOrder: [other, root],
+      worktreeSpaces: [{ parentCwd: root, path: space, name: "feature", branch: "feature", repos: [], createdAtMs: 1 }],
+    };
+    const cards = buildProjectCards([root, space, other], [
+      { ...makeEntry("a", root, 3), pinned: true },
+      { ...makeEntry("b", space + "/client", 5), status: "running" },
+      { ...makeEntry("c", other, 6), archived: true },
+      { ...makeEntry("d", root, 7), harness: "codex" },
+    ], workspace);
+    expect(cards.map(card => [card.cwd, card.count])).toEqual([[null, 2], [other, 0], [root, 2]]);
+    expect(cards[2].summary).toEqual({ status: "running", count: 1, harness: "claude" });
+  });
+
+  it("keeps All and the selected project visible after collapsing the grid", () => {
+    const paths = Array.from({ length: 9 }, (_, i) => "/path/to/project-" + i);
+    const cards = buildProjectCards(paths, [], DEFAULT_WORKSPACE_META);
+    expect(visibleProjectCards(cards, null, false)).toHaveLength(6);
+    const visible = visibleProjectCards(cards, paths[8], false);
+    expect(visible.map(card => card.cwd)).toEqual([null, ...paths.slice(0, 4), paths[8]]);
+    expect(visibleProjectCards(cards, paths[8], true)).toHaveLength(10);
+  });
+
+  it("shows each session once, preserving ordering inside each local calendar section", () => {
+    const midnight = (date: number) => new Date(2026, 2, date).getTime();
+    const entries: Entry[] = [
+      { ...makeEntry("p", "/p", 0), status: "running", pinned: true },
+      { ...makeEntry("q", "/p", 0), status: "pending" },
+      { ...makeEntry("r", "/p", 0), status: "running" },
+      makeEntry("y", "/p", midnight(10) - 1),
+      makeEntry("a", "/p", midnight(10)),
+      makeEntry("b", "/p", midnight(10) + 1),
+      makeEntry("w", "/p", midnight(3)),
+      makeEntry("o", "/p", midnight(3) - 1),
+      makeEntry("undated", "/p", 0),
+    ];
+    expect(cardSections(entries, midnight(10) + 2).map(([key, group]) =>
+      [key, group.entries.map(entry => entry.key)])).toEqual([
+        ["pinned", ["p"]], ["working", ["q", "r"]], ["today", ["a", "b"]],
+        ["yesterday", ["y"]], ["week", ["w"]], ["older", ["o", "undated"]],
+      ]);
+  });
+});
+
 describe("sidebar session activity", () => {
   const tab = (id: string, patch: Partial<TabState> = {}, chat: Partial<TabState["chat"]> = {}) => ({
     id, harness: "kimi", cwd: "/path/to/project", projectName: "project", title: null,
@@ -241,6 +292,17 @@ describe("sidebar session activity", () => {
     expect(buildEntries([summary], [active], DEFAULT_WORKSPACE_META)[0].time).toBe(20);
     expect(buildEntries([summary], [tab("idle")], DEFAULT_WORKSPACE_META)[0].time).toBe(0);
   });
+
+  it("carries completion time across history refresh and reading a reply", () => {
+    const finished = tab("done", { unread: true, task: { started: 10, finished: 22 } });
+    for (const sessions of [[], [makeSummary("kimi-session", finished.cwd, 1, "kimi")]]) {
+      const entry = buildEntries(sessions, [finished], DEFAULT_WORKSPACE_META)[0];
+      expect(entry).toMatchObject({ status: "unread", startedAt: 10, finishedAt: 22 });
+      if (sessions.length) expect(entry.time).toBe(22);
+      expect(buildEntries(sessions, [{ ...finished, unread: false }], DEFAULT_WORKSPACE_META)[0])
+        .toMatchObject({ status: "live", finishedAt: 22 });
+    }
+  });
 });
 
 describe("app-store manual project ordering", () => {
@@ -260,6 +322,20 @@ describe("app-store manual project ordering", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("persists the card layout and creates chats in the filtered project until switching layouts", async () => {
+    const state = useApp.getState();
+    state.setSidebarTab("archived");
+    state.setSidebarView("cards");
+    expect(loadWorkspaceMeta()).toMatchObject({ sidebarTab: "active", sidebarView: "cards" });
+    state.setSidebarProject("/path/to/chosen");
+    await startPrimaryNewChat();
+    const { activeTabId, tabs } = useApp.getState();
+    expect(activeTabId && tabs[activeTabId]?.cwd).toBe("/path/to/chosen");
+    state.setSidebarView("flat");
+    expect(useApp.getState().sidebarProject).toBeNull();
+    expect(loadWorkspaceMeta().sidebarView).toBe("flat");
   });
 
   it("keeps an existing project in place instead of moving it to top when creating a new chat in manual mode", () => {

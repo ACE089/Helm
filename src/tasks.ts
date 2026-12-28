@@ -37,6 +37,7 @@ export interface Completion {
 export interface TaskInfo {
   routerQueue?: (string | null)[];
   routerJob?: string;
+  scheduleRunId?: string;
   draft?: string;
   draftImages?: UserImage[];
   queuedImages?: UserImage[][];
@@ -175,6 +176,7 @@ export function startTask(tab: TabState, now: number): TaskInfo {
   return {
     ...tab.task,
     routerJob: undefined,
+    scheduleRunId: undefined,
     started: now,
     finished: undefined,
     activity: now,

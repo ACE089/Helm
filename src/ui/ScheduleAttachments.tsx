@@ -28,6 +28,7 @@ export function useScheduleAttachments(
   items: AttachmentItem[],
   setItems: (change: (prev: AttachmentItem[]) => AttachmentItem[]) => void,
   harness?: HarnessId,
+  imagesSupported?: boolean,
 ) {
   const [pending, setPending] = useState(0);
   const [error, setError] = useState("");
@@ -36,7 +37,7 @@ export function useScheduleAttachments(
   const dragDepth = useRef(0);
   // A Router draft has no recipient until the user reviews the proposal.
   const supportsFiles = !harness || hasCapability(harness, "chat.files");
-  const supportsImages = !harness || hasCapability(harness, "chat.images");
+  const supportsImages = imagesSupported ?? (!harness || hasCapability(harness, "chat.images"));
   const acceptsDrop = supportsFiles || supportsImages;
   const fileInput = useRef<HTMLInputElement>(null);
   const [restore] = useState(() => items.some(item => item.kind === "image" && !item.data) ? items : undefined);

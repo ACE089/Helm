@@ -283,7 +283,7 @@ export function saveAcpModelThoughts(thoughts: AcpModelThoughts): void {
 
 export type SidebarTab = "active" | "archived" | "projects";
 export type SettingsSection = "general" | "experiments" | "appearance" | "tasks" | "skills" | "harness-plugins" | BuiltinHarnessId;
-export type SidebarView = "grouped" | "flat";
+export type SidebarView = "grouped" | "flat" | "cards";
 export type SidebarSort = "recent" | "manual";
 
 export interface WorktreeSpace {
@@ -511,7 +511,7 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
       routerTitleAt: parsed.routerTitleAt && typeof parsed.routerTitleAt === "object" ? parsed.routerTitleAt : undefined,
       collapsedProjects: Array.isArray(parsed.collapsedProjects) ? parsed.collapsedProjects : [],
       sidebarTab: parsed.sidebarTab === "archived" || parsed.sidebarTab === "projects" ? parsed.sidebarTab : "active",
-      sidebarView: parsed.sidebarView === "flat" ? "flat" : "grouped",
+      sidebarView: parsed.sidebarView === "flat" || parsed.sidebarView === "cards" ? parsed.sidebarView : "grouped",
       sidebarSort: parsed.sidebarSort === "recent" ? "recent" : "manual",
       manualOrder: Array.isArray(parsed.manualOrder)
         ? parsed.manualOrder.filter((id): id is string => typeof id === "string" && id.length > 0)

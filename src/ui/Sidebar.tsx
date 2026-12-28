@@ -14,7 +14,7 @@ import { useApp } from "../app-store";
 import { pluginProblem } from "../plugins";
 import { BUILTINS, formatSessionIdForCopy, harnessLabel, isAcp, isPluginId, nativeSessionId, removesLocally } from "../harness";
 import { relativeTime } from "../format";
-import { DEFAULT_WORKSPACE_META, type SidebarTab, type SidebarView } from "../settings";
+import { DEFAULT_WORKSPACE_META, type SidebarTab } from "../settings";
 import {
   applyPreviewOrder,
   buildEntries,
@@ -26,7 +26,6 @@ import {
   sortProjectGroups,
   sortProjectsTabList,
   type Entry,
-  type EntryStatus,
   type ProjectGroup,
 } from "../sidebar-order";
 import { nestWorktreeSpaces } from "../worktree/worktree-form";
@@ -45,6 +44,7 @@ import {
   IconFolderPlus,
   IconFork,
   IconGitBranch,
+  IconGrid,
   HarnessIcon,
   IconLayers,
   IconList,
@@ -68,6 +68,9 @@ import { isImeComposing } from "./ime";
 import { maxSidebarWidth } from "./sidebar-width";
 import { HarnessUpdateCard } from "./HarnessUpdateCard";
 import { AppUpdateCard } from "./AppUpdateCard";
+import { ParticleGlyph, SidebarStatus } from "./SidebarStatus";
+import { ProjectCards } from "./ProjectCards";
+import { buildProjectCards, cardSections } from "./sidebar-cards";
 import { SidebarQuota } from "./SidebarQuota";
 import {
   collectProjectGroupEntries,
@@ -207,38 +210,6 @@ function displayProjectName(name: string): string {
   return name === "未选择文件夹" ? msg("未选择文件夹") : name;
 }
 
-function StatusIndicator({ status }: { status: EntryStatus }) {
-  if (status === "pending") {
-    return (
-      <span className="flex h-3 w-3 shrink-0 items-center justify-center" role="img" title={msg("等待确认")} aria-label={msg("等待确认")}>
-        <span className="pulse-dot bg-warn" />
-      </span>
-    );
-  }
-  if (status === "running") {
-    return (
-      <span className="flex h-3 w-3 shrink-0 items-center justify-center" role="img" title={msg("运行中")} aria-label={msg("运行中")}>
-        <span className="spinner !border-blue !border-t-transparent" />
-      </span>
-    );
-  }
-  if (status === "error") {
-    return (
-      <span className="flex h-3 w-3 shrink-0 items-center justify-center text-danger" role="img" title={msg("出错")} aria-label={msg("出错")}>
-        <IconAlertCircle size={12} />
-      </span>
-    );
-  }
-  if (status === "unread") {
-    return (
-      <span className="flex h-3 w-3 shrink-0 items-center justify-center" role="img" title={msg("有新回复")} aria-label={msg("有新回复")}>
-        <span className="h-1.5 w-1.5 rounded-full bg-blue" />
-      </span>
-    );
-  }
-  return <span className="h-3 w-3 shrink-0" aria-hidden="true" />;
-}
-
 function GroupStatusBadge({ summary }: { summary: GroupStatusSummary }) {
   if (summary.status === "pending") {
     const label = `${msg("等待确认")} · ${summary.count}`;
@@ -266,14 +237,14 @@ function GroupStatusBadge({ summary }: { summary: GroupStatusSummary }) {
       </span>
     );
   }
-  const label = `${msg("运行中")} · ${summary.count}`;
+  const label = `${summary.status === "running" ? msg("运行中") : msg("有新回复")} · ${summary.count}`;
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 rounded-[5px] bg-blue-soft px-1 py-px text-ui-xs font-medium tabular-nums text-blue"
+      className="inline-flex shrink-0 items-center gap-1 px-1 py-px text-ui-xs font-medium tabular-nums text-muted"
       title={label}
       aria-label={label}
     >
-      <span className="spinner !h-[9px] !w-[9px] !border-blue !border-t-transparent" aria-hidden="true" />
+      <ParticleGlyph state={summary.status} harness={summary.harness} size={14} />
       <span>{summary.count}</span>
     </span>
   );
@@ -290,7 +261,6 @@ interface SessionRowProps {
   menuOpen: boolean;
   reorderEnabled: boolean;
   now: number;
-  showHarness: boolean;
   outerRef: (el: HTMLElement | null) => void;
   onSelect: () => void;
   onToggleArchive: () => void;
@@ -313,7 +283,6 @@ function SessionRow({
   menuOpen,
   reorderEnabled,
   now,
-  showHarness,
   outerRef,
   onSelect,
   onToggleArchive,
@@ -378,8 +347,9 @@ function SessionRow({
               : "text-ink/90"
         }`}
       >
-      <StatusIndicator status={entry.status} />
-      {showHarness && <HarnessIcon id={entry.harness} size={11} className="shrink-0 text-subtle" />}
+      <span className="flex shrink-0 items-center text-muted" title={harnessLabel(entry.harness)}>
+        <HarnessIcon id={entry.harness} size={14} />
+      </span>
 
       {editing ? (
         <input
@@ -422,15 +392,13 @@ function SessionRow({
 
           <div className="sidebar-row-meta flex shrink-0 items-center gap-1">
             {entry.pinned && <IconPin size={11} className="shrink-0 text-muted/80" />}
-            {entry.status === "pending" ? (
-              <span className="shrink-0 whitespace-nowrap rounded-md bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn">
-                {msg("待确认")}
-              </span>
-            ) : entry.time !== 0 ? (
-              <span className="sidebar-time whitespace-nowrap tabular-nums text-subtle">
-                {relativeTime(entry.time, now)}
-              </span>
-            ) : null}
+            <SidebarStatus entry={entry}>
+              {entry.time !== 0 && (
+                <span className="sidebar-time whitespace-nowrap tabular-nums text-subtle">
+                  {relativeTime(entry.time, now)}
+                </span>
+              )}
+            </SidebarStatus>
           </div>
 
           <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1">
@@ -601,13 +569,19 @@ export function Sidebar() {
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
-  const welcome = useApp((state) => !state.tasksOpen && !state.activeTabId);
-  const activeTabId = useApp((state) => state.tasksOpen ? null : state.activeTabId);
+  const tasksOpen = useApp(state => state.tasksOpen);
+  const currentTab = useApp(state => state.activeTabId);
+  const welcome = !tasksOpen && !currentTab;
+  const activeTabId = tasksOpen ? null : currentTab;
   const forkingTabs = useApp((state) => state.forkingTabs);
   const plugins = useApp(state => state.plugins);
   const problems = plugins.filter(pluginProblem);
   const recentProjects = useApp((state) => state.recentProjects);
   const workspace = useApp((state) => state.workspace);
+  const sidebarProject = useApp(state => state.sidebarProject);
+  const cardsView = workspace.sidebarView === "cards" && workspace.sidebarTab === "active";
+  const groupedView = workspace.sidebarView === "grouped" ||
+    (workspace.sidebarView === "cards" && workspace.sidebarTab === "archived");
   const {
     newChat,
     openSession,
@@ -624,6 +598,7 @@ export function Sidebar() {
     removeProject,
     renameSession,
     setSidebarTab,
+    setSidebarProject,
     setSidebarView,
     setSidebarSort,
     setSidebarWidth,
@@ -683,7 +658,7 @@ export function Sidebar() {
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
   }, []);
 
-  const tabValues = Object.values(tabs);
+  const tabValues = useMemo(() => Object.values(tabs), [tabs]);
   const allEntries = useMemo(
     () => buildEntries(sessions, tabValues, workspace),
     [sessions, tabValues, workspace, lang],
@@ -694,7 +669,6 @@ export function Sidebar() {
       : entry.title === "新会话"
         ? msg("新会话")
         : entry.title;
-  const showHarness = new Set(allEntries.map((entry) => entry.harness)).size > 1;
   const activeCwd = activeTabId ? tabs[activeTabId]?.cwd : undefined;
   const allProjects = useMemo(() => {
     const seen = new Set<string>();
@@ -749,6 +723,25 @@ export function Sidebar() {
 
   const filter = query.trim().toLowerCase();
   const harnessFilter = workspace.sidebarHarnessFilter;
+  const cards = useMemo(
+    () => cardsView ? buildProjectCards(allProjects, allEntries, workspace) : [],
+    [cardsView, allProjects, allEntries, workspace],
+  );
+  const selectedProject = cardsView && cards.some(card => card.cwd === sidebarProject) ? sidebarProject : null;
+  const inSelectedProject = (entry: Entry) => !selectedProject ||
+    resolveTopLevelProjectCwd(entry.cwd, workspace.worktreeSpaces) === selectedProject;
+
+  // Follow navigation from outside the list without overriding a manual filter on the current tab.
+  const lastTab = useRef(currentTab);
+  useEffect(() => {
+    const changed = lastTab.current !== currentTab;
+    lastTab.current = currentTab;
+    if (!cardsView || !sidebarProject) return;
+    const cwd = currentTab && tabs[currentTab]?.cwd;
+    if (changed && cwd) setSidebarProject(resolveTopLevelProjectCwd(cwd, workspace.worktreeSpaces));
+    else if (!selectedProject) setSidebarProject(null);
+  }, [cardsView, currentTab, selectedProject, sidebarProject, tabs, workspace.worktreeSpaces, setSidebarProject]);
+
   const searchSourceRef = useRef({ entries: allEntries, tabs });
   searchSourceRef.current = { entries: allEntries, tabs };
   useEffect(() => {
@@ -758,11 +751,11 @@ export function Sidebar() {
     const timer = window.setTimeout(() => {
       const source = searchSourceRef.current;
       void searchSessionHistory({ query, entries: source.entries.filter(entry =>
-        harnessFilter === "all" || entry.harness === harnessFilter), tabs: source.tabs,
+        (harnessFilter === "all" || entry.harness === harnessFilter) && inSelectedProject(entry)), tabs: source.tabs,
         signal: controller.signal, onProgress: setBodySearch });
     }, 250);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [query, harnessFilter, sessions]);
+  }, [query, harnessFilter, sessions, selectedProject, workspace.worktreeSpaces]);
 
   const matchesFilter = (entry: Entry) =>
     (harnessFilter === "all" || entry.harness === harnessFilter) && (!filter ||
@@ -800,6 +793,11 @@ export function Sidebar() {
   const flatActiveEntries = useMemo(
     () => [...pinnedActiveEntries, ...unpinnedActiveEntries],
     [pinnedActiveEntries, unpinnedActiveEntries],
+  );
+
+  const sections = useMemo(
+    () => cardsView ? cardSections(flatActiveEntries.filter(inSelectedProject), now) : [],
+    [cardsView, flatActiveEntries, selectedProject, workspace.worktreeSpaces, now, lang],
   );
 
   const groupedActiveProjects = useMemo<ProjectGroup[]>(
@@ -1324,7 +1322,7 @@ export function Sidebar() {
         ? msg("已归档")
         : workspace.sidebarView === "flat"
           ? msg("平铺列表")
-          : msg("项目");
+          : cardsView ? msg("工作区") : msg("项目");
 
   const renderSessionList = (
     entries: Entry[],
@@ -1366,8 +1364,8 @@ export function Sidebar() {
           const active = entry.tabId !== null && entry.tabId === activeTabId;
           const editing = renamingKey === entry.key;
           const displayTitle = entryTitle(entry);
-          const subtitle = showProjectSubtitle ? entryProjectSubtitle(entry) : undefined;
-          const tooltip = options?.showProject
+          const subtitle = showProjectSubtitle || (cardsView && spacePaths.has(entry.cwd)) ? entryProjectSubtitle(entry) : undefined;
+          const tooltip = options?.showProject || cardsView
             ? `${displayTitle}\n${entryProjectSubtitle(entry)} · ${entry.cwd}`
             : displayTitle;
           return (
@@ -1383,7 +1381,6 @@ export function Sidebar() {
               menuOpen={rowMenu?.entry.key === entry.key}
               reorderEnabled={reorderEnabled}
               now={now}
-              showHarness={showHarness}
               outerRef={(el) => {
                 if (el) sessionRowElsRef.current.set(entry.key, el);
                 else sessionRowElsRef.current.delete(entry.key);
@@ -1526,10 +1523,21 @@ export function Sidebar() {
           )}
         </div>
 
-        <TaskEntry />
-        <ScheduleEntry />
-        <UsageEntry />
-        <AutomationEntry />
+        {workspace.sidebarView === "cards" ? (
+          <div className="flex items-center justify-around">
+            <TaskEntry rail />
+            <ScheduleEntry rail />
+            <UsageEntry rail />
+            <AutomationEntry rail />
+          </div>
+        ) : (
+          <>
+            <TaskEntry />
+            <ScheduleEntry />
+            <UsageEntry />
+            <AutomationEntry />
+          </>
+        )}
         {/* Seamless search row */}
         <div className="nav-row group/search flex min-h-[34px] items-center px-2 focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
           <IconSearch size={15} />
@@ -1615,7 +1623,7 @@ export function Sidebar() {
           <span className="sidebar-caption text-muted">{modeLabel}</span>
           <div className="flex items-center gap-0.5">
             {workspace.sidebarTab !== "projects" &&
-              workspace.sidebarView === "grouped" &&
+              groupedView &&
               currentGroups.length > 0 && (
                 <button
                   type="button"
@@ -1662,31 +1670,20 @@ export function Sidebar() {
                     ))}
                     <div className="my-1 border-t border-line" />
                     <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">{msg("视图")}</div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSidebarView("flat" as SidebarView);
-                        setViewMenuOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
-                    >
-                      <IconList size={13.5} className="text-muted" />
-                      <span className="flex-1">{msg("平铺列表")}</span>
-                      {workspace.sidebarView === "flat" && <IconCheck size={13} className="text-ink-strong" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSidebarView("grouped" as SidebarView);
-                        setViewMenuOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
-                    >
-                      <IconLayers size={13.5} className="text-muted" />
-                      <span className="flex-1">{msg("按项目分组")}</span>
-                      {workspace.sidebarView === "grouped" && <IconCheck size={13} className="text-ink-strong" />}
-                    </button>
-
+                    {([
+                      ["flat", msg("平铺列表"), IconList],
+                      ["grouped", msg("按项目分组"), IconLayers],
+                      ["cards", msg("项目卡片"), IconGrid],
+                    ] as const).map(([view, label, Icon]) => (
+                      <button key={view} type="button"
+                        onClick={() => { setSidebarView(view); setViewMenuOpen(false); }}
+                        className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                      >
+                        <Icon size={13.5} className="text-muted" />
+                        <span className="flex-1">{label}</span>
+                        {workspace.sidebarView === view && <IconCheck size={13} className="text-ink-strong" />}
+                      </button>
+                    ))}
                     <div className="my-1 border-t border-line" />
                     <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">{msg("排序")}</div>
                     <button
@@ -1712,7 +1709,7 @@ export function Sidebar() {
                       {workspace.sidebarSort === "recent" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
 
-                    {workspace.sidebarView === "grouped" && currentGroups.length > 0 && (
+                    {groupedView && currentGroups.length > 0 && (
                       <>
                         <div className="my-1 border-t border-line" />
                         <button
@@ -1739,6 +1736,12 @@ export function Sidebar() {
             <button type="button" aria-label={msg("显示全部智能体")} onClick={() => setSidebarHarnessFilter("all")}><IconX size={12} /></button>
           </span>
         </div>}
+        {cardsView && !filter && <ProjectCards cards={cards} selected={selectedProject} projectLabel={projectLabel}
+          onSelect={setSidebarProject} />}
+        {filter && selectedProject && <button type="button" onClick={() => setSidebarProject(null)}
+          className="mb-1 flex max-w-full items-center gap-1 rounded-full bg-active px-2 py-0.5 text-ui-xs text-muted">
+          <span className="truncate">{projectLabel(selectedProject)}</span><IconX size={12} />
+        </button>}
         {filter && <div className="sidebar-caption px-2 pb-1 text-muted">{msg("会话标题和项目")}</div>}
         <div className={`relative isolate ${filter ? "max-h-[35vh] overflow-y-auto" : ""}`}>
           <HoverHighlight />
@@ -1992,6 +1995,19 @@ export function Sidebar() {
               )}
             </>
           )
+        ) : cardsView ? (
+          sections.length === 0 ? (
+            <div className="px-3 py-6 text-center text-ui-sm text-subtle">
+              {filter ? msg("没有匹配的会话") : harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : msg("暂无会话")}
+            </div>
+          ) : sections.map(([id, section]) => (
+            <section key={id} className="mb-3">
+              <h3 className="px-2 pb-1 text-ui-sm font-medium text-muted">{section.label}</h3>
+              <div className="flex flex-col gap-0.5">
+                {renderSessionList(section.entries, `cards:${id}`)}
+              </div>
+            </section>
+          ))
         ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
           <div className="px-3 py-8 text-center text-ui-sm text-subtle">
             {filter ? msg("没有匹配的会话") : harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : msg("点击上方「新建会话」开始")}
@@ -2505,12 +2521,11 @@ export function Sidebar() {
             )
           ) : (
             <div className="flex min-w-0 flex-1 items-center gap-2">
-              <StatusIndicator status={dragState.entry.status} />
-              {showHarness &&
-                <HarnessIcon id={dragState.entry.harness} size={11} className="text-subtle" />}
+              <HarnessIcon id={dragState.entry.harness} size={14} className="text-muted" />
               <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
                 {entryTitle(dragState.entry)}
               </span>
+              <SidebarStatus entry={dragState.entry} />
             </div>
           )}
         </div>

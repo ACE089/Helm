@@ -1825,6 +1825,7 @@ export function createMockBridge(scenario: string): Bridge {
   const permissionWaiters = new Map<string, { tabId: string; toolUseId: string; resolve: (decision: PermissionDecision) => void }>();
   const lastPrompts = new Map<string, string>();
   const tabCwds = new Map<string, string>();
+  const tabResumeSessionIds = new Map<string, string>();
   const recordedSessions = new Map<string, { cwd: string; lines: Record<string, unknown>[] }>();
 
   const enqueueStdin = (tabId: string, text: string) => {
@@ -2073,7 +2074,7 @@ export function createMockBridge(scenario: string): Bridge {
 
   async function replayExtendedThinking(tabId: string, promptText: string, state: MockRunState) {
     const tabCwd = tabCwds.get(tabId) ?? "/Users/demo/app";
-    const sessionId = `mock-thinking-${tabId}`;
+    const sessionId = tabResumeSessionIds.get(tabId) ?? `mock-thinking-${tabId}`;
     if (!recordedSessions.has(sessionId)) {
       recordedSessions.set(sessionId, { cwd: tabCwd, lines: [] });
       emit(tabId, {
@@ -2558,7 +2559,10 @@ export function createMockBridge(scenario: string): Bridge {
         continue;
       }
       if (message.type === "system" && message.subtype === "init" && typeof message.session_id === "string") {
-        activeSessionId = message.session_id;
+        activeSessionId = tabResumeSessionIds.get(tabId) ?? message.session_id;
+        if (activeSessionId !== message.session_id) {
+          message.session_id = activeSessionId;
+        }
         if (!recordedSessions.has(activeSessionId)) {
           recordedSessions.set(activeSessionId, { cwd: tabCwd, lines: [] });
         }
@@ -3061,6 +3065,7 @@ export function createMockBridge(scenario: string): Bridge {
     stdinQueues.delete(tabId);
     tabTurnCounters.delete(tabId);
     tabCwds.delete(tabId);
+    tabResumeSessionIds.delete(tabId);
     lastPrompts.delete(tabId);
   };
 
@@ -3823,6 +3828,8 @@ export function createMockBridge(scenario: string): Bridge {
       stdinQueues.delete(args.tabId);
       tabTurnCounters.set(args.tabId, 0);
       tabCwds.set(args.tabId, args.cwd);
+      if (args.resumeSessionId) tabResumeSessionIds.set(args.tabId, args.resumeSessionId);
+      else tabResumeSessionIds.delete(args.tabId);
       emit(args.tabId, { kind: "init", response: { ...initFromFixture(), current_permission_mode: args.mode } });
     },
     sendUserMessage: async (tabId, text, _images, routerMode) => {

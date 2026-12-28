@@ -3,8 +3,17 @@ import { useApp } from "../app-store";
 import { attachmentDisplayLabel } from "../chat/composer-model";
 import { harnessLabel } from "../harness";
 import { msg, useUiLanguage } from "../locale";
-import { dueAt, type ScheduledMessage, type ScheduleRun } from "../schedule";
-import { deleteSchedule, loadSchedules, openScheduledChat, pauseSchedule, useSchedules } from "../scheduled-messages";
+import { dueAt, isSessionSchedule, type ScheduledMessage, type ScheduleRun } from "../schedule";
+import {
+  deleteSchedule,
+  isScheduleTargetAvailable,
+  loadSchedules,
+  openScheduledChat,
+  openScheduledTarget,
+  pauseSchedule,
+  resolveScheduleTargetTitle,
+  useSchedules,
+} from "../scheduled-messages";
 import {
   HarnessIcon, IconArrowLeft, IconArrowRight, IconClock, IconFileDiff,
   IconGitBranch, IconGitCommit, IconHistory, IconPaperclip, IconPause, IconPlay, IconPlus, IconSearch, IconTrash, IconX,
@@ -49,9 +58,28 @@ function runLabel(run: ScheduleRun) {
 }
 
 function RunRow({ run }: { run: ScheduleRun }) {
-  const hasTab = useApp(s => !!s.tabs[run.tabId]);
-  const pending = useApp(s => !!s.tabs[run.tabId]?.chat.pending.length);
-  const canOpen = hasTab || !!run.sessionId;
+  const liveTab = useApp(s => {
+    if (run.sessionId) {
+      const bySession = Object.values(s.tabs).find(
+        item => item.harness === run.harness && item.cwd === run.cwd && item.chat.sessionId === run.sessionId,
+      );
+      if (bySession) return bySession;
+    }
+    if (run.tabId) {
+      const byTab = s.tabs[run.tabId];
+      if (
+        byTab &&
+        byTab.harness === run.harness &&
+        byTab.cwd === run.cwd &&
+        (!run.sessionId || byTab.chat.sessionId === run.sessionId)
+      ) {
+        return byTab;
+      }
+    }
+    return undefined;
+  });
+  const pending = run.status === "running" && Boolean(liveTab?.chat.pending.length);
+  const canOpen = Boolean(liveTab) || !!run.sessionId;
   return (
     <li>
       <button type="button" disabled={!canOpen} onClick={() => void openScheduledChat(run)}
@@ -76,6 +104,9 @@ function RunRow({ run }: { run: ScheduleRun }) {
 function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number; edit: () => void }) {
   const [expanded, setExpanded] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const sessionTargeted = isSessionSchedule(plan);
+  const targetTitle = useApp(s => (sessionTargeted ? resolveScheduleTargetTitle(plan, s) : ""));
+  const targetAvailable = useApp(s => (sessionTargeted ? isScheduleTargetAvailable(plan, s) : true));
   const paused = plan.status === "paused";
   const next = dueAt(plan);
   const last = plan.runs[0];
@@ -96,13 +127,20 @@ function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number;
               {last && (running || last.status !== "completed") &&
                 <span className={`shrink-0 text-ui-sm ${running ? "text-blue" : "text-danger"}`}>{runLabel(last)}</span>}
             </div>
-            <div className="mt-0.5 truncate text-ui-sm text-muted" title={plan.cwd}>
-              {projectFolderName(plan.cwd)} · {harnessLabel(plan.runtime.harness)} · {ruleLabel(plan.rule)}
+            <div className="mt-0.5 truncate text-ui-sm text-muted" title={sessionTargeted ? `${targetTitle} · ${plan.cwd}` : plan.cwd}>
+              {projectFolderName(plan.cwd)} · {harnessLabel(plan.runtime.harness)}
+              {sessionTargeted && ` · ${msg("原会话：{title}", { title: targetTitle })}`}
+              {" · "}{ruleLabel(plan.rule)}
             </div>
             <div className="mt-0.5 text-ui-sm tabular-nums text-muted @min-[680px]:hidden">{when}</div>
           </div>
           <div className="hidden max-w-[45%] truncate text-ui-sm tabular-nums text-muted @min-[680px]:block">{when}</div>
         </button>
+        {sessionTargeted && targetAvailable && (
+          <Action label={msg("打开原会话")} onClick={() => void openScheduledTarget(plan)}>
+            <IconArrowRight size={15} />
+          </Action>
+        )}
         {plan.status !== "completed" && (
           <Action label={paused ? msg("恢复定时发送") : msg("暂停定时发送")}
             onClick={() => pauseSchedule(plan.id, !paused)}>
@@ -116,7 +154,9 @@ function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number;
       </div>
       {deleting && (
         <div className="mx-2 mb-2 flex flex-wrap items-center gap-2 rounded-xl bg-hover px-3 py-2 text-ui-sm">
-          <p className="min-w-0 flex-1">{msg("删除这条定时消息？已创建的会话会保留。")}</p>
+          <p className="min-w-0 flex-1">
+            {sessionTargeted ? msg("删除这条定时消息？原会话会保留。") : msg("删除这条定时消息？已创建的会话会保留。")}
+          </p>
           <button type="button" className="rounded-md px-2 py-1 text-muted hover:bg-hover" onClick={() => setDeleting(false)}>{msg("取消")}</button>
           <button type="button" className="rounded-md px-2 py-1 font-medium text-danger hover:bg-hover"
             onClick={() => deleteSchedule(plan.id)}>{msg("确认删除")}</button>
@@ -135,8 +175,15 @@ function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number;
             </div>
           )}
           <div className="flex items-center gap-1.5 px-2 pt-1 text-ui-sm font-medium"><IconHistory size={13} />{msg("运行历史")}</div>
-          {last ? <ul>{plan.runs.map(run => <RunRow key={run.tabId} run={run} />)}</ul>
-            : <p className="px-2 py-2 text-ui-sm text-muted">{msg("暂无运行记录")}</p>}
+          {last ? (
+            <ul>
+              {plan.runs.map((run, index) => (
+                <RunRow key={run.id ?? `${run.at}-${run.tabId}-${index}`} run={run} />
+              ))}
+            </ul>
+          ) : (
+            <p className="px-2 py-2 text-ui-sm text-muted">{msg("暂无运行记录")}</p>
+          )}
         </div>
       )}
     </article>
@@ -150,9 +197,18 @@ export function SchedulesPage() {
   const [filter, setFilter] = useState<ScheduledMessage["status"] | "all">("all");
   const [editor, setEditor] = useState<{ plan?: ScheduledMessage; seed?: ScheduleSeed }>();
   const now = useNow(plans.length ? 15_000 : null);
+  const appTabs = useApp(s => s.tabs);
+  const appSessions = useApp(s => s.sessions);
+  const appWorkspace = useApp(s => s.workspace);
   const search = query.trim().toLowerCase();
   const shown = plans.filter(plan => (filter === "all" || filter === plan.status) &&
-    [plan.title, plan.message, plan.cwd, harnessLabel(plan.runtime.harness)].some(value => value.toLowerCase().includes(search)));
+    [
+      plan.title,
+      plan.message,
+      plan.cwd,
+      harnessLabel(plan.runtime.harness),
+      resolveScheduleTargetTitle(plan, { tabs: appTabs, sessions: appSessions, workspace: appWorkspace }),
+    ].some(value => value.toLowerCase().includes(search)));
   const groups = [
     ["active", msg("已开启")], ["paused", msg("已暂停")], ["completed", msg("已完成")],
   ] as const;
@@ -181,7 +237,9 @@ export function SchedulesPage() {
               </button>
             </div>
           </div>
-          <p className="mt-2 text-ui leading-relaxed text-muted">{msg("按本机时间在新会话中发送。请保持 Helm 运行，错过多次只补发一次。")}</p>
+          <p className="mt-2 text-ui leading-relaxed text-muted">
+            {msg("按本机时间自动发送消息。从此处新建会发送到新会话，从聊天创建会发送到原会话。请保持 Helm 运行，错过多次只补发一次。")}
+          </p>
           {storageError && (
             <div role="alert" className="mt-6 flex items-center gap-2 text-ui text-danger">
               {msg("无法读写定时消息，已停止自动发送")}

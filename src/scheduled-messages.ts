@@ -1,12 +1,34 @@
 import { create } from "zustand";
-import { hasScheduleSlot, isScheduleRuntimePending, sendScheduledMessage, useApp, type TabState } from "./app-store";
+import {
+  findScheduleTargetSession,
+  findScheduleTargetTab,
+  hasScheduleSlot,
+  isScheduleRuntimePending,
+  isScheduleSessionDiscoveryPending,
+  isTabBusyForSchedule,
+  rejectsImages,
+  sendScheduledMessage,
+  setScheduleWakeCallback,
+  useApp,
+  WELCOME_TAB_ID,
+  type AppState,
+  type TabState,
+} from "./app-store";
 import { bridge } from "./bridge";
 import type { AttachmentItem } from "./chat/composer-model";
 import { msg } from "./locale";
 import { routerPath } from "./router/ledger";
 import {
-  dueAt, nextOccurrence, scheduleAttachmentIssue, validInput, validPlan,
-  type ScheduleInput, type ScheduledMessage, type ScheduleRun,
+  dueAt,
+  isSessionSchedule,
+  nextOccurrence,
+  scheduleAttachmentIssue,
+  validInput,
+  validPlan,
+  type ScheduleInput,
+  type ScheduledMessage,
+  type ScheduleRun,
+  type ScheduleTarget,
 } from "./schedule";
 import { readAttachments, removeImages, storeAttachments } from "./schedule-images";
 
@@ -20,6 +42,94 @@ interface ScheduleState {
 }
 
 export const useSchedules = create<ScheduleState>(() => ({ plans: [], ready: false, storageError: false }));
+
+interface ActiveRun {
+  planId: string;
+  runId: string;
+  tabId: string;
+  phase: "preparing" | "active";
+}
+
+const activeRuns = new Map<string, ActiveRun>();
+const reading = new Set<ScheduledMessage>();
+let scheduleWake: (() => void) | null = null;
+
+function tabDisplayTitle(tab: TabState): string {
+  return (
+    tab.title ||
+    tab.chat.items.find((item) => item.kind === "user")?.text.slice(0, 52) ||
+    tab.startingPrompt?.slice(0, 52) ||
+    ""
+  ).trim();
+}
+
+export function scheduleTargetForTab(
+  tab: TabState,
+  state: Pick<AppState, "workspace"> = useApp.getState(),
+): ScheduleTarget | undefined {
+  if (!tab.id || tab.id === WELCOME_TAB_ID || !tab.chat.sessionId) return undefined;
+  const alias = state.workspace.sessionAliases[tab.chat.sessionId] ?? state.workspace.sessionAliases[tab.id];
+  const title = (alias || tabDisplayTitle(tab)).trim();
+  return {
+    kind: "session",
+    tabId: tab.id,
+    sessionId: tab.chat.sessionId,
+    ...(title ? { title } : {}),
+  };
+}
+
+export function resolveScheduleTargetTitle(
+  plan: Pick<ScheduledMessage, "cwd" | "runtime" | "target">,
+  state: Pick<AppState, "tabs" | "sessions" | "workspace"> = useApp.getState(),
+): string {
+  if (!isSessionSchedule(plan)) return "";
+  const liveTab = findScheduleTargetTab(state, plan);
+  const summary = findScheduleTargetSession(state, plan);
+  const aliases = state.workspace.sessionAliases;
+  const alias =
+    (plan.target.sessionId && aliases[plan.target.sessionId]) ||
+    (liveTab?.chat.sessionId && aliases[liveTab.chat.sessionId]) ||
+    (liveTab && aliases[liveTab.id]) ||
+    (plan.target.tabId && aliases[plan.target.tabId]);
+  const savedTitle = plan.target.title && plan.target.title !== "新会话" ? plan.target.title : "";
+  return alias || (liveTab ? tabDisplayTitle(liveTab) : "") || summary?.title || savedTitle || msg("当前会话");
+}
+
+export function isScheduleTargetAvailable(
+  plan: Pick<ScheduledMessage, "cwd" | "runtime" | "target">,
+  state: Pick<
+    AppState,
+    "tabs" | "sessions" | "booted" | "switchingGuard" | "sessionsLoaded" | "plugins" | "pluginsLoaded" | "harnessStatuses"
+  > = useApp.getState(),
+): boolean {
+  if (!isSessionSchedule(plan)) return true;
+  if (findScheduleTargetTab(state, plan)) return true;
+  if (plan.target.sessionId && findScheduleTargetSession(state, plan)) return true;
+  if (plan.target.sessionId && isScheduleSessionDiscoveryPending(plan.runtime.harness, state)) return true;
+  return false;
+}
+
+function sameSessionTarget(
+  a: Pick<ScheduledMessage, "cwd" | "runtime" | "target">,
+  b: Pick<ScheduledMessage, "cwd" | "runtime" | "target">,
+): boolean {
+  if (!isSessionSchedule(a) || !isSessionSchedule(b)) return false;
+  return (
+    a.runtime.harness === b.runtime.harness &&
+    a.cwd === b.cwd &&
+    a.target.sessionId === b.target.sessionId
+  );
+}
+
+function hasCompetingSessionRun(plan: ScheduledMessage, plans: readonly ScheduledMessage[]): boolean {
+  if (!isSessionSchedule(plan)) return false;
+  for (const other of plans) {
+    if (other === plan || other.id === plan.id) continue;
+    if (!sameSessionTarget(plan, other)) continue;
+    if (other.runs[0]?.status === "running" || reading.has(other)) return true;
+  }
+  return false;
+}
 
 // A scheduled prompt is an explicit local user action. Never discover plans
 // from a project or infer permission to send from a restored draft or queue.
@@ -42,6 +152,8 @@ function persist(plans: ScheduledMessage[]): boolean {
 }
 
 export function loadSchedules() {
+  activeRuns.clear();
+  reading.clear();
   try {
     const plans: ScheduledMessage[] = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
     if (!Array.isArray(plans) || !plans.every(validPlan) ||
@@ -67,8 +179,29 @@ function discardImages(items?: AttachmentItem[]) {
   void removeImages(items).catch(() => useApp.getState().showToast(msg("未能清理定时消息的本地图片"), "warn"));
 }
 
+function enrichTargetFromLiveTab(input: ScheduleInput, state: AppState): ScheduleTarget | undefined {
+  if (!isSessionSchedule(input)) return undefined;
+  const liveTab = findScheduleTargetTab(state, input);
+  if (!liveTab) return input.target;
+  const sessionId = liveTab.chat.sessionId || input.target.sessionId;
+  const alias = state.workspace.sessionAliases[sessionId] ?? state.workspace.sessionAliases[liveTab.id];
+  const savedTitle = input.target.title && input.target.title !== "新会话" ? input.target.title : "";
+  const title = (alias || tabDisplayTitle(liveTab) || savedTitle).trim();
+  return {
+    kind: "session",
+    tabId: liveTab.id,
+    sessionId,
+    ...(title ? { title } : {}),
+  };
+}
+
 export async function saveSchedule(input: ScheduleInput, id?: string, now?: number): Promise<boolean> {
   if (!validInput(input) || routerPath(input.cwd) || scheduleAttachmentIssue(input.runtime.harness, input.attachments)) return false;
+  const initialState = useApp.getState();
+  if (isSessionSchedule(input)) {
+    const liveTab = findScheduleTargetTab(initialState, input);
+    if (liveTab && rejectsImages(liveTab) && input.attachments?.some(item => item.kind === "image")) return false;
+  }
   let attachments: AttachmentItem[] | undefined;
   if (input.attachments?.length) {
     try {
@@ -81,12 +214,26 @@ export async function saveSchedule(input: ScheduleInput, id?: string, now?: numb
   const { plans, ready, storageError } = useSchedules.getState();
   const previous = plans.find(plan => plan.id === id);
   const cursor = now ?? Date.now();
-  if (!ready || storageError || (id && !previous) || routerPath(input.cwd) || nextOccurrence(input.rule, cursor) === null) {
+  const latestState = useApp.getState();
+  const target = enrichTargetFromLiveTab(input, latestState);
+  const liveTab = target ? findScheduleTargetTab(latestState, { ...input, target }) : undefined;
+  if (
+    !ready ||
+    storageError ||
+    (id && !previous) ||
+    routerPath(input.cwd) ||
+    nextOccurrence(input.rule, cursor) === null ||
+    (liveTab && rejectsImages(liveTab) && attachments?.some(item => item.kind === "image"))
+  ) {
     discardImages(attachments);
     return false;
   }
   const saved: ScheduledMessage = {
-    ...input, attachments, id: previous?.id ?? crypto.randomUUID(), cursor,
+    ...input,
+    ...(target ? { target } : {}),
+    attachments,
+    id: previous?.id ?? crypto.randomUUID(),
+    cursor,
     antigravityAutoSend: input.runtime.harness === "antigravity" ? true : undefined,
     status: previous?.status === "paused" ? "paused" : "active",
     runs: previous?.runs ?? [],
@@ -110,52 +257,280 @@ export function pauseSchedule(id: string, paused: boolean, now = Date.now()): bo
 
 export function deleteSchedule(id: string) {
   const { plans } = useSchedules.getState();
+  const removed = plans.find(plan => plan.id === id);
   if (!persist(plans.filter(plan => plan.id !== id))) return false;
-  discardImages(plans.find(plan => plan.id === id)?.attachments);
+  for (const [runId, active] of activeRuns) {
+    if (active.planId === id) activeRuns.delete(runId);
+  }
+  discardImages(removed?.attachments);
   return true;
 }
 
-function recordRun(id: string, update: Partial<ScheduleRun>) {
+function matchesRun(run: ScheduleRun | undefined, runId: string, tabId?: string): run is ScheduleRun {
+  if (!run || run.status !== "running") return false;
+  if (run.id) return run.id === runId;
+  return Boolean(tabId && run.tabId === tabId);
+}
+
+function updateRunTarget(planId: string, runId: string, tabId: string, sessionId?: string) {
   const { plans } = useSchedules.getState();
-  const plan = plans.find(item => item.id === id);
+  const plan = plans.find(item => item.id === planId);
   const run = plan?.runs[0];
-  if (!plan || !run || run.status !== "running" || run.tabId !== update.tabId) return;
+  if (!plan || !matchesRun(run, runId, run?.tabId)) return;
+  const nextRun: ScheduleRun = {
+    ...run,
+    tabId,
+    ...(sessionId ? { sessionId } : {}),
+  };
+  const nextTarget = isSessionSchedule(plan)
+    ? {
+        ...plan.target,
+        tabId,
+        ...(sessionId ? { sessionId } : {}),
+      }
+    : undefined;
+  const runChanged = nextRun.tabId !== run.tabId || nextRun.sessionId !== run.sessionId;
+  const targetChanged = Boolean(
+    nextTarget &&
+      (nextTarget.tabId !== plan.target?.tabId || nextTarget.sessionId !== plan.target?.sessionId),
+  );
+  if (!runChanged && !targetChanged) return;
+  persist(plans.map(item => item === plan ? {
+    ...plan,
+    ...(nextTarget ? { target: nextTarget } : {}),
+    runs: [nextRun, ...plan.runs.slice(1)],
+  } : item));
+}
+
+function recordRun(planId: string, runId: string, update: Partial<ScheduleRun>) {
+  const { plans } = useSchedules.getState();
+  const plan = plans.find(item => item.id === planId);
+  const run = plan?.runs[0];
+  if (!plan || !matchesRun(run, runId, update.tabId)) {
+    if (update.status && update.status !== "running") activeRuns.delete(runId);
+    return;
+  }
   const next = { ...run, ...update };
-  if (next.status === run.status && next.sessionId === run.sessionId) return;
+  if (next.status !== "running") activeRuns.delete(runId);
+  const nextTarget =
+    isSessionSchedule(plan) && next.sessionId && !plan.target.sessionId
+      ? { ...plan.target, sessionId: next.sessionId }
+      : plan.target;
+  if (
+    next.status === run.status &&
+    next.sessionId === run.sessionId &&
+    next.tabId === run.tabId &&
+    nextTarget === plan.target
+  ) {
+    return;
+  }
   if (next.status === "failed") {
     useApp.getState().showToast(msg("定时消息「{title}」发送失败，请查看运行历史", { title: plan.title }), "error");
   }
-  persist(plans.map(item => item === plan ? { ...plan, runs: [next, ...plan.runs.slice(1)] } : item));
+  persist(plans.map(item => item === plan ? {
+    ...plan,
+    ...(nextTarget ? { target: nextTarget } : {}),
+    runs: [next, ...plan.runs.slice(1)],
+  } : item));
 }
 
-function observeRun(id: string, tabId: string, tab?: TabState) {
-  const status = !tab ? "interrupted" : tab.lastError || tab.task?.failedAt ? "failed"
+function observeRun(planId: string, runId: string, tabId: string, tab?: TabState, settled = false) {
+  const active = activeRuns.get(runId);
+  if (active) {
+    if (active.phase === "preparing") {
+      if (tab && tab.task?.scheduleRunId === runId) {
+        active.phase = "active";
+      } else if (!settled) {
+        return;
+      } else {
+        recordRun(planId, runId, {
+          tabId,
+          status: "interrupted",
+          ...(tab?.chat.sessionId && { sessionId: tab.chat.sessionId }),
+        });
+        return;
+      }
+    }
+    if (!tab) {
+      recordRun(planId, runId, { tabId, status: "interrupted" });
+      return;
+    }
+    if (tab.task?.scheduleRunId !== runId) {
+      recordRun(planId, runId, {
+        tabId,
+        status: "interrupted",
+        ...(tab.chat.sessionId && { sessionId: tab.chat.sessionId }),
+      });
+      return;
+    }
+  }
+  const abortedIdle = Boolean(
+    tab &&
+      (settled || active?.phase === "active") &&
+      tab.chat.status === "idle" &&
+      !tab.sending &&
+      !tab.startingPrompt,
+  );
+  const status = !tab ? "interrupted"
+    : tab.lastError || tab.task?.failedAt ? "failed"
     : tab.task?.finished ? "completed"
-    : tab.task?.paused || tab.chat.status === "exited" ? "interrupted" : "running";
-  recordRun(id, {
-    tabId, status,
+    : tab.task?.paused || (tab.chat.status === "exited" && tab.sending !== "reconnecting") || abortedIdle ? "interrupted"
+    : "running";
+  recordRun(planId, runId, {
+    tabId,
+    status,
     ...(tab?.chat.sessionId && { sessionId: tab.chat.sessionId }),
     ...(status === "failed" && { error: tab?.task?.error?.slice(0, 400) }),
   });
 }
 
-const reading = new WeakSet<ScheduledMessage>();
+function bindScheduledSessionTargets(
+  tabs: Record<string, TabState>,
+  previousTabs: Record<string, TabState>,
+) {
+  const { plans, ready, storageError } = useSchedules.getState();
+  if (!ready || storageError || plans.length === 0) return;
+  let changed = false;
+  const nextPlans = plans.map((plan) => {
+    if (!isSessionSchedule(plan)) return plan;
+    const target = plan.target;
+    const byTabId = target.tabId ? tabs[target.tabId] : undefined;
+    if (byTabId && byTabId.harness === plan.runtime.harness && byTabId.cwd === plan.cwd) {
+      const prevTab = previousTabs[byTabId.id];
+      // Claude rewind to an earlier turn on the same tab can produce a replacement sessionId.
+      // If rewound all the way to empty (no sessionId), keep the prior sessionId so the plan
+      // stays schema-valid and explicitly reports the original session missing instead of
+      // binding to an uninitialized blank tab.
+      if (
+        prevTab &&
+        prevTab.chat.sessionId === target.sessionId &&
+        byTabId.chat.sessionId &&
+        byTabId.chat.sessionId !== prevTab.chat.sessionId
+      ) {
+        changed = true;
+        return {
+          ...plan,
+          target: {
+            ...target,
+            tabId: byTabId.id,
+            sessionId: byTabId.chat.sessionId,
+          },
+        };
+      }
+      return plan;
+    }
+    // If a closed session was reopened under a new tabId, track the live tabId.
+    if (target.sessionId) {
+      const reopened = Object.values(tabs).find(
+        (t) =>
+          t.harness === plan.runtime.harness &&
+          t.cwd === plan.cwd &&
+          t.chat.sessionId === target.sessionId,
+      );
+      if (reopened && reopened.id !== target.tabId) {
+        changed = true;
+        return {
+          ...plan,
+          target: { ...target, tabId: reopened.id },
+        };
+      }
+    }
+    return plan;
+  });
+  if (changed) persist(nextPlans);
+}
+
+function canClaimPlan(plan: ScheduledMessage, plans: readonly ScheduledMessage[]): "ready" | "wait" {
+  if (plan.runs[0]?.status === "running") return "wait";
+  if (isScheduleRuntimePending(plan.runtime.harness)) return "wait";
+  const state = useApp.getState();
+  if (!isSessionSchedule(plan)) {
+    return hasScheduleSlot("") ? "ready" : "wait";
+  }
+  if (hasCompetingSessionRun(plan, plans)) return "wait";
+  const targetTab = findScheduleTargetTab(state, plan);
+  if (targetTab) {
+    if (isTabBusyForSchedule(state, targetTab)) return "wait";
+    return hasScheduleSlot(targetTab.id) ? "ready" : "wait";
+  }
+  if (plan.target.sessionId) {
+    if (isScheduleSessionDiscoveryPending(plan.runtime.harness)) return "wait";
+    if (findScheduleTargetSession(state, plan) && !hasScheduleSlot("")) return "wait";
+  }
+  // Target is missing (or needs refreshSessions check): proceed to claim so
+  // delivery records a clear failure instead of silently hanging or creating a new chat.
+  return "ready";
+}
 
 // Only the same, still-active plan can be claimed after loading its attachments.
 // Reserve the slot synchronously with the claim, as for ordinary text sends.
 function claim(plan: ScheduledMessage, now: number, attachments?: AttachmentItem[], error?: string) {
   const { plans, ready, storageError } = useSchedules.getState();
-  if (!ready || storageError || !plans.includes(plan) || isScheduleRuntimePending(plan.runtime.harness) || !hasScheduleSlot()) return;
-  const tabId = "tab-" + crypto.randomUUID();
-  const run: ScheduleRun = { at: now, tabId, cwd: plan.cwd, harness: plan.runtime.harness, status: "running" };
+  if (!ready || storageError || !plans.includes(plan) || isScheduleRuntimePending(plan.runtime.harness)) return;
+  if (error) {
+    if (plan.runs[0]?.status === "running") return;
+  } else if (canClaimPlan(plan, plans) !== "ready") {
+    return;
+  }
+
+  const state = useApp.getState();
+  const runId = crypto.randomUUID();
+  const liveTab = isSessionSchedule(plan) ? findScheduleTargetTab(state, plan) : undefined;
+  const tabId = isSessionSchedule(plan)
+    ? (liveTab?.id ?? plan.target.tabId ?? "")
+    : "tab-" + crypto.randomUUID();
+  const sessionId = isSessionSchedule(plan)
+    ? (liveTab?.chat.sessionId ?? plan.target.sessionId)
+    : undefined;
+  const run: ScheduleRun = {
+    id: runId,
+    at: now,
+    tabId,
+    cwd: plan.cwd,
+    harness: plan.runtime.harness,
+    ...(sessionId ? { sessionId } : {}),
+    status: "running",
+  };
+  const nextTarget = isSessionSchedule(plan)
+    ? {
+        ...plan.target,
+        ...(liveTab ? { tabId: liveTab.id } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      }
+    : undefined;
   const claimed: ScheduledMessage = {
-    ...plan, cursor: now, status: plan.rule.frequency === "once" ? "completed" : "active",
+    ...plan,
+    ...(nextTarget ? { target: nextTarget } : {}),
+    cursor: now,
+    status: plan.rule.frequency === "once" ? "completed" : "active",
     runs: [run, ...plan.runs].slice(0, HISTORY_LIMIT),
   };
-  if (!persist(plans.map(item => item === plan ? claimed : item))) return;
-  if (error) return recordRun(plan.id, { tabId, status: "failed", error });
-  void sendScheduledMessage(tabId, { ...plan, attachments }).catch(error => {
-    recordRun(plan.id, { tabId, status: "failed", error: String(error instanceof Error ? error.message : error).slice(0, 400) });
+
+  activeRuns.set(runId, { planId: plan.id, runId, tabId, phase: "preparing" });
+  if (!persist(plans.map(item => item === plan ? claimed : item))) {
+    activeRuns.delete(runId);
+    return;
+  }
+  if (error) return recordRun(plan.id, runId, { tabId, status: "failed", error });
+
+  void sendScheduledMessage(tabId, { ...claimed, attachments }, {
+    runId,
+    onTargetTab: (actualTabId, actualSessionId) => {
+      const active = activeRuns.get(runId);
+      if (active) active.tabId = actualTabId;
+      updateRunTarget(plan.id, runId, actualTabId, actualSessionId);
+    },
+  }).then(() => {
+    const active = activeRuns.get(runId);
+    if (!active) return;
+    const latestTab = active.tabId ? useApp.getState().tabs[active.tabId] : undefined;
+    observeRun(plan.id, runId, active.tabId, latestTab, true);
+  }).catch((err) => {
+    recordRun(plan.id, runId, {
+      tabId: activeRuns.get(runId)?.tabId ?? tabId,
+      status: "failed",
+      error: String(err instanceof Error ? err.message : err).slice(0, 400),
+    });
   });
 }
 
@@ -176,6 +551,7 @@ async function prepareDelivery(plan: ScheduledMessage, now: number, items: Attac
     claim(plan, now, loaded);
   } finally {
     reading.delete(plan);
+    scheduleWake?.();
   }
 }
 
@@ -185,9 +561,9 @@ export function runDueMessages(now = Date.now()) {
   const due = plans.filter(plan => (dueAt(plan) ?? Infinity) <= now)
     .sort((a, b) => dueAt(a)! - dueAt(b)!);
   for (const plan of due) {
-    if (plan.runs[0]?.status === "running") continue;
-    if (isScheduleRuntimePending(plan.runtime.harness)) continue;
-    if (!hasScheduleSlot()) break;
+    const currentPlans = useSchedules.getState().plans;
+    if (!currentPlans.includes(plan)) continue;
+    if (canClaimPlan(plan, currentPlans) !== "ready") continue;
     if (!plan.attachments?.length) claim(plan, now);
     else if (!reading.has(plan)) void prepareDelivery(plan, now, plan.attachments);
   }
@@ -216,16 +592,28 @@ export function installSchedules() {
     queued = true;
     queueMicrotask(check);
   };
+  scheduleWake = wake;
+  setScheduleWakeCallback(wake);
   const offApp = useApp.subscribe((state, previous) => {
     if (state.tabs !== previous.tabs) {
+      bindScheduledSessionTargets(state.tabs, previous.tabs);
       for (const plan of useSchedules.getState().plans) {
         const run = plan.runs[0];
-        if (run?.status !== "running" || state.tabs[run.tabId] === previous.tabs[run.tabId]) continue;
-        observeRun(plan.id, run.tabId, state.tabs[run.tabId]);
+        if (run?.status !== "running") continue;
+        const runId = run.id ?? "";
+        const observedTabId = (runId && activeRuns.get(runId)?.tabId) || run.tabId;
+        if (!observedTabId) continue;
+        if (state.tabs[observedTabId] === previous.tabs[observedTabId]) continue;
+        observeRun(plan.id, runId, observedTabId, state.tabs[observedTabId]);
       }
     }
     if (blocked && (
       state.tabs !== previous.tabs ||
+      state.sessions !== previous.sessions ||
+      state.sessionsLoaded !== previous.sessionsLoaded ||
+      state.switchingModeTabs !== previous.switchingModeTabs ||
+      state.recallingTabs !== previous.recallingTabs ||
+      state.forkingTabs !== previous.forkingTabs ||
       state.settings !== previous.settings ||
       state.switchingGuard !== previous.switchingGuard ||
       state.guard !== previous.guard ||
@@ -243,6 +631,10 @@ export function installSchedules() {
   loadSchedules();
   return () => {
     disposed = true;
+    if (scheduleWake === wake) {
+      scheduleWake = null;
+      setScheduleWakeCallback(null);
+    }
     offApp();
     offSchedules();
     window.removeEventListener("focus", wake);
@@ -250,10 +642,27 @@ export function installSchedules() {
   };
 }
 
-export async function openScheduledChat(run: ScheduleRun) {
-  const findTab = (state: ReturnType<typeof useApp.getState>) =>
-    Object.values(state.tabs).find(item => item.harness === run.harness && item.cwd === run.cwd &&
-      (item.id === run.tabId || (run.sessionId && item.chat.sessionId === run.sessionId)));
+export async function openScheduledChat(run: Pick<ScheduleRun, "tabId" | "cwd" | "harness" | "sessionId">) {
+  const findTab = (state: ReturnType<typeof useApp.getState>) => {
+    if (run.sessionId) {
+      const bySession = Object.values(state.tabs).find(
+        item => item.harness === run.harness && item.cwd === run.cwd && item.chat.sessionId === run.sessionId,
+      );
+      if (bySession) return bySession;
+    }
+    if (run.tabId) {
+      const byTab = state.tabs[run.tabId];
+      if (
+        byTab &&
+        byTab.harness === run.harness &&
+        byTab.cwd === run.cwd &&
+        (!run.sessionId || byTab.chat.sessionId === run.sessionId)
+      ) {
+        return byTab;
+      }
+    }
+    return undefined;
+  };
   const findSession = (state: ReturnType<typeof useApp.getState>) =>
     run.sessionId
       ? state.sessions.find(item => (item.harness ?? "claude") === run.harness &&
@@ -264,7 +673,7 @@ export async function openScheduledChat(run: ScheduleRun) {
   const tab = findTab(state);
   if (tab) return state.selectTab(tab.id);
   let session = findSession(state);
-  if (!session && run.sessionId) {
+  if (!session && run.sessionId && run.harness === "claude") {
     await state.refreshSessions();
     const latest = useApp.getState();
     const latestTab = findTab(latest);
@@ -273,4 +682,14 @@ export async function openScheduledChat(run: ScheduleRun) {
   }
   if (session) return useApp.getState().openSession(session);
   useApp.getState().showToast(msg("暂时找不到原会话，可能已被移除"), "warn");
+}
+
+export async function openScheduledTarget(plan: Pick<ScheduledMessage, "cwd" | "runtime" | "target">) {
+  if (!isSessionSchedule(plan)) return;
+  await openScheduledChat({
+    tabId: plan.target.tabId ?? "",
+    cwd: plan.cwd,
+    harness: plan.runtime.harness,
+    sessionId: plan.target.sessionId,
+  });
 }
