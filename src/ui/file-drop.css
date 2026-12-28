@@ -38,6 +38,30 @@
     inset 0 0 0 1.5px var(--drop-edge),
     0 0 0 4px var(--drop-glow);
 }
+@supports (not (corner-shape: superellipse(1.7))) and (clip-path: shape(from 0% 0%, hline to 100%)) {
+  .composer-card > .file-drop-overlay,
+  .queued-dock > .file-drop-overlay {
+    clip-path: var(--sq-clip);
+  }
+  .composer-card > .file-drop-overlay[data-placement="bottom"] {
+    box-shadow: none;
+  }
+  .composer-card[data-file-drop] {
+    --sq-b: 1.5px;
+    --sq-ring-color: var(--drop-edge);
+    --sq-ring-gloss: transparent;
+    box-shadow: 0 0 14px var(--drop-glow), var(--composer-shadow-focus-soft);
+  }
+  .queued-dock[data-file-drop] {
+    --sq-b: 1.5px;
+    --sq-plate: var(--drop-tint);
+    --sq-ring-color: var(--drop-edge);
+    --sq-ring-gloss: transparent;
+    background-color: transparent;
+    border-color: transparent;
+    box-shadow: 0 0 12px var(--drop-glow);
+  }
+}
 .file-drop-overlay[data-placement="top"] {
   align-items: flex-start;
   padding: 4px 8px;

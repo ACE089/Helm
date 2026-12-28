@@ -33,7 +33,7 @@ export function AppUpdateCard() {
     : installing ? msg("正在更新…") + (percent ? ` ${percent}%` : "")
     : msg("有新版本可用");
   return (
-    <div className="mb-1 flex items-center gap-2 rounded-[12px] border border-line bg-surface-elevated p-2.5 shadow-[var(--raised-shadow)]">
+    <div className="sidebar-update mb-1 flex items-center gap-2 rounded-[13px] border border-line bg-surface-elevated p-2.5 shadow-[var(--raised-shadow)]">
       {installing ? (
         <span
           className="spinner !h-3.5 !w-3.5 shrink-0 !border-blue !border-t-transparent"

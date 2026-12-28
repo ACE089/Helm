@@ -1,6 +1,8 @@
 import type { TabState } from "../app-store";
 import type { HarnessId } from "../harness";
-import { projectNameOf, type Entry, type EntryStatus } from "../sidebar-order";
+import { routerPath } from "../router/ledger";
+import type { WorkspaceMeta } from "../settings";
+import { collectSidebarProjects, projectNameOf, resolveTopLevelProjectCwd, type Entry, type EntryStatus } from "../sidebar-order";
 import { groupOf } from "../tasks";
 
 export type PriorityStatus = "pending" | "error" | "running" | "unread";
@@ -23,6 +25,26 @@ export interface MenuAnchorRect {
   bottom: number;
   left: number;
   right: number;
+}
+
+export function collectVisibleSidebar({ entries, workspace, recentProjects, activeCwd, routerRoots }: {
+  entries: Entry[];
+  workspace: Pick<WorkspaceMeta, "managedProjects" | "worktreeSpaces">;
+  recentProjects: readonly string[];
+  activeCwd?: string;
+  routerRoots: readonly string[];
+}) {
+  if (!routerRoots.length) return { entries, ...collectSidebarProjects(entries, workspace, recentProjects, activeCwd) };
+
+  const isVisible = (cwd: string) => !routerPath(cwd, routerRoots) &&
+    !routerPath(resolveTopLevelProjectCwd(cwd, workspace.worktreeSpaces), routerRoots);
+  const visibleEntries = entries.filter(entry => isVisible(entry.cwd));
+  const { projects, removable } = collectSidebarProjects(visibleEntries, workspace, recentProjects, activeCwd);
+  return {
+    entries: visibleEntries,
+    projects: projects.filter(isVisible),
+    removable: new Set([...removable].filter(isVisible)),
+  };
 }
 
 /**

@@ -775,7 +775,7 @@ export function SideChatView({
         )}
         <div
           data-file-drop={fileDropZoneTone(isDragging, supportsAttachments)}
-          className="composer-card file-drop-zone relative isolate rounded-[20px] px-4 pb-2 pt-3.5"
+          className="composer-card file-drop-zone relative isolate px-4 pb-2 pt-3.5"
         >
           <ComposerWeather quiet={items.length > 0 || quotes.length > 0 || attachments.length > 0 || !canLaunch || running} />
           <FileDropHint
@@ -801,7 +801,7 @@ export function SideChatView({
                         title={previewTitle}
                         playIconSize={18}
                         onClick={() => setPreviewMediaId(att.id)}
-                        className="h-16 w-16 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
+                        className="continuous-media h-16 w-16 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
                         badge={
                           <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
                             {att.index}
@@ -852,7 +852,7 @@ export function SideChatView({
                       onClick={() => canPreviewImage && setPreviewMediaId(att.id)}
                       title={canPreviewImage ? previewTitle : att.name}
                       aria-label={canPreviewImage ? previewTitle : displayLabel}
-                      className="relative block h-16 w-16 cursor-zoom-in select-none overflow-hidden rounded-[12px] border border-line bg-surface transition-opacity hover:opacity-95 disabled:cursor-default"
+                      className="continuous-media relative block h-16 w-16 cursor-zoom-in select-none overflow-hidden rounded-[12px] border border-line bg-surface transition-opacity hover:opacity-95 disabled:cursor-default"
                     >
                       {att.data && att.mediaType ? (
                         <img
@@ -1406,7 +1406,7 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
               alt=""
               title={msg("双击查看大图")}
               onDoubleClick={() => setPreviewMediaIndex(idx)}
-              className="max-h-36 max-w-[220px] cursor-zoom-in rounded-[10px] border border-line object-cover transition-opacity hover:opacity-95"
+              className="continuous-media max-h-36 max-w-[220px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
             />
           ))}
           {videoAttachments.map((att, vIdx) => {
@@ -1424,7 +1424,7 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
                 }
                 playIconSize={20}
                 onClick={() => setPreviewMediaIndex(item.images.length + vIdx)}
-                className="h-24 w-40 cursor-pointer rounded-[10px] border border-line transition-opacity hover:opacity-95"
+                className="continuous-media h-24 w-40 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
                 badge={
                   <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pb-1 pt-3 text-[11px] text-white">
                     <span className="truncate font-medium">{att.name || label}</span>
@@ -1453,7 +1453,7 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
         </div>
       )}
       {(hasSegments || item.text) && (
-        <div className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
+        <div className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
           <UserBubbleContent segments={item.segments} text={item.text} />
         </div>
       )}

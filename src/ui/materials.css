@@ -1,47 +1,648 @@
 /* ============================================================================
-   1. iOS-Style Continuous Corners (Squircle Geometry)
-   Smooth G2-like transition from straight edges into rounded shoulders,
-   keeping circular buttons, pills, and status dots perfectly round.
+   1. iOS-Style Continuous Corners (Apple G2 Squircle Geometry)
+   Three-tier progressive system delivering authentic continuous curvature
+   from straight edges into rounded shoulders across every macOS WebKit and
+   modern browser runtime, keeping pills and circular controls round:
+     Tier 1: Native CSS corner-shape: superellipse(1.7) (Chrome 139+, future WebKit)
+     Tier 2: Exact Apple UIBezierPath clip-path: shape() plate + directional rim
+             (macOS 15.4+ / WKWebView 18.4+ / Safari 18.4+)
+     Tier 3: Upgraded Apple-curve 9-slice SVG mask fallback (macOS 13–15.3)
    ============================================================================ */
-@supports (corner-shape: superellipse(1.85)) {
-  :where(.helm-sheet, .helm-card, .composer-card, .popover-panel, .mention-deck__menu,
-    .task-card, .repo-card, .u-card, .git-modal, .git-menu, .git-history-files-card,
-    .git-history-body-card, .git-history-action-menu, .merge-card, .merge-confirm,
+
+/* Shared nominal corner radii (zero-specificity defaults so modifiers & container queries win) */
+:where(.helm-sheet) { --sq-r: 18px; }
+:where(.helm-fullscreen-main) { --sq-r: 17px; }
+:where(.composer-card) { --sq-r: 22px; }
+.router-composer.composer-card { --sq-r: 18px; }
+:where(.bg-user-bubble) { --sq-r: 16px; }
+:where(.helm-card, .u-card, .u-empty) { --sq-r: 16px; }
+:where(.git-modal, .helm-modal-panel) { --sq-r: 18px; }
+:where(.merge-confirm) { --sq-r: 16px; }
+:where(.popover-panel) { --sq-r: 15px; }
+.popover-panel.rounded-\[10px\] { --sq-r: 12px; }
+:where(.mention-deck__menu, .queued-dock) { --sq-r: 16px; }
+:where(.task-card, .router-batch-card, .router-proposal-card, .repo-card,
+  .git-menu, .git-history-action-menu, .git-history-files-card, .git-history-body-card,
+  .merge-picker-menu, .reorder-preview, .automation-start, .automation-templates) { --sq-r: 14px; }
+:where(.merge-card, .merge-choice-card, .merge-stale-card, .project-card-face,
+  .sidebar-update, .drawer-group) { --sq-r: 13px; }
+:where(.continuous-media) { --sq-r: 12px; }
+:where(.nav-row, .sidebar-row, .hover-highlight, .seg-track,
+  .mention-deck__highlight, .reorder-slot) { --sq-r: 10px; }
+:where(.theme-scene) { --sq-r: 14px; }
+:where(.theme-window) { --sq-r: 9px; }
+:where(.selection-thumb) { --sq-r: 7.5px; }
+
+/* Tier 1 — Native CSS corner-shape (superellipse(1.7) matches Apple's 1.525× shoulder span) */
+@supports (corner-shape: superellipse(1.7)) {
+  :where(.helm-sheet, .helm-fullscreen-main, .helm-card, .composer-card, .popover-panel,
+    .mention-deck__menu, .queued-dock, .task-card, .repo-card, .u-card, .u-empty,
+    .git-modal, .git-menu, .git-history-files-card, .git-history-body-card,
+    .git-history-action-menu, .helm-modal-panel, .merge-card, .merge-confirm,
     .merge-choice-card, .merge-picker-menu, .merge-stale-card, .router-batch-card,
-    .router-proposal-card, .bg-user-bubble, .theme-scene, .theme-window, .theme-choice,
-    .reorder-slot, .reorder-preview, .file-drop-overlay, .seg-track, .seg-thumb, .selection-thumb,
-    .nav-row, .sidebar-row, .hover-highlight, .setting-field, .settings-search, .sidebar-update,
+    .router-proposal-card, .bg-user-bubble, .continuous-media, .project-card-face,
+    .automation-start, .automation-templates, .drawer-group, .theme-scene, .theme-window,
+    .theme-choice, .reorder-slot, .reorder-preview, .file-drop-overlay, .seg-track,
+    .seg-thumb, .selection-thumb, .nav-row, .sidebar-row, .hover-highlight,
+    .mention-deck__highlight, .setting-field, .settings-search, .sidebar-update,
     .rounded-lg, .rounded-xl, .rounded-2xl, .rounded-3xl, [class*="rounded-["],
     [role="dialog"], input[type="checkbox"]):not(.rounded-full) {
-    corner-shape: superellipse(1.85);
+    corner-shape: superellipse(1.7);
   }
-  .helm-sheet { border-radius: 22px; }
-  .helm-card, .repo-card, .task-card, .u-card { border-radius: 20px; }
-  .popover-panel, .mention-deck__menu, .git-modal { border-radius: 19px; }
-  .composer-card { border-radius: 28px; }
-  .nav-row, .sidebar-row, .hover-highlight { border-radius: 12px; }
-  .seg-track { border-radius: 12px; }
-  .selection-thumb { border-radius: 9px; }
-  .theme-scene { border-radius: 18px; }
-  .sidebar-update { border-radius: 15px; }
+  :where(.helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
+    .repo-card, .task-card, .router-batch-card, .router-proposal-card, .popover-panel,
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
+    .git-history-files-card, .git-history-body-card, .helm-modal-panel, .merge-confirm,
+    .merge-card, .merge-choice-card, .merge-picker-menu, .merge-stale-card, .reorder-preview,
+    .project-card-face, .sidebar-update, .automation-start, .automation-templates,
+    .drawer-group, .continuous-media, .nav-row, .sidebar-row, .hover-highlight,
+    .seg-track, .mention-deck__highlight, .reorder-slot, .theme-scene, .theme-window,
+    .selection-thumb):not(.rounded-full) {
+    border-radius: calc(var(--sq-r) * 1.525);
+  }
+  .helm-fullscreen-main {
+    border-bottom-left-radius: calc(var(--sq-r) * 1.525);
+    border-bottom-right-radius: calc(var(--sq-r) * 1.525);
+  }
 }
 
-/* Fallback for WebKit engines without CSS corner-shape support (macOS WKWebView):
-   mask only the painted backing layer via a 9-slice G2-continuous SVG so menus,
-   focus outlines, resize handles, weather canvases, and shadows stay unclipped. */
-@supports not (corner-shape: superellipse(1.85)) {
-  @supports (-webkit-mask-box-image: none) {
-    .helm-sheet { --corner-size: 22px; --plate-paint: var(--canvas); }
-    .composer-card { --corner-size: 29px; --plate-paint: var(--surface-2); }
-    .helm-card { --corner-size: 20px; --plate-paint: var(--surface-2); }
-    .repo-card { --corner-size: 19px; --plate-paint: color-mix(in srgb, var(--surface) 50%, transparent); }
-    .u-card { --corner-size: 20px; --plate-paint: var(--u-card); }
-    .task-card, .router-batch-card { --corner-size: 18px; --plate-paint: var(--canvas); }
-    .merge-card { --corner-size: 17px; --plate-paint: var(--surface); }
-    .git-modal { --corner-size: 22px; --plate-paint: var(--glass-modal-bg, var(--surface-elevated)); }
-    .bg-user-bubble { --corner-size: 17px; --plate-paint: var(--user-bubble); }
+/* Tier 2 — Exact Apple G2 continuous corners via CSS clip-path: shape() (macOS 15.4+ WKWebView)
+   Paints the continuous surface fill on ::before (z-index: -20) and a crisp directional
+   1px hairline rim on ::after (evenodd cutout), leaving outer soft shadows, menus, focus
+   outlines, resize handles, mascots, and weather canvases completely unclipped. */
+@supports (not (corner-shape: superellipse(1.7))) and (clip-path: shape(from 0% 0%, hline to 100%)) {
+  /* Per-element curve computation (clamped to 32.708% = 50% / 1.528665 to prevent self-intersection
+     on compact pills or single-line bubbles; zero-specificity :where() lets modifier states
+     like focus, active project cards, and file-drop cleanly adjust --sq-b). */
+  :where(
+    .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
+    .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+    .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
+    .git-history-files-card, .git-history-body-card,
+    .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
+    .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
+    .reorder-preview, .project-card-face, .sidebar-update,
+    .automation-start, .automation-templates, .drawer-group,
+    .continuous-media, .hover-highlight, .selection-thumb,
+    .mention-deck__highlight, .theme-window, .reorder-slot
+  ) {
+    --sq-b: 1px;
+    --_rx: min(var(--sq-r), 32.708%);
+    --_ry: min(var(--sq-r), 32.708%);
+    --_rxi: max(0px, min(calc(var(--sq-r) - var(--sq-b)), calc(32.708% - var(--sq-b) * 0.654165)));
+    --_ryi: max(0px, min(calc(var(--sq-r) - var(--sq-b)), calc(32.708% - var(--sq-b) * 0.654165)));
+    --sq-clip: shape(
+      from calc(var(--_rx) * 1.528665) 0px,
+      hline to calc(100% - var(--_rx) * 1.528665),
+      curve to calc(100% - var(--_rx) * 0.631494) calc(var(--_ry) * 0.074911)
+        with calc(100% - var(--_rx) * 1.088493) 0px / calc(100% - var(--_rx) * 0.868407) 0px,
+      curve to calc(100% - var(--_rx) * 0.074911) calc(var(--_ry) * 0.631494)
+        with calc(100% - var(--_rx) * 0.372824) calc(var(--_ry) * 0.16906) / calc(100% - var(--_rx) * 0.16906) calc(var(--_ry) * 0.372824),
+      curve to 100% calc(var(--_ry) * 1.528665)
+        with 100% calc(var(--_ry) * 0.868407) / 100% calc(var(--_ry) * 1.088493),
+      vline to calc(100% - var(--_ry) * 1.528665),
+      curve to calc(100% - var(--_rx) * 0.074911) calc(100% - var(--_ry) * 0.631494)
+        with 100% calc(100% - var(--_ry) * 1.088493) / 100% calc(100% - var(--_ry) * 0.868407),
+      curve to calc(100% - var(--_rx) * 0.631494) calc(100% - var(--_ry) * 0.074911)
+        with calc(100% - var(--_rx) * 0.16906) calc(100% - var(--_ry) * 0.372824) / calc(100% - var(--_rx) * 0.372824) calc(100% - var(--_ry) * 0.16906),
+      curve to calc(100% - var(--_rx) * 1.528665) 100%
+        with calc(100% - var(--_rx) * 0.868407) 100% / calc(100% - var(--_rx) * 1.088493) 100%,
+      hline to calc(var(--_rx) * 1.528665),
+      curve to calc(var(--_rx) * 0.631494) calc(100% - var(--_ry) * 0.074911)
+        with calc(var(--_rx) * 1.088493) 100% / calc(var(--_rx) * 0.868407) 100%,
+      curve to calc(var(--_rx) * 0.074911) calc(100% - var(--_ry) * 0.631494)
+        with calc(var(--_rx) * 0.372824) calc(100% - var(--_ry) * 0.16906) / calc(var(--_rx) * 0.16906) calc(100% - var(--_ry) * 0.372824),
+      curve to 0px calc(100% - var(--_ry) * 1.528665)
+        with 0px calc(100% - var(--_ry) * 0.868407) / 0px calc(100% - var(--_ry) * 1.088493),
+      vline to calc(var(--_ry) * 1.528665),
+      curve to calc(var(--_rx) * 0.074911) calc(var(--_ry) * 0.631494)
+        with 0px calc(var(--_ry) * 1.088493) / 0px calc(var(--_ry) * 0.868407),
+      curve to calc(var(--_rx) * 0.631494) calc(var(--_ry) * 0.074911)
+        with calc(var(--_rx) * 0.16906) calc(var(--_ry) * 0.372824) / calc(var(--_rx) * 0.372824) calc(var(--_ry) * 0.16906),
+      curve to calc(var(--_rx) * 1.528665) 0px
+        with calc(var(--_rx) * 0.868407) 0px / calc(var(--_rx) * 1.088493) 0px,
+      close
+    );
+    --sq-ring-clip: shape(
+      evenodd from calc(var(--_rx) * 1.528665) 0px,
+      hline to calc(100% - var(--_rx) * 1.528665),
+      curve to calc(100% - var(--_rx) * 0.631494) calc(var(--_ry) * 0.074911)
+        with calc(100% - var(--_rx) * 1.088493) 0px / calc(100% - var(--_rx) * 0.868407) 0px,
+      curve to calc(100% - var(--_rx) * 0.074911) calc(var(--_ry) * 0.631494)
+        with calc(100% - var(--_rx) * 0.372824) calc(var(--_ry) * 0.16906) / calc(100% - var(--_rx) * 0.16906) calc(var(--_ry) * 0.372824),
+      curve to 100% calc(var(--_ry) * 1.528665)
+        with 100% calc(var(--_ry) * 0.868407) / 100% calc(var(--_ry) * 1.088493),
+      vline to calc(100% - var(--_ry) * 1.528665),
+      curve to calc(100% - var(--_rx) * 0.074911) calc(100% - var(--_ry) * 0.631494)
+        with 100% calc(100% - var(--_ry) * 1.088493) / 100% calc(100% - var(--_ry) * 0.868407),
+      curve to calc(100% - var(--_rx) * 0.631494) calc(100% - var(--_ry) * 0.074911)
+        with calc(100% - var(--_rx) * 0.16906) calc(100% - var(--_ry) * 0.372824) / calc(100% - var(--_rx) * 0.372824) calc(100% - var(--_ry) * 0.16906),
+      curve to calc(100% - var(--_rx) * 1.528665) 100%
+        with calc(100% - var(--_rx) * 0.868407) 100% / calc(100% - var(--_rx) * 1.088493) 100%,
+      hline to calc(var(--_rx) * 1.528665),
+      curve to calc(var(--_rx) * 0.631494) calc(100% - var(--_ry) * 0.074911)
+        with calc(var(--_rx) * 1.088493) 100% / calc(var(--_rx) * 0.868407) 100%,
+      curve to calc(var(--_rx) * 0.074911) calc(100% - var(--_ry) * 0.631494)
+        with calc(var(--_rx) * 0.372824) calc(100% - var(--_ry) * 0.16906) / calc(var(--_rx) * 0.16906) calc(100% - var(--_ry) * 0.372824),
+      curve to 0px calc(100% - var(--_ry) * 1.528665)
+        with 0px calc(100% - var(--_ry) * 0.868407) / 0px calc(100% - var(--_ry) * 1.088493),
+      vline to calc(var(--_ry) * 1.528665),
+      curve to calc(var(--_rx) * 0.074911) calc(var(--_ry) * 0.631494)
+        with 0px calc(var(--_ry) * 1.088493) / 0px calc(var(--_ry) * 0.868407),
+      curve to calc(var(--_rx) * 0.631494) calc(var(--_ry) * 0.074911)
+        with calc(var(--_rx) * 0.16906) calc(var(--_ry) * 0.372824) / calc(var(--_rx) * 0.372824) calc(var(--_ry) * 0.16906),
+      curve to calc(var(--_rx) * 1.528665) 0px
+        with calc(var(--_rx) * 0.868407) 0px / calc(var(--_rx) * 1.088493) 0px,
+      close,
+      move to calc(var(--sq-b) + var(--_rxi) * 1.528665) var(--sq-b),
+      hline to calc(100% - var(--sq-b) - var(--_rxi) * 1.528665),
+      curve to calc(100% - var(--sq-b) - var(--_rxi) * 0.631494) calc(var(--sq-b) + var(--_ryi) * 0.074911)
+        with calc(100% - var(--sq-b) - var(--_rxi) * 1.088493) var(--sq-b) / calc(100% - var(--sq-b) - var(--_rxi) * 0.868407) var(--sq-b),
+      curve to calc(100% - var(--sq-b) - var(--_rxi) * 0.074911) calc(var(--sq-b) + var(--_ryi) * 0.631494)
+        with calc(100% - var(--sq-b) - var(--_rxi) * 0.372824) calc(var(--sq-b) + var(--_ryi) * 0.16906) / calc(100% - var(--sq-b) - var(--_rxi) * 0.16906) calc(var(--sq-b) + var(--_ryi) * 0.372824),
+      curve to calc(100% - var(--sq-b)) calc(var(--sq-b) + var(--_ryi) * 1.528665)
+        with calc(100% - var(--sq-b)) calc(var(--sq-b) + var(--_ryi) * 0.868407) / calc(100% - var(--sq-b)) calc(var(--sq-b) + var(--_ryi) * 1.088493),
+      vline to calc(100% - var(--sq-b) - var(--_ryi) * 1.528665),
+      curve to calc(100% - var(--sq-b) - var(--_rxi) * 0.074911) calc(100% - var(--sq-b) - var(--_ryi) * 0.631494)
+        with calc(100% - var(--sq-b)) calc(100% - var(--sq-b) - var(--_ryi) * 1.088493) / calc(100% - var(--sq-b)) calc(100% - var(--sq-b) - var(--_ryi) * 0.868407),
+      curve to calc(100% - var(--sq-b) - var(--_rxi) * 0.631494) calc(100% - var(--sq-b) - var(--_ryi) * 0.074911)
+        with calc(100% - var(--sq-b) - var(--_rxi) * 0.16906) calc(100% - var(--sq-b) - var(--_ryi) * 0.372824) / calc(100% - var(--sq-b) - var(--_rxi) * 0.372824) calc(100% - var(--sq-b) - var(--_ryi) * 0.16906),
+      curve to calc(100% - var(--sq-b) - var(--_rxi) * 1.528665) calc(100% - var(--sq-b))
+        with calc(100% - var(--sq-b) - var(--_rxi) * 0.868407) calc(100% - var(--sq-b)) / calc(100% - var(--sq-b) - var(--_rxi) * 1.088493) calc(100% - var(--sq-b)),
+      hline to calc(var(--sq-b) + var(--_rxi) * 1.528665),
+      curve to calc(var(--sq-b) + var(--_rxi) * 0.631494) calc(100% - var(--sq-b) - var(--_ryi) * 0.074911)
+        with calc(var(--sq-b) + var(--_rxi) * 1.088493) calc(100% - var(--sq-b)) / calc(var(--sq-b) + var(--_rxi) * 0.868407) calc(100% - var(--sq-b)),
+      curve to calc(var(--sq-b) + var(--_rxi) * 0.074911) calc(100% - var(--sq-b) - var(--_ryi) * 0.631494)
+        with calc(var(--sq-b) + var(--_rxi) * 0.372824) calc(100% - var(--sq-b) - var(--_ryi) * 0.16906) / calc(var(--sq-b) + var(--_rxi) * 0.16906) calc(100% - var(--sq-b) - var(--_ryi) * 0.372824),
+      curve to var(--sq-b) calc(100% - var(--sq-b) - var(--_ryi) * 1.528665)
+        with var(--sq-b) calc(100% - var(--sq-b) - var(--_ryi) * 0.868407) / var(--sq-b) calc(100% - var(--sq-b) - var(--_ryi) * 1.088493),
+      vline to calc(var(--sq-b) + var(--_ryi) * 1.528665),
+      curve to calc(var(--sq-b) + var(--_rxi) * 0.074911) calc(var(--sq-b) + var(--_ryi) * 0.631494)
+        with var(--sq-b) calc(var(--sq-b) + var(--_ryi) * 1.088493) / var(--sq-b) calc(var(--sq-b) + var(--_ryi) * 0.868407),
+      curve to calc(var(--sq-b) + var(--_rxi) * 0.631494) calc(var(--sq-b) + var(--_ryi) * 0.074911)
+        with calc(var(--sq-b) + var(--_rxi) * 0.16906) calc(var(--sq-b) + var(--_ryi) * 0.372824) / calc(var(--sq-b) + var(--_rxi) * 0.372824) calc(var(--sq-b) + var(--_ryi) * 0.16906),
+      curve to calc(var(--sq-b) + var(--_rxi) * 1.528665) var(--sq-b)
+        with calc(var(--sq-b) + var(--_rxi) * 0.868407) var(--sq-b) / calc(var(--sq-b) + var(--_rxi) * 1.088493) var(--sq-b),
+      close
+    );
+  }
 
-    :root :is(.helm-sheet, .helm-card, .composer-card, .repo-card, .u-card,
+  /* Bottom-only continuous corners for fullscreen main chat pane nested under tab bar */
+  .helm-fullscreen-main {
+    --_rx: min(var(--sq-r), 32.708%);
+    --_ry: min(var(--sq-r), 32.708%);
+    clip-path: shape(
+      from 0px 0px,
+      hline to 100%,
+      vline to calc(100% - var(--_ry) * 1.528665),
+      curve to calc(100% - var(--_rx) * 0.074911) calc(100% - var(--_ry) * 0.631494)
+        with 100% calc(100% - var(--_ry) * 1.088493) / 100% calc(100% - var(--_ry) * 0.868407),
+      curve to calc(100% - var(--_rx) * 0.631494) calc(100% - var(--_ry) * 0.074911)
+        with calc(100% - var(--_rx) * 0.16906) calc(100% - var(--_ry) * 0.372824) / calc(100% - var(--_rx) * 0.372824) calc(100% - var(--_ry) * 0.16906),
+      curve to calc(100% - var(--_rx) * 1.528665) 100%
+        with calc(100% - var(--_rx) * 0.868407) 100% / calc(100% - var(--_rx) * 1.088493) 100%,
+      hline to calc(var(--_rx) * 1.528665),
+      curve to calc(var(--_rx) * 0.631494) calc(100% - var(--_ry) * 0.074911)
+        with calc(var(--_rx) * 1.088493) 100% / calc(var(--_rx) * 0.868407) 100%,
+      curve to calc(var(--_rx) * 0.074911) calc(100% - var(--_ry) * 0.631494)
+        with calc(var(--_rx) * 0.372824) calc(100% - var(--_ry) * 0.16906) / calc(var(--_rx) * 0.16906) calc(100% - var(--_ry) * 0.372824),
+      curve to 0px calc(100% - var(--_ry) * 1.528665)
+        with 0px calc(100% - var(--_ry) * 0.868407) / 0px calc(100% - var(--_ry) * 1.088493),
+      vline to 0px,
+      close
+    );
+  }
+
+  /* Containing block for flow-positioned hosts only (never overrides fixed, absolute, or <dialog>). */
+  @layer components {
+    :is(
+      .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
+      .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+      .git-modal, .git-history-files-card, .git-history-body-card,
+      .merge-card, .merge-choice-card, .merge-stale-card,
+      .project-card-face, .sidebar-update, .queued-dock,
+      .automation-start, .automation-templates, .drawer-group,
+      .helm-modal-panel:not(dialog):not(.fixed):not(.absolute):not(.overflow-y-auto):not(.overflow-auto),
+      .popover-panel:not(dialog):not(.fixed):not(.absolute):not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto)
+    ) {
+      position: relative;
+    }
+  }
+
+  /* Shared plate + directional rim host scaffolding (uniform (0,3,0) beats later component CSS
+     without inflating specificity via :not() chains). */
+  :root:root:root :where(
+    .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
+    .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+    .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
+    .git-history-files-card, .git-history-body-card,
+    .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
+    .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
+    .reorder-preview, .project-card-face, .sidebar-update,
+    .automation-start, .automation-templates, .drawer-group
+  ) {
+    isolation: isolate;
+    background: transparent;
+  }
+
+  /* Continuous surface backing plate (below ComposerWeather -z-10 and HoverHighlight -1). */
+  :where(
+    .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
+    .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+    .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
+    .git-history-files-card, .git-history-body-card,
+    .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
+    .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
+    .reorder-preview, .project-card-face, .sidebar-update,
+    .automation-start, .automation-templates, .drawer-group
+  )::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    z-index: -20;
+    inset: var(--sq-inset, 0px);
+    background: var(--sq-plate);
+    clip-path: var(--sq-clip);
+  }
+
+  /* Continuous 1px directional hairline rim (crisp Apple G2 contour + gentle top-light sheen). */
+  :where(
+    .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
+    .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+    .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
+    .git-history-files-card, .git-history-body-card,
+    .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
+    .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
+    .reorder-preview, .project-card-face, .sidebar-update,
+    .automation-start, .automation-templates, .drawer-group
+  )::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    z-index: 2;
+    inset: var(--sq-inset, 0px);
+    background-color: var(--sq-ring-color, transparent);
+    background-image: linear-gradient(180deg, var(--sq-ring-gloss, transparent) 0%, transparent 24%);
+    clip-path: var(--sq-ring-clip);
+    transition: background-color 150ms ease;
+  }
+
+  /* Keep sheet continuous rims crisp above sticky bars/scrolled headers, below modals (z-40/50). */
+  .helm-sheet::after { z-index: 25; }
+
+  /* Per-surface plates, continuous rings, and soft blur-only outer shadows (Opaque Light & Dark) */
+  .helm-sheet {
+    --sq-plate: var(--canvas);
+    --sq-ring-color: var(--sheet-ring);
+    --sq-ring-gloss: var(--sheet-ring-gloss);
+    box-shadow: var(--sheet-shadow-soft);
+  }
+  .composer-card {
+    --sq-plate: var(--surface-2);
+    --sq-ring-color: var(--composer-ring);
+    --sq-ring-gloss: var(--composer-ring-gloss);
+    box-shadow: var(--composer-shadow-soft);
+  }
+  .composer-card:focus-within {
+    --sq-ring-color: var(--composer-ring-focus);
+    box-shadow: var(--composer-shadow-focus-soft);
+  }
+  .bg-user-bubble {
+    --sq-plate: var(--user-bubble);
+    --sq-ring-color: var(--bubble-ring);
+    --sq-ring-gloss: var(--bubble-ring-gloss);
+  }
+  .helm-card {
+    --sq-plate: var(--surface-2);
+    --sq-ring-color: var(--card-ring);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    box-shadow: var(--card-shadow-soft);
+  }
+  .helm-card.bg-code-block { --sq-plate: var(--code-block); }
+  .helm-card.bg-surface-elevated { --sq-plate: var(--surface-elevated); }
+  .helm-card.shadow-\[var\(--popover-shadow\)\] {
+    --sq-ring-color: var(--popover-ring);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow: var(--popover-shadow-soft);
+  }
+  :root:root :is(.u-card, .u-empty) {
+    --sq-plate: var(--u-card);
+    --sq-ring-color: var(--u-border);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    --sq-inset: -1px;
+    border-color: transparent;
+  }
+  :root:root .repo-card {
+    --sq-plate: color-mix(in srgb, var(--surface) 50%, transparent);
+    --sq-ring-color: var(--line);
+    --sq-inset: -1px;
+    border-color: transparent;
+  }
+  .task-card {
+    --sq-plate: var(--canvas);
+    --sq-ring-color: var(--line);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.025);
+  }
+  .task-card:hover {
+    --sq-ring-color: var(--line-strong);
+    box-shadow: 0 2px 8px rgb(0 0 0 / 0.04);
+  }
+  [data-theme="dark"] .task-card:hover {
+    box-shadow: 0 4px 12px rgb(0 0 0 / 0.24);
+  }
+  .task-card:focus-visible {
+    --sq-b: 1.5px;
+    --sq-ring-color: color-mix(in srgb, var(--blue) 60%, transparent);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--blue) 18%, transparent);
+  }
+  .task-card[data-bound="true"] {
+    --sq-b: 1.5px;
+    --sq-ring-color: color-mix(in srgb, var(--blue) 52%, transparent);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--blue) 14%, transparent);
+  }
+  /* Paint the 2.5px task status stripe inside the continuous backing plate so ::after stays free for the rim. */
+  .task-card[data-status="pending"] { --task-stripe: var(--warn); }
+  .task-card[data-status="error"] { --task-stripe: var(--danger); }
+  .task-card[data-status="running"] { --task-stripe: var(--blue); }
+  .task-card:is([data-status="pending"], [data-status="error"], [data-status="running"])::before {
+    inset: 0;
+    width: auto;
+    border-radius: 0;
+    background-color: var(--sq-plate);
+    background-image: linear-gradient(var(--task-stripe), var(--task-stripe));
+    background-repeat: no-repeat;
+    background-position: left center;
+    background-size: 2.5px calc(100% - 22px);
+  }
+  .task-card[data-compact="true"]:is([data-status="pending"], [data-status="error"], [data-status="running"])::before {
+    inset: 0;
+    background-size: 2.5px calc(100% - 16px);
+  }
+  .router-batch-card {
+    --sq-plate: var(--canvas);
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.03);
+  }
+  [data-theme="dark"] .router-batch-card {
+    box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
+  }
+  .router-proposal-card {
+    --sq-plate: color-mix(in srgb, var(--surface) 75%, var(--canvas));
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    box-shadow: none;
+  }
+  .popover-panel:where(:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto)) {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--popover-ring);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow: var(--popover-shadow-soft);
+  }
+  .popover-panel.toast-enter:hover {
+    --sq-plate: color-mix(in srgb, var(--surface-elevated) 92%, var(--ink));
+  }
+  .popover-panel.border:where(:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto)) {
+    border-color: transparent;
+  }
+  .mention-deck__menu {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--popover-ring);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow: var(--popover-shadow-soft);
+  }
+  :root:root .git-modal {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow:
+      0 18px 50px -12px rgb(0 0 0 / 0.35),
+      0 4px 16px rgb(0 0 0 / 0.12);
+  }
+  :root:root .git-menu {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.30);
+  }
+  :root:root .git-history-action-menu {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow: 0 14px 36px -8px rgb(0 0 0 / 0.28);
+  }
+  :root:root .git-history-files-card {
+    --sq-plate: var(--surface-2);
+    --sq-ring-color: var(--card-ring);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    box-shadow: var(--card-shadow-soft);
+  }
+  :root[data-theme="dark"] .git-history-files-card {
+    --sq-plate: var(--surface);
+  }
+  :root:root .git-history-body-card {
+    --sq-plate: var(--surface-2);
+    --sq-ring-color: var(--sheet-ring);
+    --sq-ring-gloss: var(--sheet-ring-gloss);
+    box-shadow: var(--sheet-shadow-soft);
+  }
+  :root:root .helm-modal-panel:where(:not(.overflow-y-auto):not(.overflow-auto)) {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--line);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    --sq-inset: -1px;
+    border-color: transparent;
+  }
+  :root:root .helm-modal-panel:where(.bg-canvas:not(.overflow-y-auto):not(.overflow-auto)) {
+    --sq-plate: var(--canvas);
+  }
+  :root:root .helm-modal-panel:where(.bg-surface:not(.overflow-y-auto):not(.overflow-auto)) {
+    --sq-plate: var(--surface);
+  }
+  :root:root .helm-modal-panel:where(.border-line-strong:not(.overflow-y-auto):not(.overflow-auto)) {
+    --sq-ring-color: var(--line-strong);
+  }
+  :root:root .merge-confirm {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--popover-ring);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow: var(--popover-shadow-soft);
+  }
+  :root:root :is(.merge-card, .merge-stale-card) {
+    --sq-plate: var(--surface);
+    --sq-ring-color: var(--line-default);
+    box-shadow: none;
+  }
+  :root:root .merge-choice-card {
+    --sq-plate: var(--surface);
+    --sq-ring-color: var(--line-default);
+    box-shadow: none;
+  }
+  :root:root .merge-choice-card:hover {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--line-strong);
+    box-shadow: 0 2px 8px rgb(0 0 0 / 0.05);
+  }
+  :root:root .merge-choice-card[data-selected="true"] {
+    --sq-plate: var(--surface-elevated);
+    --sq-b: 1.5px;
+    --sq-ring-color: var(--accent);
+    box-shadow: 0 4px 14px rgb(0 0 0 / 0.07);
+  }
+  .reorder-preview {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--popover-ring);
+    --sq-ring-gloss: var(--popover-ring-gloss);
+    box-shadow: var(--popover-shadow-soft);
+  }
+  .project-card-face {
+    --sq-plate: color-mix(in srgb, var(--ink) 5%, transparent);
+    --sq-ring-color: transparent;
+    box-shadow: none;
+  }
+  .project-card:hover .project-card-face {
+    --sq-plate: color-mix(in srgb, var(--ink) 8%, transparent);
+    background-color: transparent;
+  }
+  .project-card .project-card-face[aria-pressed="true"] {
+    --sq-plate: color-mix(in srgb, var(--ink) 10%, transparent);
+    --sq-b: 1.5px;
+    --sq-ring-color: color-mix(in srgb, var(--ink) 42%, transparent);
+    background-color: transparent;
+    box-shadow: none;
+  }
+  [data-theme="dark"] .project-card .project-card-face[aria-pressed="true"] {
+    --sq-plate: color-mix(in srgb, var(--ink) 14%, transparent);
+    background-color: transparent;
+  }
+  :root:root .sidebar-update {
+    --sq-plate: var(--surface-elevated);
+    --sq-ring-color: var(--line);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    --sq-inset: -1px;
+    border-color: transparent;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+  }
+  .queued-dock {
+    --sq-plate: var(--surface-2);
+    --sq-ring-color: var(--line);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    --sq-inset: 0px;
+    border-color: transparent;
+  }
+  .automation-start,
+  .automation-templates {
+    --sq-plate: var(--surface-2);
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    --sq-inset: -1px;
+    border-color: transparent;
+    box-shadow: 0 2px 4px rgb(0 0 0 / 0.025);
+  }
+  .automation-start:hover {
+    --sq-plate: var(--surface);
+    --sq-ring-color: var(--line-strong);
+    background-color: transparent;
+    border-color: transparent;
+  }
+  .automation-templates {
+    --sq-inset: 0px;
+  }
+  :root:root .drawer-group {
+    --sq-plate: var(--surface);
+    --sq-ring-color: var(--line);
+    --sq-inset: -1px;
+    border-color: transparent;
+  }
+  :root[data-theme="dark"] .drawer-group {
+    --sq-plate: var(--surface-2);
+  }
+
+  /* Keep continuous plate + rim inside padding-box whenever overflow-hidden is present. */
+  :root:root :is(.helm-modal-panel, .popover-panel, .u-card, .repo-card,
+    .sidebar-update, .drawer-group, .queued-dock, .automation-templates).overflow-hidden {
+    --sq-inset: 0px;
+  }
+
+  /* Inner layer & flat control continuous clips */
+  .helm-sheet-clip,
+  .composer-card .weather-glass,
+  .hover-highlight,
+  .mention-deck__highlight,
+  .theme-window,
+  .reorder-slot {
+    clip-path: var(--sq-clip);
+  }
+
+  /* Concentric continuous attachment & media thumbnails */
+  .continuous-media {
+    clip-path: var(--sq-clip);
+  }
+  :not(img).continuous-media {
+    border-width: 0;
+  }
+  :not(img).continuous-media::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    z-index: 3;
+    inset: 0;
+    background-color: var(--line);
+    clip-path: var(--sq-ring-clip);
+  }
+
+  /* Continuous sliding segmented-control thumb with unclipped drop shadow */
+  .selection-thumb {
+    --sq-b: 0.5px;
+    isolation: isolate;
+    background: transparent;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+  }
+  .selection-thumb::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background: var(--seg-thumb);
+    clip-path: var(--sq-clip);
+  }
+  .selection-thumb::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    background-color: rgb(0 0 0 / 0.06);
+    clip-path: var(--sq-ring-clip);
+  }
+  [data-theme="dark"] .selection-thumb::after {
+    background-color: rgb(255 255 255 / 0.09);
+  }
+
+  :is(.helm-card, .repo-card, .u-card, .task-card):has(.popover-panel) { z-index: 10; }
+}
+
+/* Tier 3 — Legacy WebKit fallback (macOS 13–15.3 without CSS shape() support):
+   masks only the painted backing layer via an upgraded Apple-curve 9-slice SVG. */
+@supports (not (corner-shape: superellipse(1.7))) and (not (clip-path: shape(from 0% 0%, hline to 100%))) {
+  @supports (-webkit-mask-box-image: none) {
+    .helm-sheet { --plate-paint: var(--canvas); }
+    .composer-card { --plate-paint: var(--surface-2); }
+    .helm-card { --plate-paint: var(--surface-2); }
+    .repo-card { --plate-paint: color-mix(in srgb, var(--surface) 50%, transparent); }
+    .u-card, .u-empty { --plate-paint: var(--u-card); }
+    .task-card, .router-batch-card { --plate-paint: var(--canvas); }
+    .merge-card { --plate-paint: var(--surface); }
+    .git-modal { --plate-paint: var(--glass-modal-bg, var(--surface-elevated)); }
+    .bg-user-bubble { --plate-paint: var(--user-bubble); }
+
+    :root :is(.helm-sheet, .helm-card, .composer-card, .repo-card, .u-card, .u-empty,
       .task-card, .router-batch-card, .merge-card, .git-modal, .bg-user-bubble) {
       position: relative;
       isolation: isolate;
@@ -50,20 +651,20 @@
     .helm-card.bg-code-block { --plate-paint: var(--code-block); }
     .helm-card.bg-surface-elevated { --plate-paint: var(--surface-elevated); }
     /* The task status stripe already occupies .task-card::before. */
-    :is(.helm-sheet, .helm-card, .composer-card, .repo-card, .u-card,
+    :is(.helm-sheet, .helm-card, .composer-card, .repo-card, .u-card, .u-empty,
       .router-batch-card, .merge-card, .git-modal, .bg-user-bubble)::before,
     .task-card::after {
       content: "";
       position: absolute;
       pointer-events: none;
-      z-index: -1;
+      z-index: -20;
       inset: 0;
       background: var(--plate-paint);
-      -webkit-mask-box-image: url("./continuous.svg") 22 fill / var(--corner-size) / 0 stretch;
+      -webkit-mask-box-image: url("./continuous.svg") 48 fill / calc(var(--sq-r) * 1.528665) / 0 stretch;
     }
     :is(.helm-card, .repo-card, .u-card, .task-card):has(.popover-panel) { z-index: 10; }
     .hover-highlight, .selection-thumb {
-      -webkit-mask-box-image: url("./continuous.svg") 22 fill / 10px / 0 stretch;
+      -webkit-mask-box-image: url("./continuous.svg") 48 fill / 12px / 0 stretch;
     }
   }
 }
@@ -124,6 +725,8 @@
   --glass-edge: rgb(255 255 255 / 0.88);
   --glass-edge-outer: rgb(15 16 18 / 0.065);
   --glass-top-kiss: rgb(255 255 255 / 0.96);
+  --glass-ring: rgb(15 16 18 / 0.085);
+  --glass-ring-gloss: rgb(255 255 255 / 0.94);
   --glass-focus-ring: rgb(37 99 235 / 0.34);
   --glass-depth: rgb(15 16 18 / 0.08);
   --glass-depth-float: rgb(15 16 18 / 0.13);
@@ -193,6 +796,8 @@
   --glass-edge: rgb(255 255 255 / 0.10);
   --glass-edge-outer: rgb(0 0 0 / 0.34);
   --glass-top-kiss: rgb(255 255 255 / 0.14);
+  --glass-ring: rgb(255 255 255 / 0.105);
+  --glass-ring-gloss: rgb(255 255 255 / 0.16);
   --glass-focus-ring: rgb(255 255 255 / 0.24);
   --glass-depth: rgb(0 0 0 / 0.34);
   --glass-depth-float: rgb(0 0 0 / 0.48);
@@ -223,25 +828,32 @@
     inset 0 0 0 1px var(--glass-edge),
     0 0 0 0.5px var(--glass-edge-outer),
     0 12px 36px -14px var(--glass-depth);
+  --sheet-shadow-soft: 0 12px 36px -14px var(--glass-depth);
   --card-shadow:
     inset 0 1px 0 var(--glass-top-kiss),
     inset 0 0 0 1px var(--glass-edge),
     0 0 0 0.5px var(--glass-edge-outer),
     0 8px 24px -14px var(--glass-depth);
+  --card-shadow-soft: 0 8px 24px -14px var(--glass-depth);
   --composer-shadow:
     inset 0 1px 0 var(--glass-top-kiss),
     inset 0 0 0 1px var(--glass-edge),
     0 0 0 0.5px var(--glass-edge-outer),
     0 12px 34px -10px var(--glass-depth-float);
+  --composer-shadow-soft: 0 12px 34px -10px var(--glass-depth-float);
   --composer-shadow-focus:
     inset 0 1px 0 var(--glass-top-kiss),
     inset 0 0 0 1px var(--glass-focus-ring),
     0 0 0 0.5px var(--glass-edge-outer),
     0 14px 38px -10px var(--glass-depth-float);
+  --composer-shadow-focus-soft: 0 14px 38px -10px var(--glass-depth-float);
   --popover-shadow:
     inset 0 1px 0 var(--glass-top-kiss),
     inset 0 0 0 1px var(--glass-edge),
     0 0 0 0.5px var(--glass-edge-outer),
+    0 20px 56px -12px var(--glass-depth-float),
+    0 4px 14px -2px var(--glass-depth);
+  --popover-shadow-soft:
     0 20px 56px -12px var(--glass-depth-float),
     0 4px 14px -2px var(--glass-depth);
 }
@@ -369,7 +981,7 @@
   content: "";
   position: absolute;
   inset: 0;
-  z-index: -1;
+  z-index: -20;
   pointer-events: none;
   border-radius: inherit;
   corner-shape: inherit;
@@ -599,12 +1211,171 @@
   backdrop-filter: none;
 }
 
-/* WebKit continuous-mask harmonization for Liquid Glass */
-@supports not (corner-shape: superellipse(1.85)) {
+/* Tier 2 WebKit shape() harmonization for Liquid Glass:
+   moves frosted backdrop-filter onto the Apple G2 continuous ::before plate and replaces
+   circular inset borders with a top-lit continuous glass rim on ::after. */
+@supports (not (corner-shape: superellipse(1.7))) and (clip-path: shape(from 0% 0%, hline to 100%)) {
+  :root[data-material="glass"] .helm-sheet {
+    --sq-plate: var(--glass-sheet-bg);
+    --sq-ring-color: var(--glass-ring);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+    box-shadow: var(--sheet-shadow-soft);
+  }
+  :root[data-material="glass"] .helm-sheet::before {
+    background: var(--sq-plate);
+    clip-path: var(--sq-clip);
+  }
+
+  :root[data-material="glass"] .composer-card {
+    --sq-plate: var(--glass-composer-bg);
+    --sq-ring-color: var(--glass-ring);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+    box-shadow: var(--composer-shadow-soft);
+  }
+  :root[data-material="glass"] .composer-card:focus-within {
+    --sq-ring-color: var(--glass-focus-ring);
+    box-shadow: var(--composer-shadow-focus-soft);
+  }
+  :root[data-material="glass"] .composer-card::before {
+    background: var(--sq-plate);
+    clip-path: var(--sq-clip);
+  }
+
+  :root[data-material="glass"] .bg-user-bubble {
+    --sq-plate: var(--user-bubble);
+    --sq-ring-color: color-mix(in srgb, var(--glass-ring) 70%, transparent);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+  }
+
+  :root[data-material="glass"] .settings-page .helm-card {
+    --sq-plate: var(--glass-card-bg);
+    --sq-ring-color: var(--glass-ring);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+    box-shadow: var(--card-shadow-soft);
+  }
+  :root[data-material="glass"] .settings-page .helm-card::before {
+    background: var(--sq-plate);
+    clip-path: var(--sq-clip);
+  }
+
+  :root[data-material="glass"] :is(.u-card, .task-card, .router-batch-card, .automation-start, .automation-templates) {
+    --sq-plate: var(--glass-card-bg);
+    --sq-ring-color: var(--glass-ring);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+    background: transparent;
+    border-color: transparent;
+    box-shadow: var(--card-shadow-soft);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  :root[data-material="glass"] :is(.u-card, .task-card, .router-batch-card, .automation-start, .automation-templates)::before {
+    -webkit-backdrop-filter: var(--glass-blur-card);
+    backdrop-filter: var(--glass-blur-card);
+  }
+  :root[data-material="glass"] .automation-start:hover {
+    --sq-plate: color-mix(in srgb, var(--glass-card-bg) 94%, var(--ink));
+    background: transparent;
+  }
+
+  :root[data-material="glass"] .repo-card {
+    --sq-plate: color-mix(in srgb, var(--surface) 54%, transparent);
+    --sq-ring-color: var(--line);
+    background: transparent;
+    border-color: transparent;
+  }
+
+  :root[data-material="glass"] .sidebar-update {
+    --sq-plate: var(--glass-soft);
+    --sq-ring-color: var(--glass-ring);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+    background: transparent;
+    border-color: transparent;
+    box-shadow: 0 6px 18px -8px var(--glass-depth);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  :root[data-material="glass"] .sidebar-update::before {
+    -webkit-backdrop-filter: var(--glass-blur-card);
+    backdrop-filter: var(--glass-blur-card);
+  }
+
+  :root[data-material="glass"]:not([data-theme="dark"]) .helm-drawer-panel .drawer-group {
+    --sq-plate: rgb(242 243 246 / 0.78);
+    --sq-ring-color: rgb(15 16 18 / 0.075);
+    background: transparent;
+    border-color: transparent;
+  }
+  :root[data-material="glass"][data-theme="dark"] .helm-drawer-panel .drawer-group {
+    --sq-plate: rgb(255 255 255 / 0.045);
+    --sq-ring-color: rgb(255 255 255 / 0.08);
+    background: transparent;
+    border-color: transparent;
+  }
+
+  :root[data-material="glass"] :where(
+    .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
+    .mention-deck__menu, .git-menu, .git-history-action-menu, .reorder-preview
+  ) {
+    --sq-plate: var(--glass-float);
+    --sq-ring-color: var(--glass-ring);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+    background: transparent;
+    box-shadow: var(--popover-shadow-soft);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  :root[data-material="glass"] :where(
+    .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
+    .mention-deck__menu, .git-menu, .git-history-action-menu, .reorder-preview
+  )::before {
+    -webkit-backdrop-filter: var(--glass-blur-float);
+    backdrop-filter: var(--glass-blur-float);
+  }
+
+  :root:root[data-material="glass"] :where(
+    .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
+    .git-modal, .merge-confirm
+  ) {
+    --sq-plate: var(--glass-modal-bg);
+    --sq-ring-color: var(--glass-ring);
+    --sq-ring-gloss: var(--glass-ring-gloss);
+    background: transparent;
+    border-color: transparent;
+    box-shadow: var(--popover-shadow-soft);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  :root:root[data-material="glass"] :where(
+    .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
+    .git-modal, .merge-confirm
+  )::before {
+    -webkit-backdrop-filter: var(--glass-blur-float);
+    backdrop-filter: var(--glass-blur-float);
+  }
+
+  :root[data-material="glass"] .selection-thumb {
+    background: transparent;
+    box-shadow: 0 2px 6px -2px rgb(15 16 18 / 0.09);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  :root[data-material="glass"][data-theme="dark"] .selection-thumb {
+    box-shadow: 0 2px 8px -2px rgb(0 0 0 / 0.28);
+  }
+  :root[data-material="glass"] .selection-thumb::before {
+    -webkit-backdrop-filter: blur(18px) saturate(145%);
+    backdrop-filter: blur(18px) saturate(145%);
+  }
+  :root[data-material="glass"] .selection-thumb::after {
+    background-color: var(--glass-ring);
+    background-image: linear-gradient(180deg, var(--glass-ring-gloss) 0%, transparent 45%);
+  }
+  :root[data-material="glass"] .settings-content { background: transparent; }
+}
+
+/* Tier 3 legacy WebKit continuous-mask harmonization for Liquid Glass */
+@supports (not (corner-shape: superellipse(1.7))) and (not (clip-path: shape(from 0% 0%, hline to 100%))) {
   @supports (-webkit-mask-box-image: none) {
-    [data-material="glass"] .helm-sheet { --corner-size: 22px; }
-    [data-material="glass"] .composer-card { --corner-size: 29px; }
-    [data-material="glass"] .settings-page .helm-card { --corner-size: 20px; }
     [data-material="glass"] :is(.u-card, .task-card, .router-batch-card) {
       --plate-paint: var(--glass-card-bg);
       background: transparent;
@@ -631,7 +1402,7 @@
       backdrop-filter: var(--glass-blur-card);
     }
     [data-material="glass"] :is(.helm-sheet, .settings-page .helm-card, .composer-card)::before {
-      -webkit-mask-box-image: url("./continuous.svg") 22 fill / var(--corner-size) / 0 stretch;
+      -webkit-mask-box-image: url("./continuous.svg") 48 fill / calc(var(--sq-r) * 1.528665) / 0 stretch;
     }
   }
 }
@@ -660,6 +1431,8 @@
     --glass-sticky-bg: var(--canvas);
     --glass-code-gutter-bg: var(--code-block);
     --glass-context-gutter-bg: var(--diff-context-bg);
+    --glass-ring: var(--line-default);
+    --glass-ring-gloss: transparent;
     --glass-blur-sheet: none;
     --glass-blur-card: none;
     --glass-blur-hero: none;
@@ -722,5 +1495,26 @@
   }
   [data-material="glass"] .helm-window {
     background: var(--desk);
+  }
+  @supports (not (corner-shape: superellipse(1.7))) and (clip-path: shape(from 0% 0%, hline to 100%)) {
+    :root[data-material="glass"] :is(.automation-start, .automation-templates) {
+      --sq-plate: var(--surface-2);
+      --sq-ring-color: var(--line);
+      background: transparent;
+      border-color: transparent;
+    }
+    :root[data-material="glass"] .helm-drawer-panel .drawer-group {
+      --sq-plate: var(--surface);
+      --sq-ring-color: var(--line);
+      background: transparent;
+      border-color: transparent;
+    }
+    :root[data-material="glass"][data-theme="dark"] .helm-drawer-panel .drawer-group {
+      --sq-plate: var(--surface-2);
+    }
+    :root[data-material="glass"] .selection-thumb::before {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
   }
 }

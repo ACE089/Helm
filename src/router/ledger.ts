@@ -128,8 +128,8 @@ export function configure(change: Partial<Preferences>) {
   try { localStorage.setItem(key, JSON.stringify(prefs)); } catch { storageError(); }
 }
 
-export function routerPath(path: string) {
-  return !!path && useRouter.getState().prefs.roots.some(root => root === path || path.startsWith(root + "/"));
+export function routerPath(path: string, roots: readonly string[] = useRouter.getState().prefs.roots) {
+  return !!path && roots.some(root => root === path || path.startsWith(root + "/"));
 }
 
 function storageError() {

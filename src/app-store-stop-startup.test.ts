@@ -5,6 +5,7 @@ import type { Bridge, SessionEventPayload } from "./bridge/types";
 import type { HarnessId } from "./harness";
 import { useReviewStore } from "./review/store";
 import { createChatState, reduceChat } from "./chat/reducer";
+import { stepComposerHistory } from "./chat/input-history";
 import { loadAcpDefaults } from "./settings";
 
 const mock = createMockBridge("default");
@@ -263,7 +264,9 @@ it.each(["claude", "codex", "antigravity"] as const)(
     await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
     const stopping = app().stop(id);
     expect(tab().chat.status).toBe("idle");
-    expect(tab().chat.items.at(-1)).toMatchObject({ kind: "turn_end", interrupted: true });
+    expect(tab().chat.items).toEqual([]);
+    expect(tab().chat.interruptRequested).toBe(false);
+    expect(tab().startingPrompt).toBeNull();
     expect(tab().draft).toBe("first message");
     expect(tab().lastError).toBe(false);
     await app().stop(id);
@@ -282,14 +285,14 @@ it.each(["claude", "codex", "antigravity"] as const)(
     expect(start).toHaveBeenCalledTimes(2);
     const send = harness === "claude" ? mock.sendUserMessage : mock.acpPrompt;
     expect(send).toHaveBeenCalledExactlyOnceWith(id, "second message", []);
-    expect(tab().chat.items.filter(item => item.kind === "notice" && item.level === "error")).toEqual([]);
-    expect(tab().chat.items.filter(item => item.kind === "turn_end")).toHaveLength(1);
+    expect(tab().chat.items).toMatchObject([{ kind: "user", text: "second message" }]);
     await app().stopProcess(id);
   },
 );
 
 it("suppresses a launch rejection after cancellation and preserves a newer draft", async () => {
   const { id, tab } = makeTab("claude");
+  app().addImages([image]);
   const gate = deferred();
   const start = vi.spyOn(mock, "startSession").mockImplementationOnce(() => gate.promise);
   const sending = app().send();
@@ -300,13 +303,19 @@ it("suppresses a launch rejection after cancellation and preserves a newer draft
   await Promise.all([sending, stopping]);
   expect(tab()).toMatchObject({ live: false, draft: "new draft", lastError: false });
   expect(tab().chat.status).toBe("idle");
-  expect(tab().chat.items.filter(item => item.kind === "notice")).toEqual([]);
+  expect(tab().chat.items).toEqual([]);
+  expect(stepComposerHistory([], tab().composerHistory, tab(), "down")?.draft).toMatchObject({
+    draft: "first message", images: [image],
+  });
   expect(mock.sendUserMessage).not.toHaveBeenCalled();
 });
 
 it("cancels preparation on a warm process without sending after its snapshot completes", async () => {
   const { id, tab } = makeTab("claude");
-  useApp.setState(s => ({ tabs: { ...s.tabs, [id]: { ...s.tabs[id], live: true } } }));
+  app().addImages([image]);
+  let chat = reduceChat(tab().chat, { kind: "local_user", text: "first message", images: [] }, 100);
+  chat = reduceChat(chat, { kind: "cli", value: { type: "result", duration_ms: 10, result: "done" } }, 110);
+  useApp.setState(s => ({ tabs: { ...s.tabs, [id]: { ...s.tabs[id], chat, live: true } } }));
   const gate = deferred();
   vi.mocked(useReviewStore.getState().beginTurnCapture).mockImplementationOnce(async () => {
     await gate.promise;
@@ -315,12 +324,127 @@ it("cancels preparation on a warm process without sending after its snapshot com
   const sending = app().send();
   await vi.waitFor(() => expect(tab().chat.items.at(-1)?.kind).toBe("user"));
   const stopping = app().stop(id);
-  expect(tab().chat.items.at(-1)).toMatchObject({ kind: "turn_end", interrupted: true });
+  expect(tab().chat.items).toEqual(chat.items);
   gate.resolve();
   await Promise.all([sending, stopping]);
   expect(mock.sendUserMessage).not.toHaveBeenCalled();
   expect(tab().draft).toBe("first message");
+  expect(tab().images).toEqual([image]);
 });
+
+it.each(["claude", "codex"] as const)("keeps a %s prompt that was written before initialization was reported", async harness => {
+  const { id, tab } = makeTab(harness);
+  vi.spyOn(mock, "startSession").mockResolvedValue(undefined);
+  vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+  await app().send();
+  expect(harness === "claude" ? mock.sendUserMessage : mock.acpPrompt).toHaveBeenCalledOnce();
+  await app().stop(id);
+  expect(tab().draft).toBe("");
+  expect(tab().chat.items).toMatchObject([
+    { kind: "user", text: "first message" }, { kind: "turn_end", interrupted: true },
+  ]);
+});
+
+it.each(["success", "io", "not_running", "auth_stale"])("keeps a cancelled in-flight prompt until a pre-write rejection (%s)", async outcome => {
+  const { id, tab } = makeTab("codex");
+  const gate = deferred();
+  vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+  vi.mocked(mock.acpPrompt).mockImplementationOnce(() => gate.promise);
+  const sending = app().send();
+  await vi.waitFor(() => expect(mock.acpPrompt).toHaveBeenCalledOnce());
+  await app().stop(id);
+  const interrupted = [{ kind: "user", text: "first message" }, { kind: "turn_end", interrupted: true }];
+  expect(tab().chat.items).toMatchObject(interrupted);
+  if (outcome === "success") gate.resolve();
+  else gate.reject({ code: outcome });
+  await sending;
+  if (outcome === "not_running" || outcome === "auth_stale") {
+    expect(tab().chat.items).toEqual([]);
+    expect(tab().draft).toBe("first message");
+  } else {
+    expect(tab().chat.items).toMatchObject(interrupted);
+  }
+  expect(mock.acpPrompt).toHaveBeenCalledOnce();
+});
+
+it("removes only the cancelled attempt's session-not-running setting warnings", async () => {
+  const { id, tab } = makeTab("antigravity");
+  const gate = deferred();
+  const config = deferred();
+  const start = vi.spyOn(mock, "acpStart").mockImplementation(() => gate.promise);
+  const notRunning = { code: "not_running", message: "session is not running" };
+  vi.spyOn(mock, "acpSetConfig").mockRejectedValueOnce(notRunning).mockImplementationOnce(() => config.promise);
+  const sending = app().send();
+  await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+  await app().setAcpConfig("thought_level", "high");
+  const setting = app().setAcpConfig("thought_level", "medium");
+  emit({ tabId: id, event: { kind: "acp_error", during: "config", code: null, message: "invalid option", authRequired: false } });
+  const stopping = app().stop(id);
+  config.reject(notRunning);
+  gate.resolve();
+  await Promise.all([sending, stopping, setting]);
+  expect(mock.acpPrompt).not.toHaveBeenCalled();
+  expect(tab().chat.items).toMatchObject([{ kind: "notice", text: expect.stringContaining("invalid option") }]);
+});
+
+it("does not treat a rejected setting as proof that the prompt was never written", async () => {
+  const { id, tab } = makeTab("antigravity");
+  const gate = deferred();
+  vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+  vi.mocked(mock.acpPrompt).mockImplementationOnce(() => gate.promise);
+  vi.spyOn(mock, "acpSetConfig").mockRejectedValue({ code: "not_running", message: "session is not running" });
+  const sending = app().send();
+  await vi.waitFor(() => expect(mock.acpPrompt).toHaveBeenCalledOnce());
+  await app().setAcpConfig("thought_level", "high");
+  await app().stop(id);
+  gate.resolve();
+  await sending;
+  expect(tab().chat.items).toMatchObject([
+    { kind: "user", text: "first message" },
+    { kind: "notice", level: "warn" },
+    { kind: "turn_end", interrupted: true },
+  ]);
+});
+
+it("cancels reconnect after a pre-write failure without leaving a turn or retrying", async () => {
+  const { id, tab } = warmTab();
+  const gate = deferred();
+  const start = vi.spyOn(mock, "acpStart").mockImplementation(() => gate.promise);
+  vi.mocked(mock.acpPrompt).mockRejectedValueOnce({ code: "not_running" });
+  const sending = app().send();
+  await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+  const stopping = app().stop(id);
+  gate.resolve();
+  await Promise.all([sending, stopping]);
+  expect(tab().chat.items).toEqual([]);
+  expect(tab().draft).toBe("first message");
+  expect(mock.acpPrompt).toHaveBeenCalledOnce();
+});
+
+it.each([{ repos: ["."] }, { repos: ["first", "second"] }])(
+  "discards only the unsent turn's Review snapshot for $repos", async ({ repos }) => {
+    const { id, tab } = makeTab("codex");
+    const gate = deferred();
+    const review = useReviewStore.getState();
+    vi.mocked(review.beginTurnCapture).mockRestore();
+    vi.spyOn(mock, "reviewCaptureTrees").mockResolvedValue({
+      cwd: tab().cwd, capturedAtMs: 1000,
+      repos: repos.map(relPath => ({ relPath, head: "head", tree: "tree", excludedPaths: [], error: null })),
+    });
+    vi.spyOn(mock, "acpStart").mockResolvedValue(undefined);
+    vi.mocked(mock.acpPrompt).mockImplementationOnce(() => gate.promise);
+    const sending = app().send();
+    await vi.waitFor(() => expect(mock.acpPrompt).toHaveBeenCalledOnce());
+    const sessionId = "capture-" + repos.length;
+    emit({ tabId: id, event: { ...ready, sessionId, configOptions: [] } });
+    await app().stop(id);
+    expect(review.getSessionTurns(sessionId)).toHaveLength(1);
+    gate.reject({ code: "not_running" });
+    await sending;
+    expect(review.getSessionTurns(sessionId)).toEqual([]);
+    expect(useReviewStore.getState().checkpointsBySession[sessionId]).toEqual([]);
+  },
+);
 
 it("treats an already stopped process as successful cancellation", async () => {
   const { id, tab } = makeTab("claude");
@@ -355,7 +479,7 @@ it("ignores an old waiting ACP prompt rejection after the next message starts", 
   await first;
   expect(tab().lastError).toBe(false);
   expect(tab().chat.status).toBe("running");
-  expect(tab().chat.items.filter(item => item.kind === "notice")).toEqual([]);
+  expect(tab().chat.items).toMatchObject([{ kind: "user", text: "next message" }]);
   expect(mock.acpPrompt).toHaveBeenLastCalledWith(id, "next message", []);
   await app().stopProcess(id);
 });
@@ -374,15 +498,15 @@ it("returns a cancelled queued prompt to its queue without automatically sending
   await Promise.all([sending, stopping]);
   expect(mock.sendUserMessage).not.toHaveBeenCalled();
   expect(tab().queuedPrompts).toEqual(["queued message"]);
+  expect(tab().chat.items).toEqual([]);
 });
 
 it("keeps a completed result intact when cancelling session startup without a new turn", () => {
   let chat = reduceChat(createChatState(), { kind: "local_user", text: "old message", images: [] }, 100);
   chat = reduceChat(chat, { kind: "cli", value: { type: "result", duration_ms: 10, result: "done" } }, 110);
-  const result = chat.items.at(-1);
+  const history = chat.items;
   chat = reduceChat(chat, { kind: "local_status", status: "starting" }, 120);
-  chat = reduceChat(chat, { kind: "local_cancel" }, 130);
+  chat = reduceChat(chat, { kind: "local_cancel", beforeSend: true }, 130);
   expect(chat.status).toBe("idle");
-  expect(chat.items.at(-2)).toEqual(result);
-  expect(chat.items.at(-1)).toMatchObject({ kind: "notice", level: "info", text: "用户已取消执行" });
+  expect(chat.items).toEqual(history);
 });

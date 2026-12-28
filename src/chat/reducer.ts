@@ -350,11 +350,16 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
       };
     }
     case "local_cancel": {
-      const currentTurn = [...state.items].reverse().find(item => item.kind === "user" || item.kind === "turn_end");
-      const interrupted = { ...state, interruptRequested: true };
-      const cancelled = currentTurn?.kind === "user"
-        ? recordInterruptedTurn(interrupted, now)
-        : appendItem(interrupted, id => ({ kind: "notice", id, level: "info", text: msg("用户已取消执行") }));
+      let cancelled = state;
+      if (event.beforeSend) {
+        cancelled = { ...state, interruptRequested: false, syntheticInterruptedTurnEndId: null };
+      } else {
+        const currentTurn = [...state.items].reverse().find(item => item.kind === "user" || item.kind === "turn_end");
+        const interrupted = { ...state, interruptRequested: true };
+        cancelled = currentTurn?.kind === "user"
+          ? recordInterruptedTurn(interrupted, now)
+          : appendItem(interrupted, id => ({ kind: "notice", id, level: "info", text: msg("用户已取消执行") }));
+      }
       return {
         ...cancelled,
         status: "idle",

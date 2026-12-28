@@ -1702,7 +1702,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
           ) : (
             <div ref={contentRef} className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
               {preview?.map(({ role, text }, index) => role === "user" ? (
-                <div key={index} className="max-w-[82%] select-text self-end whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
+                <div key={index} className="max-w-[82%] select-text self-end whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
                   <UserBubbleContent text={text} />
                 </div>
               ) : <Markdown key={index} text={text} hideImages />)}
@@ -1769,7 +1769,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
               }} />
               {tab.startingPrompt && (
                 <div className="flex min-w-0 flex-col items-end gap-1.5">
-                  <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
+                  <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
                     <UserBubbleContent text={tab.startingPrompt} />
                   </div>
                 </div>
@@ -2004,7 +2004,7 @@ const UserItemView = memo(function UserItemView({
               alt=""
               title={msg("双击查看大图")}
               onDoubleClick={() => setPreviewMediaIndex(idx)}
-              className="max-h-40 max-w-[240px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
+              className="continuous-media max-h-40 max-w-[240px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
             />
           ))}
           {videoAttachments.map((att, vIdx) => {
@@ -2022,7 +2022,7 @@ const UserItemView = memo(function UserItemView({
                 }
                 playIconSize={20}
                 onClick={() => setPreviewMediaIndex(item.images.length + vIdx)}
-                className="h-28 w-44 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
+                className="continuous-media h-28 w-44 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
                 badge={
                   <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2.5 pb-1.5 pt-4 text-[11px] text-white">
                     <span className="truncate font-medium">{att.name || label}</span>
@@ -2048,7 +2048,7 @@ const UserItemView = memo(function UserItemView({
       )}
 
       {(hasSegments || item.text) && (
-        <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
+        <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
           <UserBubbleContent segments={item.segments} text={item.text} />
         </div>
       )}

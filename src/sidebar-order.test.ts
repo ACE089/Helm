@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bridge, SessionSummary } from "./bridge/types";
 import { createMockBridge } from "./bridge/mock";
 import { DEFAULT_SETTINGS, DEFAULT_WORKSPACE_META, loadRecentProjects, loadSettings, loadWorkspaceMeta, saveSettings } from "./settings";
-import { buildProjectCards, cardSections, visibleProjectCards } from "./ui/sidebar-cards";
+import { ARCHIVED_CARD_ID, buildProjectCards, cardSections, visibleProjectCards } from "./ui/sidebar-cards";
 import { ProjectCards } from "./ui/ProjectCards";
 import { resolvePrimaryNewChatCwd, startPrimaryNewChat, startSidebarChat } from "./ui/sidebar-new-chat";
+import { collectVisibleSidebar } from "./ui/sidebar-entries";
 import {
   applyPreviewOrder,
   buildEntries,
@@ -186,16 +187,24 @@ describe("sidebar-order pure helpers", () => {
 });
 
 describe("project card layout", () => {
-  it("exposes project actions and a direct new chat without attaching them to All", () => {
+  it("exposes project actions and a direct new chat without attaching them to All or Archived", () => {
     const path = "/path/to/studio";
+    const cards = buildProjectCards(
+      [path],
+      [{ ...makeEntry("old", path, 1), archived: true }],
+      { ...DEFAULT_WORKSPACE_META, archivedIds: ["old"] },
+    );
     const html = renderToStaticMarkup(createElement(ProjectCards, {
-      cards: buildProjectCards([path], [], DEFAULT_WORKSPACE_META), selected: null,
+      cards, selected: null,
       projectLabel: () => "Studio", removable: new Set([path]),
-      onSelect: vi.fn(), onNewChat: vi.fn(), onRemove: vi.fn(),
+      onSelect: vi.fn(), onNewChat: vi.fn(), onCreateWorktree: vi.fn(), onRemove: vi.fn(),
     }));
+    expect(html).toContain("project-card-actions");
     expect(html).toContain('aria-label="在 Studio 新建会话"');
     expect(html).toContain('aria-label="Studio 的项目操作"');
+    expect(html).toContain("已归档");
     expect(html).not.toContain("在 全部 新建会话");
+    expect(html).not.toContain("在 已归档 新建会话");
   });
 
   it("does not rediscover archived projects or allow a filtered zero to hide live work", () => {
@@ -216,12 +225,12 @@ describe("project card layout", () => {
     expect(buildProjectCards(projects, entries, workspace).find(card => card.cwd === other)?.count).toBe(0);
   });
 
-  it("combines worktree sessions with their owner, including pinned rows, and respects the runtime filter", () => {
+  it("combines worktree sessions with their owner, appends Archived at the end, and respects the runtime filter", () => {
     const root = "/path/to/atlas";
     const space = "/path/to/feature";
     const other = "/path/to/other/atlas";
     const workspace = {
-      ...DEFAULT_WORKSPACE_META, sidebarHarnessFilter: "claude" as const, manualProjectOrder: [other, root],
+      ...DEFAULT_WORKSPACE_META, sidebarHarnessFilter: "claude" as const, manualProjectOrder: [other, root], archivedIds: ["c", "e"],
       worktreeSpaces: [{ parentCwd: root, path: space, name: "feature", branch: "feature", repos: [], createdAtMs: 1 }],
     };
     const cards = buildProjectCards([root, space, other], [
@@ -229,18 +238,56 @@ describe("project card layout", () => {
       { ...makeEntry("b", space + "/client", 5), status: "running" },
       { ...makeEntry("c", other, 6), archived: true },
       { ...makeEntry("d", root, 7), harness: "codex" },
+      { ...makeEntry("e", root, 8), archived: true, harness: "codex" },
     ], workspace);
-    expect(cards.map(card => [card.cwd, card.count])).toEqual([[null, 2], [other, 0], [root, 2]]);
+    expect(cards.map(card => [card.kind, card.cwd, card.count])).toEqual([
+      ["all", null, 2],
+      ["project", other, 0],
+      ["project", root, 2],
+      ["archived", null, 1],
+    ]);
     expect(cards[2].summary).toEqual({ status: "running", count: 1, harness: "claude" });
+    expect(cards[3].id).toBe(ARCHIVED_CARD_ID);
   });
 
-  it("keeps All and the selected project visible after collapsing the grid", () => {
+  it("keeps All and the selected project or archived card visible after collapsing the grid", () => {
     const paths = Array.from({ length: 9 }, (_, i) => "/path/to/project-" + i);
-    const cards = buildProjectCards(paths, [], DEFAULT_WORKSPACE_META);
+    const cards = buildProjectCards(paths, [{ ...makeEntry("arch", paths[0], 1), archived: true }], {
+      ...DEFAULT_WORKSPACE_META, archivedIds: ["arch"],
+    });
     expect(visibleProjectCards(cards, null, false)).toHaveLength(6);
+    expect(visibleProjectCards(cards, null, false).some(card => card.kind === "archived")).toBe(false);
     const visible = visibleProjectCards(cards, paths[8], false);
     expect(visible.map(card => card.cwd)).toEqual([null, ...paths.slice(0, 4), paths[8]]);
-    expect(visibleProjectCards(cards, paths[8], true)).toHaveLength(10);
+    const visibleArchived = visibleProjectCards(cards, ARCHIVED_CARD_ID, false);
+    expect(visibleArchived.map(card => card.id)).toEqual(["", ...paths.slice(0, 4), ARCHIVED_CARD_ID]);
+    expect(visibleProjectCards(cards, paths[8], true)).toHaveLength(11);
+  });
+
+  it("keeps the archive card available before history loads and under a filter with no matches", () => {
+    const workspace = { ...DEFAULT_WORKSPACE_META, archivedIds: ["arch"], sidebarHarnessFilter: "codex" as const };
+    const archived = { ...makeEntry("arch", "/project/studio", 1), archived: true };
+    for (const entries of [[], [archived]]) {
+      expect(buildProjectCards([], entries, workspace).find(card => card.id === ARCHIVED_CARD_ID)?.count).toBe(0);
+    }
+    expect(buildProjectCards([], [archived], { ...workspace, sidebarHarnessFilter: "all" }).at(-1)?.count).toBe(1);
+    expect(buildProjectCards([], [], DEFAULT_WORKSPACE_META).some(card => card.id === ARCHIVED_CARD_ID)).toBe(false);
+  });
+
+  it("excludes Router projects and their loaded sessions from the sidebar cards", () => {
+    const root = "/project/router";
+    const sibling = "/project/router-tools";
+    const space = "/project/space";
+    const workspace = { ...DEFAULT_WORKSPACE_META, managedProjects: [root], worktreeSpaces: [
+      { parentCwd: root, path: space, name: "space", branch: "feature", repos: [], createdAtMs: 1 },
+    ] };
+    const visible = makeEntry("visible", sibling, 3);
+    const { entries, projects } = collectVisibleSidebar({
+      entries: [makeEntry("reserved", `${root}/child`, 1), makeEntry("reserved-worktree", space, 2), visible],
+      workspace, recentProjects: [root, sibling], activeCwd: space, routerRoots: [root],
+    });
+    expect(entries).toEqual([visible]);
+    expect(buildProjectCards(projects, entries, workspace).map(card => card.cwd)).toEqual([null, sibling]);
   });
 
   it("shows each session once, preserving ordering inside each local calendar section", () => {

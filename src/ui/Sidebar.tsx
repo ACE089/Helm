@@ -18,7 +18,6 @@ import { DEFAULT_WORKSPACE_META, type SidebarTab } from "../settings";
 import {
   applyPreviewOrder,
   buildEntries,
-  collectSidebarProjects,
   groupEntriesByProject,
   olderProjectSessions,
   projectNameOf,
@@ -73,11 +72,13 @@ import { HarnessUpdateCard } from "./HarnessUpdateCard";
 import { AppUpdateCard } from "./AppUpdateCard";
 import { ParticleGlyph, SidebarStatus } from "./SidebarStatus";
 import { ProjectCards } from "./ProjectCards";
-import { buildProjectCards, cardSections } from "./sidebar-cards";
+import { ARCHIVED_CARD_ID, buildProjectCards, cardSections } from "./sidebar-cards";
 import { formatWorkspacePath } from "./WorkspacePicker";
+import { useRouter } from "../router/ledger";
 import { SidebarQuota } from "./SidebarQuota";
 import {
   collectProjectGroupEntries,
+  collectVisibleSidebar,
   computeMenuPosition,
   disambiguateProjectParents,
   planProjectArchive,
@@ -602,9 +603,10 @@ export function Sidebar() {
   const recentProjects = useApp((state) => state.recentProjects);
   const workspace = useApp((state) => state.workspace);
   const sidebarProject = useApp(state => state.sidebarProject);
-  const cardsView = workspace.sidebarView === "cards" && workspace.sidebarTab === "active";
-  const groupedView = workspace.sidebarView === "grouped" ||
-    (workspace.sidebarView === "cards" && workspace.sidebarTab === "archived");
+  const routerRoots = useRouter((state) => state.prefs.roots);
+  const cardsLayout = workspace.sidebarView === "cards";
+  const cardsView = cardsLayout && workspace.sidebarTab === "active";
+  const groupedView = workspace.sidebarView === "grouped";
   const {
     openSession,
     selectTab,
@@ -636,6 +638,7 @@ export function Sidebar() {
   } = useApp.getState();
 
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [bodySearch, setBodySearch] = useState<SessionSearchProgress | null>(null);
   const [expandedScopes, setExpandedScopes] = useState<Record<string, boolean>>({});
   const [newMenuOpen, setNewMenuOpen] = useState(false);
@@ -663,6 +666,7 @@ export function Sidebar() {
   const newMenuRef = useRef<HTMLDivElement>(null);
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const rowMenuRef = useRef<HTMLDivElement>(null);
+  const searchTriggerRef = useRef<HTMLButtonElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const deleteCancelRef = useRef<HTMLButtonElement>(null);
   const scrollListRef = useRef<HTMLDivElement>(null);
@@ -682,9 +686,11 @@ export function Sidebar() {
   }, []);
 
   const tabValues = useMemo(() => Object.values(tabs), [tabs]);
-  const allEntries = useMemo(
-    () => buildEntries(sessions, tabValues, workspace),
-    [sessions, tabValues, workspace, lang],
+  const entries = useMemo(() => buildEntries(sessions, tabValues, workspace), [sessions, tabValues, workspace, lang]);
+  const activeCwd = activeTabId ? tabs[activeTabId]?.cwd : undefined;
+  const { entries: allEntries, projects: allProjects, removable } = useMemo(
+    () => collectVisibleSidebar({ entries, workspace, recentProjects, activeCwd, routerRoots }),
+    [entries, workspace, recentProjects, activeCwd, routerRoots],
   );
   const entryTitle = (entry: Entry) =>
     workspace.sessionAliases[entry.key] !== undefined
@@ -692,11 +698,6 @@ export function Sidebar() {
       : entry.title === "新会话"
         ? msg("新会话")
         : entry.title;
-  const activeCwd = activeTabId ? tabs[activeTabId]?.cwd : undefined;
-  const { projects: allProjects, removable } = useMemo(
-    () => collectSidebarProjects(allEntries, workspace, recentProjects, activeCwd),
-    [allEntries, workspace, recentProjects, activeCwd],
-  );
   const projectParentHints = useMemo(
     () =>
       disambiguateProjectParents(
@@ -727,12 +728,14 @@ export function Sidebar() {
   };
 
   const filter = query.trim().toLowerCase();
+  const searchVisible = searchOpen || query.length > 0;
   const harnessFilter = workspace.sidebarHarnessFilter;
   const cards = useMemo(
-    () => cardsView ? buildProjectCards(allProjects, allEntries, workspace) : [],
-    [cardsView, allProjects, allEntries, workspace],
+    () => cardsLayout ? buildProjectCards(allProjects, allEntries, workspace) : [],
+    [cardsLayout, allProjects, allEntries, workspace],
   );
-  const selectedProject = cardsView && cards.some(card => card.cwd === sidebarProject) ? sidebarProject : null;
+  const selectedProject = cardsView && cards.some(card => card.kind === "project" && card.cwd === sidebarProject) ? sidebarProject : null;
+  const selectedCardId = workspace.sidebarTab === "archived" ? ARCHIVED_CARD_ID : selectedProject;
   const primaryNewChatCwd = useMemo(
     () =>
       resolvePrimaryNewChatCwd({
@@ -774,7 +777,7 @@ export function Sidebar() {
         signal: controller.signal, onProgress: setBodySearch });
     }, 250);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [query, harnessFilter, sessions, selectedProject, workspace.worktreeSpaces]);
+  }, [query, harnessFilter, sessions, selectedProject, workspace.worktreeSpaces, routerRoots]);
 
   const matchesFilter = (entry: Entry) =>
     (harnessFilter === "all" || entry.harness === harnessFilter) && (!filter ||
@@ -795,9 +798,18 @@ export function Sidebar() {
     [allEntries, filter, harnessFilter],
   );
   const totalArchivedCount = useMemo(
-    () => allEntries.filter((entry) => entry.archived).length,
-    [allEntries],
+    () => entries.filter((entry) => entry.archived).length,
+    [entries],
   );
+
+  // Archive membership is available before any harness finishes loading history.
+  const hasArchivedSessions = workspace.archivedIds.length > 0;
+  useEffect(() => {
+    if (!cardsLayout) return;
+    if (workspace.sidebarTab === "projects" || (workspace.sidebarTab === "archived" && !hasArchivedSessions)) {
+      setSidebarTab("active");
+    }
+  }, [cardsLayout, workspace.sidebarTab, hasArchivedSessions, setSidebarTab]);
 
   const pinnedActiveEntries = useMemo(
     () => sortEntries(activeEntries.filter((e) => e.pinned), workspace.sidebarSort, workspace.manualOrder),
@@ -1138,8 +1150,35 @@ export function Sidebar() {
 
   const newChat = (cwd: string) => {
     setQuery("");
+    setSearchOpen(false);
     startSidebarChat(cwd, true);
     if (scrollListRef.current) scrollListRef.current.scrollTop = 0;
+  };
+
+  const handleSelectCard = (id: string | null) => {
+    setRowMenu(null);
+    setViewMenuOpen(false);
+    if (id === ARCHIVED_CARD_ID) {
+      setSidebarProject(null);
+      if (workspace.sidebarTab !== "archived") setSidebarTab("archived");
+      return;
+    }
+    if (workspace.sidebarTab !== "active") setSidebarTab("active");
+    setSidebarProject(id);
+  };
+
+  const openSearch = () => {
+    setSearchOpen(true);
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  };
+
+  const closeSearch = () => {
+    setQuery("");
+    setSearchOpen(false);
+    searchTriggerRef.current?.focus();
   };
 
   const chooseFolderForChat = async () => {
@@ -1353,14 +1392,15 @@ export function Sidebar() {
     setViewMenuOpen(false);
   };
 
-  const modeLabel =
-    workspace.sidebarTab === "projects"
+  const modeLabel = cardsLayout
+    ? msg("工作区")
+    : workspace.sidebarTab === "projects"
       ? msg("项目")
       : workspace.sidebarTab === "archived"
         ? msg("已归档")
         : workspace.sidebarView === "flat"
           ? msg("平铺列表")
-          : cardsView ? msg("工作区") : msg("项目");
+          : msg("项目");
 
   const renderFoldToggle = (scope: string, expanded: boolean, hidden: number) => (
     <button
@@ -1402,8 +1442,9 @@ export function Sidebar() {
       ? applyPreviewOrder(siblings, dragState.sourceIndex, dragState.targetIndex)
       : siblings;
     const reorderEnabled = workspace.sidebarSort === "manual" && siblings.length >= 2;
+    const projectCardCount = cards.filter((card) => card.kind === "project").length;
     const showProjectSubtitle = Boolean(
-      options?.showProject && (hasMultipleProjects || (cardsView && cards.length > 2)),
+      options?.showProject && (hasMultipleProjects || (cardsLayout && projectCardCount > 1)),
     );
     return (
       <>
@@ -1490,12 +1531,13 @@ export function Sidebar() {
 
       <div className="sidebar-nav relative z-10 flex flex-col gap-0.5 px-2.5 pb-2">
         <HoverHighlight />
+        {!cardsLayout && (
         <div ref={newMenuRef} className="relative">
           <div className="nav-row group/new flex items-center" data-active={welcome || undefined}>
             <button
               type="button"
               aria-current={welcome ? "page" : undefined}
-              onClick={() => { setQuery(""); void startPrimaryNewChat(); }}
+              onClick={() => { setQuery(""); setSearchOpen(false); void startPrimaryNewChat(); }}
               title={
                 primaryNewChatCwd
                   ? msg("在 {name} 新建会话 ({shortcut})", {
@@ -1507,10 +1549,7 @@ export function Sidebar() {
               className="sidebar-label flex min-h-[34px] min-w-0 flex-1 items-center gap-2.5 rounded-[8px] pl-2 pr-1 text-left"
             >
               <IconCompose size={16} className="shrink-0" />
-              <span className="shrink-0 font-medium">{msg("新建会话")}</span>
-              <span className="min-w-0 flex-1 truncate text-ui-sm text-muted" title={primaryNewChatCwd ?? undefined}>
-                {primaryNewChatCwd && projectLabel(primaryNewChatCwd)}
-              </span>
+              <span className="min-w-0 flex-1 truncate font-medium">{msg("新建会话")}</span>
               <kbd
                 aria-hidden="true"
                 className="pointer-events-none shrink-0 text-ui-sm font-normal leading-none tabular-nums text-muted/80 select-none"
@@ -1582,66 +1621,78 @@ export function Sidebar() {
             </div>
           )}
         </div>
+        )}
 
-        <div className="sidebar-shortcuts mb-1.5 grid grid-cols-2 gap-0.5">
-          <TaskEntry />
-          <ScheduleEntry />
-          <UsageEntry />
-          <AutomationEntry />
-        </div>
-        <div className="flex min-h-8 items-center rounded-[9px] bg-ink/5 px-2.5 text-muted focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
-          <IconSearch size={15} />
-          <input
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            ref={searchInputRef}
-            data-session-search
-            title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (isImeComposing(event)) return;
-              if (event.key === "Escape") {
-                event.preventDefault();
-                if (query) setQuery("");
-                else event.currentTarget.blur();
-              } else if (event.key === "ArrowDown") {
-                const firstRow =
-                  scrollListRef.current?.querySelector<HTMLElement>("[data-session-key], button[data-search-result]") ??
-                  scrollListRef.current?.querySelector<HTMLElement>('[role="button"][tabindex="0"], button[data-search-result]');
-                if (firstRow) {
-                  event.preventDefault();
-                  firstRow.focus();
-                }
-              }
-            }}
-            placeholder={msg("搜索")}
-            className="min-w-0 flex-1 bg-transparent pl-2 text-ui text-ink outline-none placeholder:text-muted"
-          />
-          {query ? (
-            <button
-              type="button"
-              onClick={() => {
-                setQuery("");
-                searchInputRef.current?.focus();
-              }}
-              title={msg("清除搜索")}
-              aria-label={msg("清除搜索")}
-              className="ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
-            >
-              <IconX size={12} />
-            </button>
-          ) : (
-            <kbd
-              aria-hidden="true"
-              className="pointer-events-none ml-1.5 shrink-0 text-ui-sm font-normal leading-none tabular-nums text-muted/80 select-none"
-            >
-              {shortcutLabel("search", shortcuts)}
-            </kbd>
-          )}
-        </div>
+        {cardsLayout ? (
+          <div className="sidebar-shortcuts mb-1 grid grid-cols-2 gap-0.5">
+            <TaskEntry />
+            <ScheduleEntry />
+            <UsageEntry />
+            <AutomationEntry />
+          </div>
+        ) : (
+          <>
+            <TaskEntry />
+            <ScheduleEntry />
+            <UsageEntry />
+            <AutomationEntry />
+            {/* Seamless search row */}
+            <div className="nav-row group/search flex min-h-[34px] items-center px-2 focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
+              <IconSearch size={15} />
+              <input
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                ref={searchInputRef}
+                data-session-search
+                title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (isImeComposing(event)) return;
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    if (query) setQuery("");
+                    else event.currentTarget.blur();
+                  } else if (event.key === "ArrowDown") {
+                    const firstRow =
+                      scrollListRef.current?.querySelector<HTMLElement>("[data-session-key], button[data-search-result]") ??
+                      scrollListRef.current?.querySelector<HTMLElement>('[role="button"][tabindex="0"], button[data-search-result]');
+                    if (firstRow) {
+                      event.preventDefault();
+                      firstRow.focus();
+                    }
+                  }
+                }}
+                placeholder={msg("搜索")}
+                className="sidebar-label min-w-0 flex-1 bg-transparent pl-2.5 text-ink outline-none placeholder:text-inherit"
+              />
+              {query ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    searchInputRef.current?.focus();
+                  }}
+                  title={msg("清除搜索")}
+                  aria-label={msg("清除搜索")}
+                  className="ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
+                >
+                  <IconX size={12} />
+                </button>
+              ) : (
+                <kbd
+                  aria-hidden="true"
+                  className="pointer-events-none ml-1.5 shrink-0 text-ui-sm font-normal leading-none tabular-nums text-muted/80 select-none"
+                >
+                  {shortcutLabel("search", shortcuts)}
+                </kbd>
+              )}
+            </div>
+          </>
+        )}
 
+        {!cardsLayout && (
         <div className="seg-track mt-2 grid grid-cols-3">
           <SelectionThumb value={workspace.sidebarTab} />
           {getSidebarTabs().map((tab) => {
@@ -1667,11 +1718,31 @@ export function Sidebar() {
             );
           })}
         </div>
+        )}
 
         {/* Toolbar row */}
         <div className="relative mt-1 flex items-center justify-between px-1.5 pt-0.5">
           <span className="sidebar-section-title">{modeLabel}</span>
           <div className="flex items-center gap-0.5">
+            {cardsLayout && (
+            <button
+              type="button"
+              ref={searchTriggerRef}
+              data-session-search-trigger
+              onClick={() => {
+                if (searchVisible && !query) setSearchOpen(false);
+                else openSearch();
+              }}
+              title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
+              aria-label={msg("搜索")}
+              aria-expanded={searchVisible}
+              className={`flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-hover hover:text-ink ${
+                searchVisible ? "bg-hover text-ink" : "text-muted"
+              }`}
+            >
+              <IconSearch size={13.5} />
+            </button>
+            )}
             {workspace.sidebarTab !== "projects" &&
               groupedView &&
               currentGroups.length > 0 && (
@@ -1693,7 +1764,7 @@ export function Sidebar() {
               className="flex h-6 items-center justify-center gap-1 rounded-[6px] px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolderPlus size={14} />
-              {workspace.sidebarTab === "projects" && msg("新建项目")}
+              {!cardsLayout && workspace.sidebarTab === "projects" && msg("新建项目")}
             </button>
               <div ref={viewMenuRef} className="relative">
                 <button
@@ -1777,6 +1848,63 @@ export function Sidebar() {
               </div>
           </div>
         </div>
+        {cardsLayout && searchVisible && (
+          <div
+            onBlur={(event) => {
+              const next = event.relatedTarget;
+              if (query || next === searchTriggerRef.current || (next instanceof Node && event.currentTarget.contains(next))) return;
+              setSearchOpen(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || isImeComposing(event)) return;
+              event.preventDefault();
+              closeSearch();
+            }}
+            className="mt-1 flex min-h-8 items-center rounded-[9px] bg-ink/5 px-2.5 text-muted focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50"
+          >
+            <IconSearch size={14} />
+            <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              ref={searchInputRef}
+              data-session-search
+              title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (isImeComposing(event)) return;
+                if (event.key === "ArrowDown") {
+                  const firstRow =
+                    scrollListRef.current?.querySelector<HTMLElement>("[data-session-key], button[data-search-result]") ??
+                    scrollListRef.current?.querySelector<HTMLElement>('[role="button"][tabindex="0"], button[data-search-result]');
+                  if (firstRow) {
+                    event.preventDefault();
+                    firstRow.focus();
+                  }
+                }
+              }}
+              placeholder={msg("搜索")}
+              className="min-w-0 flex-1 bg-transparent pl-2 text-ui text-ink outline-none placeholder:text-muted"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                if (query) {
+                  setQuery("");
+                  searchInputRef.current?.focus();
+                } else {
+                  closeSearch();
+                }
+              }}
+              title={query ? msg("清除搜索") : msg("收起")}
+              aria-label={query ? msg("清除搜索") : msg("收起")}
+              className="ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
+            >
+              <IconX size={12} />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Main list area */}
@@ -1787,12 +1915,18 @@ export function Sidebar() {
             <button type="button" aria-label={msg("显示全部智能体")} onClick={() => setSidebarHarnessFilter("all")}><IconX size={12} /></button>
           </span>
         </div>}
-        {cardsView && !filter && <ProjectCards cards={cards} selected={selectedProject} projectLabel={projectLabel}
-          onSelect={setSidebarProject} onNewChat={newChat} removable={removable} onRemove={removeProject} />}
-        {filter && selectedProject && <button type="button" onClick={() => setSidebarProject(null)}
-          className="mb-1 flex max-w-full items-center gap-1 rounded-full bg-active px-2 py-0.5 text-ui-xs text-muted">
-          <span className="truncate">{projectLabel(selectedProject)}</span><IconX size={12} />
-        </button>}
+        {cardsLayout && !filter && <ProjectCards cards={cards} selected={selectedCardId} projectLabel={projectLabel}
+          onSelect={handleSelectCard} onNewChat={newChat} onCreateWorktree={openWorktreeDialog} removable={removable} onRemove={removeProject} />}
+        {filter && (selectedProject || (cardsLayout && workspace.sidebarTab === "archived")) && (
+          <button
+            type="button"
+            onClick={() => handleSelectCard(null)}
+            className="mb-1 flex max-w-full items-center gap-1 rounded-full bg-active px-2 py-0.5 text-ui-xs text-muted"
+          >
+            <span className="truncate">{selectedProject ? projectLabel(selectedProject) : msg("已归档")}</span>
+            <IconX size={12} />
+          </button>
+        )}
         {filter && <div className="sidebar-caption px-2 pb-1 text-muted">{msg("会话标题和项目")}</div>}
         <div className={`relative isolate ${filter ? "max-h-[35vh] overflow-y-auto" : ""}`}>
           <HoverHighlight />
@@ -1960,7 +2094,7 @@ export function Sidebar() {
                   </button>
                 )}
               </div>
-              {workspace.sidebarView === "flat" ? (
+              {workspace.sidebarView === "flat" || cardsLayout ? (
                 <div className="flex flex-col gap-0.5">
                   {renderSessionList(flatArchivedEntries, "archived-flat", { showProject: true })}
                 </div>
@@ -2260,7 +2394,7 @@ export function Sidebar() {
                                           {spaceGroup.entries.length === 0 ? (
                                             <div className="px-2 py-1 text-ui-xs text-subtle">{msg("暂无会话")}</div>
                                           ) : (
-                                            renderSessionList(spaceGroup.entries, `space:${space.path}`)
+                                            renderSessionList(spaceGroup.entries, `space:${space.path}`, { collapsible: true })
                                           )}
                                         </div>
                                       )}
@@ -2270,7 +2404,7 @@ export function Sidebar() {
                               </div>
                             )}
                             {group.entries.length > 0 &&
-                              renderSessionList(group.entries, `active:${group.cwd}`)}
+                              renderSessionList(group.entries, `active:${group.cwd}`, { collapsible: true })}
                           </>
                         )}
                       </div>

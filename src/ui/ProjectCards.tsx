@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { msg } from "../locale";
 import { projectNameOf } from "../sidebar-order";
-import { IconChevronDown, IconEdit, IconLayers, IconMoreHorizontal, IconPlus, IconSideChat, IconTrash } from "./Icons";
+import { IconArchive, IconChevronDown, IconEdit, IconGitBranch, IconLayers, IconMoreHorizontal, IconPlus, IconSideChat, IconTrash } from "./Icons";
 import { avatarImage, firstCharacter, loadProjectAvatar, projectInitial, saveProjectAvatar, type ProjectAvatar } from "./project-avatar";
 import { visibleProjectCards, type ProjectCard } from "./sidebar-cards";
 import { useBoundedPopover } from "./use-bounded-popover";
@@ -113,21 +113,22 @@ function AvatarEditor({ cwd, name, value, onSave, onClose }: {
   </dialog>;
 }
 
-function Card({ card, name, selected, onSelect, onNewChat, onRemove }: {
+function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onRemove }: {
   card: ProjectCard;
   name: string;
   selected: boolean;
   onSelect: () => void;
   onNewChat: (cwd: string) => void;
+  onCreateWorktree?: (cwd: string) => void;
   onRemove?: (cwd: string) => void;
 }) {
-  const { cwd, count, summary } = card;
+  const { kind, cwd, count, summary } = card;
   const [avatar, setAvatar] = useState<ProjectAvatar | null>(null);
   const [editing, setEditing] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState(false);
-  const panel = useBoundedPopover(root, menu, () => setMenu(false), 190, "right", "bottom", { preferredHeight: 136 });
+  const panel = useBoundedPopover(root, menu, () => setMenu(false), 196, "right", "bottom", { preferredHeight: 168 });
   useEffect(() => {
     if (!menu) return;
     panel.current?.querySelector("button")?.focus({ preventScroll: true });
@@ -169,7 +170,9 @@ function Card({ card, name, selected, onSelect, onNewChat, onRemove }: {
       onClick={() => { setMenu(false); onSelect(); }}
       className="project-card-face flex w-full items-center text-left transition-colors focus-visible:outline-blue">
       {cwd ? <Avatar cwd={cwd} value={avatar} /> :
-        <span className="flex size-[23px] shrink-0 items-center justify-center rounded-[6px] bg-ink/10 text-muted"><IconLayers size={14} /></span>}
+        <span className="flex size-[23px] shrink-0 items-center justify-center rounded-[6px] bg-ink/10 text-muted">
+          {kind === "archived" ? <IconArchive size={13.5} /> : <IconLayers size={14} />}
+        </span>}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="truncate text-ui font-semibold leading-snug">{name}</span>
         <span className="sidebar-time project-card-stats flex min-w-0 items-center gap-1 text-muted">
@@ -185,16 +188,18 @@ function Card({ card, name, selected, onSelect, onNewChat, onRemove }: {
       </span>
     </button>
     {cwd && <>
-      <button type="button" title={newLabel} aria-label={newLabel} onClick={() => { setMenu(false); onNewChat(cwd); }}
-        className="project-card-action bottom-0.5">
-        <IconPlus size={14} />
-      </button>
-      <button ref={trigger} type="button" aria-haspopup="menu" aria-expanded={menu}
-        title={msg("更多操作")} aria-label={msg("{name} 的项目操作", { name })}
-        onClick={() => setMenu(!menu)}
-        className="project-card-action top-0.5">
-        <IconMoreHorizontal size={14} />
-      </button>
+      <div className="project-card-actions">
+        <button type="button" title={newLabel} aria-label={newLabel} onClick={() => { setMenu(false); onNewChat(cwd); }}
+          className="project-card-action">
+          <IconPlus size={14} />
+        </button>
+        <button ref={trigger} type="button" aria-haspopup="menu" aria-expanded={menu}
+          title={msg("更多操作")} aria-label={msg("{name} 的项目操作", { name })}
+          onClick={() => setMenu(!menu)}
+          className="project-card-action">
+          <IconMoreHorizontal size={14} />
+        </button>
+      </div>
       <button type="button" title={editLabel} aria-label={editLabel} onClick={() => { setMenu(false); setEditing(true); }}
         className="project-avatar-edit absolute top-1/2 flex size-[23px] -translate-y-1/2 items-center justify-center rounded-[6px] bg-black/55 text-white opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100">
         <IconEdit size={13} />
@@ -206,6 +211,9 @@ function Card({ card, name, selected, onSelect, onNewChat, onRemove }: {
         <button type="button" role="menuitem" className="menu-option" onClick={() => onNewChat(cwd)}>
           <IconPlus size={14} />{msg("新建会话")}
         </button>
+        {onCreateWorktree && <button type="button" role="menuitem" className="menu-option" onClick={() => onCreateWorktree(cwd)}>
+          <IconGitBranch size={14} />{msg("新建 Worktree 空间")}
+        </button>}
         <button type="button" role="menuitem" className="menu-option" onClick={() => setEditing(true)}>
           <IconEdit size={14} />{msg("编辑头像")}
         </button>
@@ -219,27 +227,42 @@ function Card({ card, name, selected, onSelect, onNewChat, onRemove }: {
   </div>;
 }
 
-export function ProjectCards({ cards, selected, onSelect, projectLabel, onNewChat, removable, onRemove }: {
+export function ProjectCards({ cards, selected, onSelect, projectLabel, onNewChat, onCreateWorktree, removable, onRemove }: {
   cards: ProjectCard[];
   selected: string | null;
-  onSelect: (cwd: string | null) => void;
+  onSelect: (id: string | null) => void;
   projectLabel: (cwd: string) => string;
   onNewChat: (cwd: string) => void;
+  onCreateWorktree?: (cwd: string) => void;
   removable: ReadonlySet<string>;
   onRemove: (cwd: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const visible = visibleProjectCards(cards, selected, expanded);
+  const selectedId = selected ?? "";
+  const visible = visibleProjectCards(cards, selectedId, expanded);
+  const hidden = cards.filter((card) => !visible.includes(card));
+  const hiddenProjects = hidden.filter((card) => card.kind === "project").length;
+  const hiddenArchived = hidden.find((card) => card.kind === "archived");
+  const expandLabel = expanded
+    ? msg("收起")
+    : hiddenProjects > 0
+      ? msg("还有 {count} 个项目", { count: hiddenProjects })
+      : hiddenArchived
+        ? msg("已归档")
+        : msg("还有 {count} 个项目", { count: hidden.length });
   return <section aria-label={msg("工作区")} className="project-cards mb-4 px-0.5">
     <div className="grid grid-cols-2 gap-1.5">
-      {visible.map(card => <Card key={card.cwd ?? ""} card={card}
-        name={card.cwd ? projectLabel(card.cwd) : msg("全部")}
-        onNewChat={onNewChat} onRemove={card.cwd && removable.has(card.cwd) ? onRemove : undefined}
-        selected={selected === card.cwd} onSelect={() => onSelect(card.cwd)} />)}
+      {visible.map(card => <Card key={card.id} card={card}
+        name={card.kind === "archived" ? msg("已归档") : card.cwd ? projectLabel(card.cwd) : msg("全部")}
+        onNewChat={onNewChat}
+        onCreateWorktree={card.cwd ? onCreateWorktree : undefined}
+        onRemove={card.cwd && removable.has(card.cwd) ? onRemove : undefined}
+        selected={selectedId === card.id}
+        onSelect={() => onSelect(card.id || null)} />)}
     </div>
     {cards.length > 6 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
       className="sidebar-caption mt-1 flex w-full items-center justify-center gap-1 rounded-md py-1 text-muted hover:bg-hover hover:text-ink">
-      {expanded ? msg("收起") : msg("还有 {count} 个项目", { count: cards.length - visible.length })}
+      {expandLabel}
       <IconChevronDown size={11} className={expanded ? "rotate-180" : ""} />
     </button>}
   </section>;

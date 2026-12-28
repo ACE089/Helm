@@ -219,15 +219,31 @@
     --diff-separator-bg: #f4f5f7;
     --diff-separator-hover: #eaeef5;
     --diff-context-bg: #fafbfc;
-    --sheet-shadow: 0 0 0 1px rgb(17 24 39 / 0.045), 0 2px 8px rgb(17 24 39 / 0.028);
+    --sheet-shadow: 0 0 0 1px rgb(17 24 39 / 0.055), 0 2px 8px rgb(17 24 39 / 0.028);
+    --sheet-shadow-soft: 0 2px 10px rgb(17 24 39 / 0.032), 0 1px 2px rgb(17 24 39 / 0.022);
+    --sheet-ring: rgb(17 24 39 / 0.068);
+    --sheet-ring-gloss: rgb(255 255 255 / 0.65);
     --card-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.025), 0 4px 12px rgb(0 0 0 / 0.025);
+    --card-shadow-soft: 0 1px 2px rgb(0 0 0 / 0.028), 0 4px 12px rgb(0 0 0 / 0.028);
+    --card-ring: rgb(17 24 39 / 0.075);
+    --card-ring-gloss: rgb(255 255 255 / 0.55);
     --raised-shadow: 0 0 0 1px rgb(0 0 0 / 0.055), 0 1px 2px rgb(0 0 0 / 0.05);
     --seg-track: rgb(0 0 0 / 0.045);
     --seg-thumb: #ffffff;
     --seg-thumb-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.06), 0 1px 2px rgb(0 0 0 / 0.08);
     --composer-shadow: 0 0 0 1px rgb(0 0 0 / 0.085), 0 2px 6px rgb(0 0 0 / 0.04), 0 10px 26px rgb(0 0 0 / 0.045);
     --composer-shadow-focus: 0 0 0 1px rgb(0 0 0 / 0.16), 0 3px 10px rgb(0 0 0 / 0.055), 0 12px 28px rgb(0 0 0 / 0.06);
+    --composer-shadow-soft: 0 2px 6px rgb(0 0 0 / 0.04), 0 10px 26px rgb(0 0 0 / 0.048);
+    --composer-shadow-focus-soft: 0 3px 10px rgb(0 0 0 / 0.055), 0 12px 28px rgb(0 0 0 / 0.065);
+    --composer-ring: rgb(0 0 0 / 0.095);
+    --composer-ring-focus: rgb(0 0 0 / 0.175);
+    --composer-ring-gloss: rgb(255 255 255 / 0.60);
     --popover-shadow: 0 0 0 1px rgb(0 0 0 / 0.085), 0 12px 32px rgb(0 0 0 / 0.12), 0 2px 6px rgb(0 0 0 / 0.06);
+    --popover-shadow-soft: 0 12px 32px rgb(0 0 0 / 0.12), 0 2px 6px rgb(0 0 0 / 0.06);
+    --popover-ring: rgb(0 0 0 / 0.095);
+    --popover-ring-gloss: rgb(255 255 255 / 0.65);
+    --bubble-ring: rgb(17 24 39 / 0.045);
+    --bubble-ring-gloss: rgb(255 255 255 / 0.45);
     /* IntelliJ IDEA Light syntax palette */
     --hl-keyword: #0033b3;
     --hl-string: #067d17;
@@ -337,14 +353,30 @@
     --diff-separator-hover: #242730;
     --diff-context-bg: #17181c;
     --sheet-shadow: 0 0 0 1px rgb(255 255 255 / 0.075), 0 2px 10px rgb(0 0 0 / 0.36);
+    --sheet-shadow-soft: 0 2px 12px rgb(0 0 0 / 0.38);
+    --sheet-ring: rgb(255 255 255 / 0.072);
+    --sheet-ring-gloss: rgb(255 255 255 / 0.065);
     --card-shadow: 0 0 0 1px rgb(255 255 255 / 0.09), 0 4px 18px rgb(0 0 0 / 0.38);
+    --card-shadow-soft: 0 4px 18px rgb(0 0 0 / 0.38);
+    --card-ring: rgb(255 255 255 / 0.088);
+    --card-ring-gloss: rgb(255 255 255 / 0.065);
     --raised-shadow: 0 0 0 1px rgb(255 255 255 / 0.085), 0 1px 3px rgb(0 0 0 / 0.32);
     --seg-track: rgb(255 255 255 / 0.055);
     --seg-thumb: #2a2a31;
     --seg-thumb-shadow: 0 0 0 0.5px rgb(255 255 255 / 0.10), 0 1px 2px rgb(0 0 0 / 0.35);
     --composer-shadow: 0 0 0 1px rgb(255 255 255 / 0.10), 0 4px 16px rgb(0 0 0 / 0.34), 0 12px 30px rgb(0 0 0 / 0.28);
     --composer-shadow-focus: 0 0 0 1px rgb(255 255 255 / 0.18), 0 6px 20px rgb(0 0 0 / 0.42), 0 14px 32px rgb(0 0 0 / 0.34);
+    --composer-shadow-soft: 0 4px 16px rgb(0 0 0 / 0.34), 0 12px 30px rgb(0 0 0 / 0.28);
+    --composer-shadow-focus-soft: 0 6px 20px rgb(0 0 0 / 0.42), 0 14px 32px rgb(0 0 0 / 0.34);
+    --composer-ring: rgb(255 255 255 / 0.095);
+    --composer-ring-focus: rgb(255 255 255 / 0.19);
+    --composer-ring-gloss: rgb(255 255 255 / 0.075);
     --popover-shadow: 0 0 0 1px rgb(255 255 255 / 0.11), 0 14px 36px rgb(0 0 0 / 0.52), 0 2px 8px rgb(0 0 0 / 0.32);
+    --popover-shadow-soft: 0 14px 36px rgb(0 0 0 / 0.52), 0 2px 8px rgb(0 0 0 / 0.32);
+    --popover-ring: rgb(255 255 255 / 0.11);
+    --popover-ring-gloss: rgb(255 255 255 / 0.08);
+    --bubble-ring: rgb(255 255 255 / 0.048);
+    --bubble-ring-gloss: rgb(255 255 255 / 0.045);
     /* IntelliJ IDEA Dark syntax palette */
     --hl-keyword: #cf8e6d;
     --hl-string: #6aab73;
@@ -489,13 +521,13 @@
 @layer components {
   .helm-sheet {
     background: var(--canvas);
-    border-radius: 15px;
+    border-radius: 18px;
     box-shadow: var(--sheet-shadow);
   }
 
   .helm-card {
     background: var(--surface-2);
-    border-radius: 14px;
+    border-radius: 16px;
     box-shadow: var(--card-shadow);
   }
 
@@ -680,7 +712,7 @@
   .composer-card {
     background: var(--surface-2);
     border: none;
-    border-radius: 20px;
+    border-radius: 22px;
     box-shadow: var(--composer-shadow);
     transition: box-shadow 150ms ease;
   }
@@ -735,7 +767,7 @@
   .popover-panel {
     background: var(--surface-elevated);
     border: none;
-    border-radius: 14px;
+    border-radius: 15px;
     box-shadow: var(--popover-shadow);
     animation: popover-enter 110ms cubic-bezier(0.16, 1, 0.3, 1);
   }

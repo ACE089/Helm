@@ -153,7 +153,7 @@ function TaskMessage({
               alt={msg("图片 {index}", { index: idx + 1 })}
               title={msg("双击查看大图")}
               onDoubleClick={() => setPreviewIndex(idx)}
-              className="max-h-36 max-w-[200px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
+              className="continuous-media max-h-36 max-w-[200px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
             />
           ))}
           {missingCount > 0 && (
@@ -165,7 +165,7 @@ function TaskMessage({
         </div>
       )}
       {text && (
-        <div className="max-w-[92%] rounded-2xl rounded-tr-md bg-user-bubble px-3.5 py-2.5 text-ui text-user-bubble-ink">
+        <div className="max-w-[92%] rounded-[16px] bg-user-bubble px-3.5 py-2.5 text-ui text-user-bubble-ink">
           <div ref={body} className={`select-text whitespace-pre-wrap leading-[1.65] [overflow-wrap:anywhere] ${open ? "" : "line-clamp-3"}`}>
             {text}
           </div>

@@ -561,7 +561,12 @@ async fn startup_rejects_config_and_cancel_and_host_stop_suppresses_events() {
     h.start(None, vec![]).await;
     assert!(matches!(h.manager.set_config("tab", "mode", "plan").await, Err(SessionError::NotRunning)));
     assert!(matches!(h.manager.cancel("tab").await, Err(SessionError::NotRunning)));
+    // A prompt already waiting on startup must fail before writing when the host stops it.
+    let prompt = h.manager.prompt("tab", "hello", &[]);
+    tokio::pin!(prompt);
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut prompt).await.is_err());
     h.manager.stop("tab");
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(1), prompt).await, Ok(Err(SessionError::NotRunning))));
     let count = h.events().len();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(h.events().len(), count);

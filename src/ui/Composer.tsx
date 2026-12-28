@@ -667,7 +667,7 @@ function QueuedPromptsDock({
       data-queued-edit-drop={isEditingAny ? tabId : undefined}
       data-file-drop={fileDropZoneTone(editDragOver, allowUploads)}
       onDrop={isEditingAny ? fileDropHandler(attachFilesToEdit) : undefined}
-      className="file-drop-zone file-drop-bordered relative overflow-hidden rounded-[16px] border border-line bg-surface-2 transition-colors"
+      className="queued-dock file-drop-zone file-drop-bordered relative overflow-hidden rounded-[16px] border border-line bg-surface-2 transition-colors"
     >
       <input
         ref={editFileInputRef}
@@ -4135,7 +4135,7 @@ export function Composer({
       {/* Main Kimi Code Composer Card */}
       <div
         data-file-drop={fileDropZoneTone(isDragging, allowUploads)}
-        className="composer-card file-drop-zone relative isolate rounded-[20px] px-4 pb-2 pt-3.5"
+        className="composer-card file-drop-zone relative isolate px-4 pb-2 pt-3.5"
       >
         {visible && <ComposerWeather quiet={tab.chat.items.length > 0 || !canLaunch || running} cover={mascotCover} />}
         {visible && <ComposerMascot tab={tab} running={running} cover={mascotCover} />}
@@ -4175,7 +4175,7 @@ export function Composer({
                             : msg("{label}（双击预览）", { label: displayLabel })
                           : att.name
                       }
-                      className="relative h-16 w-16 cursor-default select-none overflow-hidden rounded-[12px] border border-line bg-surface"
+                      className="continuous-media relative h-16 w-16 cursor-default select-none overflow-hidden rounded-[12px] border border-line bg-surface"
                     >
                       {att.data && att.mediaType ? (
                         <img
@@ -4209,7 +4209,7 @@ export function Composer({
                           ? msg("{label} · {name}（双击预览）", { label: displayLabel, name: att.name })
                           : msg("{label}（双击预览）", { label: displayLabel })
                       }
-                      className="h-16 w-16 cursor-default rounded-[12px] border border-line"
+                      className="continuous-media h-16 w-16 cursor-default rounded-[12px] border border-line"
                       badge={
                         <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
                           {att.index}

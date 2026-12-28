@@ -13,17 +13,22 @@ const railButton =
 export function expandAndFocusSessionSearch(): void {
   const state = useApp.getState();
   if (state.workspace.sidebarCollapsed) state.toggleSidebarCollapsed();
-  requestAnimationFrame(() => {
+  const focusInput = (): boolean => {
     const input = document.querySelector<HTMLInputElement>("[data-session-search]");
-    if (input) {
-      input.focus();
-      input.select();
-      return;
-    }
+    if (!input) return false;
+    input.focus();
+    input.select();
+    return true;
+  };
+  requestAnimationFrame(() => {
+    if (focusInput()) return;
+    document.querySelector<HTMLButtonElement>("[data-session-search-trigger]")?.click();
     requestAnimationFrame(() => {
-      const retry = document.querySelector<HTMLInputElement>("[data-session-search]");
-      retry?.focus();
-      retry?.select();
+      if (focusInput()) return;
+      document.querySelector<HTMLButtonElement>("[data-session-search-trigger]")?.click();
+      requestAnimationFrame(() => {
+        focusInput();
+      });
     });
   });
 }

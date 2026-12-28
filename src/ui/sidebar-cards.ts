@@ -1,13 +1,23 @@
 import { msg } from "../locale";
 import type { WorkspaceMeta } from "../settings";
 import { resolveTopLevelProjectCwd, sortProjectGroups, type Entry } from "../sidebar-order";
-import { summarizeGroupStatus } from "./sidebar-entries";
+import { summarizeGroupStatus, type GroupStatusSummary } from "./sidebar-entries";
+
+export const ARCHIVED_CARD_ID = "__helm_archived__";
+
+export interface ProjectCard {
+  id: string;
+  kind: "all" | "project" | "archived";
+  cwd: string | null;
+  count: number;
+  summary: GroupStatusSummary | null;
+}
 
 export function buildProjectCards(
   projects: string[],
   entries: Entry[],
-  workspace: Pick<WorkspaceMeta, "worktreeSpaces" | "sidebarHarnessFilter" | "sidebarSort" | "manualProjectOrder">,
-) {
+  workspace: Pick<WorkspaceMeta, "worktreeSpaces" | "sidebarHarnessFilter" | "sidebarSort" | "manualProjectOrder" | "archivedIds">,
+): ProjectCard[] {
   const groups = new Map<string, { cwd: string; time: number; entries: Entry[] }>();
   const groupFor = (path: string) => {
     const cwd = resolveTopLevelProjectCwd(path, workspace.worktreeSpaces);
@@ -20,28 +30,48 @@ export function buildProjectCards(
   };
   for (const path of projects) groupFor(path);
   const all: Entry[] = [];
+  let archivedCount = 0;
   for (const entry of entries) {
-    if (entry.archived || (workspace.sidebarHarnessFilter !== "all" && entry.harness !== workspace.sidebarHarnessFilter)) continue;
+    if (workspace.sidebarHarnessFilter !== "all" && entry.harness !== workspace.sidebarHarnessFilter) continue;
+    if (entry.archived) {
+      archivedCount += 1;
+      continue;
+    }
     all.push(entry);
     if (!entry.cwd) continue;
     const group = groupFor(entry.cwd);
     group.time = Math.max(group.time, entry.time);
     group.entries.push(entry);
   }
-  const card = (cwd: string | null, rows: Entry[]) => ({
-    cwd, count: rows.length, summary: summarizeGroupStatus(rows),
-  });
   const sorted = sortProjectGroups([...groups.values()], workspace.sidebarSort, workspace.manualProjectOrder);
-  return [card(null, all), ...sorted.map(group => card(group.cwd, group.entries))];
+  const result: ProjectCard[] = [
+    { id: "", kind: "all", cwd: null, count: all.length, summary: summarizeGroupStatus(all) },
+    ...sorted.map((group): ProjectCard => ({
+      id: group.cwd,
+      kind: "project",
+      cwd: group.cwd,
+      count: group.entries.length,
+      summary: summarizeGroupStatus(group.entries),
+    })),
+  ];
+  if (workspace.archivedIds.length > 0) {
+    result.push({
+      id: ARCHIVED_CARD_ID,
+      kind: "archived",
+      cwd: null,
+      count: archivedCount,
+      summary: null,
+    });
+  }
+  return result;
 }
 
-export type ProjectCard = ReturnType<typeof buildProjectCards>[number];
-
-export function visibleProjectCards(cards: ProjectCard[], selected: string | null, expanded: boolean) {
+export function visibleProjectCards(cards: ProjectCard[], selected: string | null, expanded: boolean): ProjectCard[] {
   const limit = 6;
   if (expanded || cards.length <= limit) return cards;
+  const target = selected ?? "";
   const visible = cards.slice(0, limit);
-  const selectedIndex = cards.findIndex(card => card.cwd === selected);
+  const selectedIndex = cards.findIndex((card) => card.id === target);
   if (selectedIndex >= limit) visible[limit - 1] = cards[selectedIndex];
   return visible;
 }

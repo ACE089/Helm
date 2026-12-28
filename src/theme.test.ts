@@ -103,4 +103,37 @@ describe("appearance preferences", () => {
     expect(css).toContain('[data-material="glass"] :is(.context-meter-pill, .context-meter-well)');
     expect(css).toContain('[data-material="glass"] :is(.u-card, .task-card, .router-batch-card)');
   });
+
+  it("provides a three-tier Apple G2 continuous corner system with safe stacking and exclusions", async () => {
+    const css = await readMaterialsCss();
+    const fsModule = "node:fs";
+    const fs = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync: (path: URL, encoding: "utf8") => string;
+    };
+    const svg = fs.readFileSync(new URL("./ui/continuous.svg", import.meta.url), "utf8");
+
+    // Tier 1 (native corner-shape), Tier 2 (WKWebView CSS shape()), and Tier 3 (legacy 9-slice SVG)
+    expect(css).toContain("@supports (corner-shape: superellipse(1.7))");
+    expect(css).toContain(
+      "@supports (not (corner-shape: superellipse(1.7))) and (clip-path: shape(from 0% 0%, hline to 100%))",
+    );
+    expect(css).toContain(
+      "@supports (not (corner-shape: superellipse(1.7))) and (not (clip-path: shape(from 0% 0%, hline to 100%)))",
+    );
+
+    // Safe corner clamping (50% / 1.528665) and upgraded 100x100 continuous.svg mask slice
+    expect(css).toContain("min(var(--sq-r), 32.708%)");
+    expect(css).toContain('url("./continuous.svg") 48 fill / calc(var(--sq-r) * 1.528665) / 0 stretch');
+    expect(svg).toContain('viewBox="0 0 100 100"');
+
+    // Stacking & layout safety: backing plate below weather (-z-10), sheet rim above sticky headers,
+    // scroll containers / pills / <dialog> positioning preserved, and :where() avoids specificity bloat
+    expect(css).toContain("z-index: -20;");
+    expect(css).toContain(".helm-sheet::after { z-index: 25; }");
+    expect(css).toContain(".helm-modal-panel:not(dialog):not(.fixed):not(.absolute):not(.overflow-y-auto):not(.overflow-auto)");
+    expect(css).toContain(".popover-panel:not(dialog):not(.fixed):not(.absolute):not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto)");
+    expect(css).toContain(".task-card:is([data-status=\"pending\"], [data-status=\"error\"], [data-status=\"running\"])::before");
+    expect(css).toContain(".helm-fullscreen-main");
+    expect(css).toContain(".continuous-media");
+  });
 });

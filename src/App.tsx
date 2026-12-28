@@ -607,7 +607,7 @@ function ChatPaneMain({
       className={
         rightPanelFullscreen
           ? fullscreenMainActive
-            ? "absolute inset-x-0 bottom-0 top-12 z-10 flex min-w-0 flex-col overflow-hidden rounded-b-[12px] bg-canvas"
+            ? "helm-fullscreen-main absolute inset-x-px bottom-px top-12 z-10 flex min-w-0 flex-col overflow-hidden rounded-b-[17px] bg-canvas"
             : "pointer-events-none invisible absolute inset-x-0 bottom-0 top-12 -z-10 flex min-w-0 flex-col overflow-hidden"
           : "helm-sheet flex min-w-0 flex-1 flex-col overflow-hidden"
       }

@@ -43,7 +43,7 @@ export const action =
 export const primary =
   "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-85 disabled:opacity-40";
 const bubble =
-  "ml-auto w-fit max-w-[86%] select-text whitespace-pre-wrap rounded-[18px] rounded-br-[6px] bg-user-bubble px-3.5 py-2 text-[length:var(--prose-size)] leading-[1.6] text-user-bubble-ink [overflow-wrap:anywhere]";
+  "ml-auto w-fit max-w-[86%] select-text whitespace-pre-wrap rounded-[16px] bg-user-bubble px-3.5 py-2 text-[length:var(--prose-size)] leading-[1.6] text-user-bubble-ink [overflow-wrap:anywhere]";
 const prose = "select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere]";
 
 export function AgentIcon({ id, size = 15, className = "shrink-0" }: { id: HarnessId; size?: number; className?: string }) {

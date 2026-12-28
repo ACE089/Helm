@@ -865,7 +865,14 @@ const mainStartsInFlight = new Map<string, { cancelled: boolean; promise: Promis
 const mainStopsInFlight = new Map<string, Promise<void>>();
 const mainStarting = new Set<string>();
 const cancelledMainProcesses = new Set<string>();
-const preparingMainPrompts = new Map<string, { cancelled: boolean; onCancel: () => void }>();
+interface MainPromptPreparation {
+  cancelled: boolean;
+  dispatched: boolean;
+  onCancel: () => void;
+  provisionalItems: Set<Item>;
+  capture: AbortController;
+}
+const preparingMainPrompts = new Map<string, MainPromptPreparation>();
 interface CatalogRefreshAttempt {
   revision: number;
   version: string | null;
@@ -1158,6 +1165,7 @@ async function triggerTurnStartCapture(
       turnIndex,
       userItemId,
       promptText,
+      signal: preparingMainPrompts.get(tabId)?.capture.signal,
       ...(prefetchedCapture ? { prefetchedCapture } : {}),
     })
     .catch(() => null);
@@ -4813,6 +4821,7 @@ export const useApp = create<AppState>((set, get) => {
       else set((s) => ({ welcomeTab: update(s.welcomeTab), acpDefaults, acpModelThoughts }));
 
       if (tabId && tab.live) {
+        const preparation = preparingMainPrompts.get(tabId);
         try {
           await bridge.acpSetConfig(tabId, configId, value);
           flushEvents();
@@ -4864,11 +4873,15 @@ export const useApp = create<AppState>((set, get) => {
             }
           }
         } catch (error) {
+          const notRunning = (error as { code?: string })?.code === "not_running";
+          if (notRunning && preparation?.cancelled && !preparation.dispatched) return;
           set((s) => withTab(s, tabId, (t) => {
             if (t.acpConfig[configId] !== value) return t;
             return { ...t, acpConfig: previousConfig };
           }));
           notice(tabId, msg("设置未生效：{error}", { error: errorText(error) }), "warn");
+          const warning = get().tabs[tabId]?.chat.items.at(-1);
+          if (notRunning && warning?.kind === "notice") preparation?.provisionalItems.add(warning);
         }
       } else if (harness === "antigravity" && isModeChange) {
         get().setAcpDefault(harness, modeId, value);
@@ -6647,13 +6660,19 @@ export const useApp = create<AppState>((set, get) => {
         set((current) => withTab(current, tabId, (t) => {
           let chat = removeUnsentUser(t.chat, userItemId);
           if (t.draft || t.segments.length || t.attachments.length || t.images.length) {
-            if (preparation.cancelled) return { ...t, startingPrompt: null };
+            const unsent = { draft: prevDraft, segments: prevSegments, attachments: prevAttachments, images: prevImages };
+            if (preparation.cancelled) {
+              // Leave new typing in place and keep the displaced draft reachable with ArrowDown.
+              const composerHistory = t.composerHistory ?? preserveDisplacedDraftOnRecall(
+                collectPromptHistory(tab.chat.items), null, unsent, t,
+              );
+              return { ...t, startingPrompt: null, composerHistory };
+            }
             // Keep the user's new input in place. The rejected draft can be
             // recalled explicitly, without becoming a queued or sent prompt.
             if (chat.items.at(-1)?.kind !== "notice") {
               chat = reduceChat(chat, { kind: "local_notice", level: "warn", text: msg("会话未就绪，请重新发送") }, Date.now());
             }
-            const unsent = { draft: prevDraft, segments: prevSegments, attachments: prevAttachments, images: prevImages };
             const items = chat.items.map((item, index) => index === chat.items.length - 1 && item.kind === "notice"
               ? { ...item, unsent } : item);
             return { ...t, chat: { ...chat, items }, startingPrompt: null };
@@ -6665,20 +6684,7 @@ export const useApp = create<AppState>((set, get) => {
         }));
       };
 
-      let localUserAdded = false;
-      const preparation = {
-        cancelled: false,
-        onCancel: () => {
-          if (!localUserAdded) dispatchLocal(tabId, {
-            kind: "local_user", text: displayText,
-            images: localImages.length > 0 ? localImages : prevImages,
-            ...(prevAttachments.length > 0 ? { attachments: prevAttachments } : {}),
-            ...(prevSegments.length > 0 ? { segments: prevSegments } : {}),
-          });
-          restoreUnsentDraft();
-        },
-      };
-      preparingMainPrompts.set(tabId, preparation);
+      const preparation = prepareMainPrompt(tabId, restoreUnsentDraft);
       try {
         mainComposerUndoRegistry.delete(tabId);
         set((current) =>
@@ -6738,12 +6744,12 @@ export const useApp = create<AppState>((set, get) => {
             ),
           })),
         );
-        localUserAdded = true;
-        const userItemId = get().tabs[tabId]?.chat.items.at(-1)?.id;
+        const userItem = get().tabs[tabId]?.chat.items.at(-1);
+        if (userItem?.kind === "user") preparation.provisionalItems.add(userItem);
         await triggerTurnStartCapture(tabId, displayText || text, undefined, prefetchedCapture);
         if (preparation.cancelled) return;
         if (!await sendPreparedPrompt(tab, text, payloadImages, preparation, false) && !preparation.cancelled) {
-          restoreUnsentDraft(userItemId);
+          restoreUnsentDraft(userItem?.id);
         }
       } finally {
         finishPreparingPrompt(tabId, preparation);
@@ -6760,8 +6766,11 @@ export const useApp = create<AppState>((set, get) => {
       const previousStop = mainStopsInFlight.get(tabId);
       if (previousStop && !preparation) return;
       if (preparation || mainStarting.has(tabId) || mainStartsInFlight.has(tabId)) {
+        // Initialization can finish after a prompt has already been written.
+        const beforeSend = preparation ? !preparation.dispatched : tab.chat.status === "starting";
         if (preparation) {
           preparation.cancelled = true;
+          if (beforeSend) preparation.capture.abort();
           preparation.onCancel();
           preparingMainPrompts.delete(tabId);
         }
@@ -6769,11 +6778,18 @@ export const useApp = create<AppState>((set, get) => {
         if (launch) launch.cancelled = true;
         cancelledMainProcesses.add(tabId);
         mainStarting.delete(tabId);
-        set(state => withTab(state, tabId, t => ({
-          ...restoreInjectedFields(t), live: false, startingPrompt: null, sending: undefined, lastError: false,
-          task: { ...t.task, paused: true },
-          chat: reduceChat(t.chat, { kind: "local_cancel" }, Date.now()),
-        })));
+        set(state => withTab(state, tabId, t => {
+          const current = beforeSend && preparation ? discardUnsentItems(t.chat, preparation) : t.chat;
+          const chat = reduceChat(current, { kind: "local_cancel", beforeSend }, Date.now());
+          const end = chat.items.at(-1);
+          if (preparation?.dispatched && end?.kind === "turn_end" && end.id === chat.syntheticInterruptedTurnEndId) {
+            preparation.provisionalItems.add(end);
+          }
+          return {
+            ...restoreInjectedFields(t), live: false, startingPrompt: null, sending: undefined, lastError: false,
+            task: { ...t.task, paused: true }, chat,
+          };
+        }));
         const stopProcess = () => stopMainProcessAndWait(tabId, tab.harness);
         const stopping = (async () => {
           await previousStop?.catch(() => undefined);
@@ -9603,6 +9619,7 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     addProject: (cwd) => {
+      if (routerPath(cwd)) return;
       freezeManualProjectOrder([cwd]);
       updateWorkspace((w) => ({
         ...w,
@@ -10073,7 +10090,24 @@ function removeUnsentUser(chat: ChatState, id: string | undefined): ChatState {
   return { ...chat, items: chat.items.filter(item => item.kind !== "user" || item.id !== id) };
 }
 
-function finishPreparingPrompt(tabId: string, preparation: { cancelled: boolean }) {
+function prepareMainPrompt(tabId: string, onCancel: () => void): MainPromptPreparation {
+  const preparation = {
+    cancelled: false, dispatched: false, onCancel, provisionalItems: new Set<Item>(), capture: new AbortController(),
+  };
+  preparingMainPrompts.set(tabId, preparation);
+  return preparation;
+}
+
+function discardUnsentItems(chat: ChatState, preparation: MainPromptPreparation): ChatState {
+  // Object identity keeps a late rejection isolated from history replay and identical resends.
+  if (!preparation.provisionalItems.size) return chat;
+  const items = chat.items.filter(item => !preparation.provisionalItems.has(item));
+  if (items.length === chat.items.length) return chat;
+  const removedEnd = chat.syntheticInterruptedTurnEndId && !items.some(item => item.id === chat.syntheticInterruptedTurnEndId);
+  return { ...chat, items, ...(removedEnd ? { interruptRequested: false, syntheticInterruptedTurnEndId: null } : {}) };
+}
+
+function finishPreparingPrompt(tabId: string, preparation: MainPromptPreparation) {
   if (preparingMainPrompts.get(tabId) !== preparation) return;
   preparingMainPrompts.delete(tabId);
   useApp.setState(s => withTab(s, tabId, tab => ({ ...tab, sending: undefined })));
@@ -10083,17 +10117,27 @@ async function sendPreparedPrompt(
   tab: TabState,
   text: string,
   images: ImagePayload[],
-  preparation: { cancelled: boolean },
+  preparation: MainPromptPreparation,
   queued: boolean,
 ): Promise<boolean> {
   const { id: tabId, harness } = tab;
   const current = () => useApp.getState().tabs[tabId];
   const sendOnce = async () => {
+    preparation.dispatched = true;
     try {
       if (isAcp(harness)) await bridge.acpPrompt(tabId, text, images);
       else await bridge.sendUserMessage(tabId, text, images);
     } catch (error) {
       flushEvents();
+      // Use only explicit pre-write failures of the prompt itself to undo a cancellation.
+      const code = (error as { code?: string })?.code;
+      if (code === "not_running" || code === "auth_stale") {
+        preparation.dispatched = false;
+        if (preparation.cancelled) {
+          preparation.capture.abort();
+          useApp.setState(s => withTab(s, tabId, t => ({ ...t, chat: discardUnsentItems(t.chat, preparation) })));
+        }
+      }
       if (preparingMainPrompts.get(tabId) === preparation) throw error;
     }
   };
@@ -10454,22 +10498,9 @@ async function sendQueuedPrompt(
   }
 
   const displayPrompt = serialized.displayText || formatQueuedAttachmentSummary(resolvedAttachments);
-  let localUserAdded = false;
-  const preparation = {
-    cancelled: false,
-    onCancel: () => {
-      if (!localUserAdded) {
-        dispatchLocal(tabId, {
-          kind: "local_user",
-          text: serialized.displayText,
-          images: imgs,
-          ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
-        });
-      }
-      if (restoreOnFailure) restorePrompt();
-    },
-  };
-  preparingMainPrompts.set(tabId, preparation);
+  const preparation = prepareMainPrompt(tabId, () => {
+    if (restoreOnFailure) restorePrompt();
+  });
   try {
     useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,sending:"waiting",task:{...startTask(t,Date.now()),routerJob:operation ?? undefined, scheduleRunId: options?.scheduleRunId},
       chat: { ...t.chat, status: "starting" },
@@ -10522,13 +10553,13 @@ async function sendQueuedPrompt(
         ),
       })),
     );
-    localUserAdded = true;
-    const userItemId = useApp.getState().tabs[tabId]?.chat.items.at(-1)?.id;
+    const userItem = useApp.getState().tabs[tabId]?.chat.items.at(-1);
+    if (userItem?.kind === "user") preparation.provisionalItems.add(userItem);
     await triggerTurnStartCapture(tabId, displayPrompt, undefined, prefetchedCapture);
     if (preparation.cancelled) return true;
     if (!await sendPreparedPrompt(tab, serialized.text, imgs, preparation, true) && !preparation.cancelled) {
-      if (restoreOnFailure) restorePrompt(userItemId);
-      else dropUnsentUser(userItemId);
+      if (restoreOnFailure) restorePrompt(userItem?.id);
+      else dropUnsentUser(userItem?.id);
     }
     return true;
   } finally {

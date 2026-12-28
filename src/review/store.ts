@@ -112,6 +112,7 @@ export interface ReviewStoreState {
     promptText: string;
     now?: number;
     prefetchedCapture?: Promise<WorkspaceTreeCapture | null>;
+    signal?: AbortSignal;
   }) => Promise<TurnRecord | null>;
   finishTurnCapture: (params: {
     sessionKey: string;
@@ -343,7 +344,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   checkpointsBySession: loadInitialCheckpoints(),
   readProgressBySession: loadInitialReadProgress(),
 
-  beginTurnCapture: async ({ sessionKey, cwd, turnIndex, userItemId, promptText, now, prefetchedCapture }) => {
+  beginTurnCapture: async ({ sessionKey, cwd, turnIndex, userItemId, promptText, now, prefetchedCapture, signal }) => {
     if (!cwd || !sessionKey) return null;
     const startedAtMs = now ?? Date.now();
     const initialKey = resolveMigratedKey(sessionKey);
@@ -360,7 +361,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
         return null;
       }
 
-      if (!hasValidTree(repos)) return null;
+      if (signal?.aborted || !hasValidTree(repos)) return null;
 
       const resolvedKey = resolveMigratedKey(initialKey);
       const turnKey = makeTurnKey(resolvedKey, turnIndex);
@@ -380,6 +381,24 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
         files: [],
         hunksDropped: false,
       };
+
+      // Startup can still be cancelled after the snapshot, including after a
+      // session key migration. Only roll back the turn owned by this capture.
+      signal?.addEventListener("abort", () => set(state => {
+        const key = resolveMigratedKey(initialKey);
+        const turns = state.turnsBySession[key] ?? [];
+        const remaining = turns.filter(t => t.start !== repos || t.status !== "running");
+        if (remaining.length === turns.length) return state;
+        const turnsBySession = { ...state.turnsBySession, [key]: remaining };
+        persistTurns(turnsBySession);
+        if (remaining.length) return { turnsBySession };
+        const checkpoints = state.checkpointsBySession[key] ?? [];
+        const kept = checkpoints.filter(cp => cp.kind !== "session_start" || cp.repos !== repos);
+        if (kept.length === checkpoints.length) return { turnsBySession };
+        const checkpointsBySession = { ...state.checkpointsBySession, [key]: kept };
+        persistCheckpoints(checkpointsBySession);
+        return { turnsBySession, checkpointsBySession };
+      }), { once: true });
 
       set((state) => {
         const existingTurns = state.turnsBySession[resolvedKey] ?? [];

@@ -7,7 +7,7 @@ import { IconAutomation, IconClock, IconTasks, IconUsage } from "./Icons";
 function entryClass(rail: boolean): string {
   return rail
     ? "nav-row relative flex size-10 shrink-0 items-center justify-center"
-    : "nav-row flex min-h-8 min-w-0 items-center gap-2 px-2 text-ui";
+    : "nav-row sidebar-label flex min-h-[34px] min-w-0 items-center gap-2.5 px-2";
 }
 
 function RailBadge({ count, position, tone }: { count: number; position: string; tone: string }) {

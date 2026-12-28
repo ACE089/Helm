@@ -424,7 +424,7 @@ function SubagentDetailView({
                 if (entry.kind === "user") {
                   return (
                     <div key={entry.item.id || `u-${idx}`} className="flex min-w-0 flex-col items-end">
-                      <div className="min-w-0 max-w-[88%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
+                      <div className="min-w-0 max-w-[88%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
                         {entry.item.text}
                       </div>
                     </div>
@@ -482,7 +482,7 @@ function SubagentDetailView({
 
               {record?.prompt && (
                 <div className="flex min-w-0 flex-col items-end">
-                  <div className="min-w-0 max-w-[88%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
+                  <div className="min-w-0 max-w-[88%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
                     {record.prompt}
                   </div>
                 </div>
