@@ -1,4 +1,5 @@
 import type { SessionSearchHit } from "./search/session-search";
+import { hydrateQueueImages, loadQueueImages, missingQueueImage, queueImages, saveQueueImages } from "./chat/queue-images";
 import { isEditingQueuedItem, reconcileQueueEdits } from "./chat/queue-edits";
 import { discardDiffDraft, tabDiffDrafts } from "./git/diff-drafts";
 import { isSessionSchedule, scheduleAttachmentIssue, schedulePermissionsMatch, validPlan, type ScheduledMessage, type ScheduleRuntime } from "./schedule";
@@ -247,6 +248,7 @@ export interface TabState {
   effort: string | null;
   modelTouched?: boolean;
   effortTouched?: boolean;
+  queueHold?: "restored" | "uncertain";
   queuedPrompts: string[];
   injectedPrompts: string[];
   injectedIds?: string[];
@@ -308,6 +310,7 @@ export interface SideChatThread {
   draft: string;
   quotes?: SideChatQuote[];
   attachments?: AttachmentItem[];
+  queueHold?: "restored" | "uncertain";
   queuedPrompts?: string[];
   queuedIds?: string[];
   queuedImages?: UserImage[][];
@@ -353,12 +356,14 @@ export interface RightWorkbenchTab {
   /** Selected background command, and the side chat that started it. */
   shellTask?: { id: string; threadId?: string };
   fileTabs?: PersistedOpenFileTab[];
+  attachmentPreview?: string;
   fileRevealRequest?: FileRevealRequest | null;
 }
 
 export interface FileRevealRequest {
   path: string;
   line?: number;
+  column?: number;
   endLine?: number;
   fromTree?: boolean;
   fromHistory?: boolean;
@@ -375,6 +380,7 @@ export interface FileNavLocation {
   rightTabId?: string;
   path: string;
   line?: number;
+  column?: number;
   endLine?: number;
   scrollTop?: number;
   selectionStartLine?: number;
@@ -395,6 +401,7 @@ export function sameFileNavLocation(a: FileNavLocation, b: FileNavLocation): boo
   return (
     a.path === b.path &&
     (a.line ?? null) === (b.line ?? null) &&
+    a.column === b.column &&
     (a.endLine ?? null) === (b.endLine ?? null)
   );
 }
@@ -566,7 +573,10 @@ export interface RightPanelState {
   reviewRevealRequest?: ReviewRevealRequest | null;
 }
 
+type ToastAction = { label: string; run: () => void };
+
 export interface ToastNotice {
+  action?: ToastAction;
   id: number;
   text: string;
   level: "info" | "warn" | "error";
@@ -747,7 +757,7 @@ export interface AppState {
   updateSettings: (patch: Partial<Settings>) => void;
   setSettingsOpen: (open: boolean, section?: SettingsSection) => void;
   notify: (text: string, level?: "info" | "warn" | "error") => void;
-  showToast: (text: string, level?: "info" | "warn" | "error") => void;
+  showToast: (text: string, level?: "info" | "warn" | "error", action?: ToastAction) => void;
   dismissToast: () => void;
   stopProcess: (tabId: string) => Promise<boolean>;
 
@@ -846,8 +856,10 @@ export interface AppState {
       cwd?: string;
       sessionId?: string;
       line?: number;
+      column?: number;
       endLine?: number;
       knownRelative?: boolean;
+      attachmentPreview?: boolean;
       newTab?: boolean;
       fromTree?: boolean;
       fromHistory?: boolean;
@@ -1572,11 +1584,16 @@ function ensureAlignedQueueIds(prompts: readonly string[], existing?: readonly s
   return out;
 }
 
+function uncertainDelivery(error: unknown) {
+  return (error as { code?: string })?.code === "io";
+}
+
 function normalizeTabQueuedIds(tab: TabState): TabState {
   const len = tab.queuedPrompts.length;
   const cur = tab.task?.queuedIds;
   if (len === 0) {
-    return cur && cur.length > 0 ? { ...tab, task: { ...tab.task, queuedIds: [] } } : tab;
+    if (tab.queueHold || cur?.length) return { ...tab, queueHold: undefined, task: { ...tab.task, queuedIds: [] } };
+    return tab;
   }
   if (alignedQueueIds(cur, len) && new Set(cur).size === len) return tab;
   return { ...tab, task: { ...tab.task, queuedIds: ensureAlignedQueueIds(tab.queuedPrompts, cur) } };
@@ -1594,7 +1611,7 @@ function normalizeSideThreadQueuedIds(thread: SideChatThread): SideChatThread {
   const len = queue.length;
   if (len === 0) {
     if (
-      (thread.queuedIds?.length ?? 0) === 0 &&
+      !thread.queueHold && (thread.queuedIds?.length ?? 0) === 0 &&
       thread.queuedImages === undefined &&
       thread.queuedAttachments === undefined
     ) {
@@ -1602,6 +1619,7 @@ function normalizeSideThreadQueuedIds(thread: SideChatThread): SideChatThread {
     }
     return {
       ...thread,
+      queueHold: undefined,
       queuedIds: undefined,
       queuedImages: undefined,
       queuedAttachments: undefined,
@@ -1625,6 +1643,90 @@ function withdrawInjection(t: TabState | SideChatThread, id: string) {
     injectedImages: without(t.injectedImages),
     injectedAttachments: without(t.injectedAttachments),
   };
+}
+
+function queueRows(prompts: string[], task?: TaskInfo) {
+  const ids = ensureAlignedQueueIds(prompts, task?.queuedIds);
+  return prompts.map((prompt, i) => ({
+    prompt, id: ids[i], at: task?.queuedAt?.[i] ?? Date.now(),
+    operation: task?.routerQueue?.[i] ?? null, attachments: resolveQueuedItemAttachments(task, i),
+  }));
+}
+
+function offerQueueUndo(tab: TabState, index?: number, thread?: SideChatThread) {
+  const original = thread ? queueRows(thread.queuedPrompts ?? [], thread) : queueRows(tab.queuedPrompts, tab.task);
+  const removed = index === undefined ? original : original.slice(index, index + 1);
+  if (!removed.length) return;
+  const nextId = index === undefined ? undefined : original[index + 1]?.id;
+  const previousId = index ? original[index - 1]?.id : undefined;
+  const endedAt = Date.now();
+  for (const row of removed) updateJob(row.operation, { status: "cancelled", endedAt });
+  useApp.getState().showToast(msg("已删除 {count} 条排队消息", { count: removed.length }), "info", {
+    label: msg("撤销"),
+    run: () => {
+      const state = useApp.getState();
+      const current = state.tabs[tab.id];
+      if (!current || current.cwd !== tab.cwd || current.harness !== tab.harness ||
+          (tab.chat.sessionId && current.chat.sessionId !== tab.chat.sessionId)) return;
+      const side = thread && state.sideChats[tab.id]?.threads.find(t => t.id === thread.id);
+      if (thread && !side) return;
+      const rows = side ? queueRows(side.queuedPrompts ?? [], side) : queueRows(current.queuedPrompts, current.task);
+      const ids = new Set(rows.map(r => r.id));
+      if (removed.some(r => ids.has(r.id))) return;
+      const next = rows.findIndex(r => r.id === nextId);
+      const prev = rows.findIndex(r => r.id === previousId);
+      rows.splice(next >= 0 ? next : prev >= 0 ? prev + 1 : 0, 0, ...removed);
+      const queuedPrompts = rows.map(r => r.prompt);
+      const queuedAttachments = rows.map(r => r.attachments);
+      const data = {
+        queuedIds: rows.map(r => r.id),
+        queuedAttachments,
+        queuedImages: queuedAttachments.map(attachmentsToUserImages),
+      };
+      if (side) {
+        useApp.setState(withSideChatThread(state, tab.id, side.id, t => ({
+          ...t, ...data, queuedPrompts,
+          queueHold: thread?.queueHold === "uncertain" ? "uncertain" : (t.queueHold ?? thread?.queueHold),
+        })));
+      } else {
+        const task = {
+          ...current.task, ...data, queuedAt: rows.map(r => r.at),
+          routerQueue: rows.some(r => r.operation) ? rows.map(r => r.operation) : undefined,
+        };
+        useApp.setState({ tabs: { ...state.tabs, [tab.id]: {
+          ...current, task, queuedPrompts,
+          queueHold: tab.queueHold === "uncertain" ? "uncertain" : (current.queueHold ?? tab.queueHold),
+        } } });
+        for (const row of removed) updateJob(row.operation, { status: "queued" }, endedAt);
+      }
+    },
+  });
+}
+
+function offerClosedSideQueue(mainId: string, thread?: SideChatThread) {
+  if (!thread?.queuedPrompts?.length && !thread?.injectedPrompts?.length) return;
+  const owner = useApp.getState().tabs[mainId];
+  if (!owner) return;
+  const saved = restoreSideInjectedFields(thread);
+  useApp.getState().showToast(msg("侧聊已关闭"), "info", {
+    label: msg("恢复队列"),
+    run: () => {
+      const state = useApp.getState();
+      const tab = state.tabs[mainId];
+      if (!tab || tab.harness !== owner.harness || tab.cwd !== owner.cwd) return;
+      const restored: SideChatThread = {
+        ...makeSideChatThread(tab.cwd, 1, tab.harness, inheritSideChatPermissions(state, tab)),
+        title: saved.title, queuedPrompts: saved.queuedPrompts, queuedIds: saved.queuedIds,
+        queuedImages: saved.queuedImages, queuedAttachments: saved.queuedAttachments,
+        queueHold: thread.injectedPrompts?.length ? "uncertain" : saved.queueHold ?? "restored",
+      };
+      const rt = rightTabForThread(restored);
+      useApp.setState(withPanels(state, mainId, (sp, rp) => ({
+        sidePanel: { ...sp, open: true, activeId: restored.id, threads: [...sp.threads, restored] },
+        rightPanel: { ...rp, open: true, fullscreenMainActive: false, activeId: rt.id, tabs: [...rp.tabs, rt] },
+      })));
+    },
+  });
 }
 
 function confirmCloseSideChat(thread: SideChatThread): boolean {
@@ -1658,6 +1760,7 @@ function restoreSideInjectedFields(t: SideChatThread): SideChatThread {
       : undefined;
   return {
     ...t,
+    queueHold: "uncertain",
     queuedPrompts: [...injected, ...existingQueue],
     queuedIds: [
       ...injected.map(() => nextQueuedPromptId()),
@@ -1698,6 +1801,7 @@ function restoreInjectedFields(t: TabState): TabState {
       : undefined;
   return {
     ...t,
+    queueHold: "uncertain",
     queuedPrompts: [...t.injectedPrompts, ...t.queuedPrompts],
     injectedPrompts: [],
     injectedIds: undefined,
@@ -1895,7 +1999,8 @@ function flushEvents() {
         const sideStopped = sideEnded && (sideTurnEnd?.interrupted || thread.chat.interruptRequested);
         const sideCwd = tabs[mainId]?.cwd ?? thread.chat.cwd ?? "";
         const prevQueuedPrompts = thread.queuedPrompts ?? [];
-        const editingHead = isEditingQueuedItem(tabId, thread.queuedIds);
+        const queueBlocked = thread.queueHold || missingQueueImage(thread.queuedAttachments?.[0]) ||
+          isEditingQueuedItem(tabId, thread.queuedIds);
         const prevInjectedPrompts = thread.injectedPrompts ?? [];
         let nextQueuedPrompts = prevQueuedPrompts;
         let nextInjectedPrompts = prevInjectedPrompts;
@@ -1952,7 +2057,7 @@ function flushEvents() {
           chat.pending.length === 0 &&
           !thread.switchingPermission &&
           nextInjectedPrompts.length === 0 &&
-          nextQueuedPrompts.length > 0 && !editingHead &&
+          nextQueuedPrompts.length > 0 && !queueBlocked &&
           mainTabForSide &&
           canLaunchTab(state, mainTabForSide)
         ) {
@@ -1973,7 +2078,7 @@ function flushEvents() {
             nextInjectedAttachments = undefined;
           } else if (
             nextInjectedPrompts.length === 0 &&
-            nextQueuedPrompts.length > 0 && !editingHead &&
+            nextQueuedPrompts.length > 0 && !queueBlocked &&
             (isSideAcpEnd || thread.chat.pending.length === 0) &&
             chat.pending.length === 0 &&
             !thread.switchingPermission &&
@@ -2042,6 +2147,7 @@ function flushEvents() {
           ...thread,
           chat,
           deniedToolIds,
+          queueHold: prependedSideQueue ? "uncertain" : thread.queueHold,
           queuedPrompts: nextQueuedPrompts,
           queuedIds: nextSideQueuedIds,
           queuedImages: nextSideQueuedImages,
@@ -2240,7 +2346,8 @@ function flushEvents() {
       }
       if (event.kind === "exit" && tab.harness === "antigravity") shouldRefreshAcpSessions = true;
       let nextQueuedPrompts = tab.queuedPrompts;
-      const editingHead = isEditingQueuedItem(tabId, tab.task?.queuedIds);
+      const queueBlocked = tab.queueHold || missingQueueImage(tab.task?.queuedAttachments?.[0]) ||
+        isEditingQueuedItem(tabId, tab.task?.queuedIds);
       let nextInjectedPrompts = tab.injectedPrompts;
       let nextInjectedIds = tab.injectedIds;
       let nextInjectedImages = tab.injectedImages;
@@ -2287,7 +2394,7 @@ function flushEvents() {
         }
       }
       if (event.kind === "acp_ready" && !tab.task?.paused && !tab.startingPrompt && isAcp(tab.harness) && chat.status === "idle" && chat.pending.length === 0 &&
-        nextInjectedPrompts.length === 0 && nextQueuedPrompts.length > 0 && !editingHead) {
+        nextInjectedPrompts.length === 0 && nextQueuedPrompts.length > 0 && !queueBlocked) {
         const [nextPrompt, ...restQueue] = nextQueuedPrompts;
         nextQueuedPrompts = restQueue;
         queuedToSend.push({
@@ -2305,7 +2412,7 @@ function flushEvents() {
           nextInjectedAttachments = undefined;
         } else if (
           nextInjectedPrompts.length === 0 &&
-          tab.queuedPrompts.length > 0 && !editingHead &&
+          tab.queuedPrompts.length > 0 && !queueBlocked &&
           (isAcpEnd || tab.chat.pending.length === 0) &&
           chat.pending.length === 0 &&
           canLaunchTab(state, tab)
@@ -2372,6 +2479,7 @@ function flushEvents() {
         ...tab,
         chat,
         ...(chat.acp?.title && chat.acp.title !== tab.chat.acp?.title ? { title: chat.acp.title } : {}),
+        queueHold: prependedQueue ? "uncertain" : tab.queueHold,
         queuedPrompts: nextQueuedPrompts,
         injectedPrompts: nextInjectedPrompts,
         injectedIds: nextInjectedPrompts.length ? nextInjectedIds : undefined,
@@ -3035,14 +3143,22 @@ function restoreFile(file: PersistedOpenFileTab, fromTree = false): FileRevealRe
   };
 }
 
-function revealInFiles(rt: RightWorkbenchTab, request: FileRevealRequest): RightWorkbenchTab {
+function revealInFiles(rt: RightWorkbenchTab, request: FileRevealRequest, preview = false): RightWorkbenchTab {
   const files = snapshotFiles(rt);
   const existing = files.find((f) => f.path === request.path);
-  if (!existing) files.push({ path: request.path });
+  // Only replace a previous, clean attachment preview. Explicit tabs and
+  // unsaved buffers remain open, including when previewing another attachment.
+  if (!existing) {
+    const previous = preview && rt.attachmentPreview && !getDirtyPathsForRightTab(rt.id).includes(rt.attachmentPreview)
+      ? files.findIndex(f => f.path === rt.attachmentPreview) : -1;
+    if (previous >= 0) files.splice(previous, 1, { path: request.path });
+    else files.push({ path: request.path });
+  }
   const resume = existing && request.line === undefined && !request.fromHistory;
   return {
     ...rt,
     fileTabs: files,
+    attachmentPreview: preview && (!existing || rt.attachmentPreview === request.path) ? request.path : undefined,
     fileRevealRequest: resume ? restoreFile(existing, request.fromTree) : request,
   };
 }
@@ -3765,14 +3881,38 @@ export const useApp = create<AppState>((set, get) => {
   const initialSettings = previewAgy ? { ...loadSettings(), defaultHarness: "recent" as const } : loadSettings();
   const initialWorkspace = loadWorkspaceMeta();
   const restoredTabs: Record<string, TabState> = {};
-  for (const {sessionId,task,...saved} of readTasks()) {
+  const restoredSides: Record<string, SideChatPanelState> = {};
+  const restoredPanels: Record<string, RightPanelState> = {};
+  for (const {sessionId,task,sideQueues,queueHold,...saved} of readTasks()) {
     restoredTabs[saved.id] = makeTab({
       ...saved, task:{ ...task, paused:true, restored:!!sessionId },
+      queueHold: saved.queuedPrompts.length ? queueHold ?? "restored" : undefined,
       ...(sessionId && saved.harness === "antigravity"
         ? { acpConfig: resumedAcpConfig(loadAcpDefaults(), saved.harness) } : {}),
       lastError: !!task.error,
       chat:createChatState({cwd:saved.cwd, sessionId, harness:saved.harness}),
     },initialSettings);
+    if (!sideQueues?.length) continue;
+    const drafts = sessionId ? listSideChatDraftsForSession(draftSessionKey(saved.harness, sessionId)) : [];
+    const threads = sideQueues.map((row, i) => normalizeSideThreadQueuedIds({
+      ...makeSideChatThread(saved.cwd, i + 1, saved.harness),
+      ...row,
+      queueHold: row.queueHold ?? "restored",
+    }));
+    for (const { threadId, draft } of drafts) {
+      let thread = threads.find(t => t.id === threadId);
+      if (!thread) {
+        thread = { ...makeSideChatThread(saved.cwd, threads.length + 1, saved.harness), id: threadId };
+        threads.push(thread);
+      }
+      thread.draft = draft.draft;
+      thread.quotes = draft.quotes;
+    }
+    const tabs = threads.map(rightTabForThread);
+    restoredSides[saved.id] = { open: true, fullscreen: false, activeId: threads[0].id, threads };
+    restoredPanels[saved.id] = {
+      open: true, fullscreen: false, fullscreenMainActive: false, activeId: tabs[0].id, tabs,
+    };
   }
 
   function clearTaskReminders(state: AppState, matches: (tab: TabState) => boolean) {
@@ -3788,7 +3928,7 @@ export const useApp = create<AppState>((set, get) => {
       };
       // Drop only untouched placeholders restored solely for a reminder. Keep the
       // original snapshot for completion history, and never close an opened tab.
-      if (tab === restoredTabs[tab.id] && tab.id !== state.activeTabId && !groupOf(cleared)) {
+      if (tab === restoredTabs[tab.id] && tab.id !== state.activeTabId && !restoredSides[tab.id] && !groupOf(cleared)) {
         delete tabs[tab.id];
       } else {
         tabs[tab.id] = cleared;
@@ -3852,8 +3992,8 @@ export const useApp = create<AppState>((set, get) => {
       initialSettings,
       initialWelcomeDefaults,
     ),
-    sideChats: {},
-    rightPanels: {},
+    sideChats: restoredSides,
+    rightPanels: restoredPanels,
     fileNavHistories: {},
     activeTabId: null,
     lastInit: null,
@@ -3984,7 +4124,7 @@ export const useApp = create<AppState>((set, get) => {
           tab === restoredTabs[id] &&
           id !== state.activeTabId &&
           backedBySession &&
-          !groupOf(cleared)
+          !restoredSides[id] && !groupOf(cleared)
         ) {
           const tabs = { ...state.tabs };
           delete tabs[id];
@@ -4004,6 +4144,9 @@ export const useApp = create<AppState>((set, get) => {
       if (normalized !== tab) set(state => ({ tabs: { ...state.tabs, [id]: normalized } }));
       if (tab.task?.routerQueue?.[0] && !canReserve(get(),id))
         return get().showToast(msg("运行名额已满，消息仍在队列中"),"info");
+      if (missingQueueImage(normalized.task?.queuedAttachments?.[0])) {
+        return get().showToast(msg("无法读取队列图片，请重新添加后再发送"), "warn");
+      }
       if (!canLaunchTab(get(),tab)) return get().showToast(msg("{value}，消息已保留", { value: tabUnavailableReason(get(),tab) }),"warn");
       if (!await restoreHistory(id)) return;
       flushEvents();
@@ -4016,10 +4159,13 @@ export const useApp = create<AppState>((set, get) => {
         waitingWorkers.set(id,ready.task.routerQueue[0]);
         return;
       }
+      if (missingQueueImage(ready.task?.queuedAttachments?.[0])) {
+        return get().showToast(msg("无法读取队列图片，请重新添加后再发送"), "warn");
+      }
       const [prompt, ...rest] = ready.queuedPrompts;
       const images = ready.task?.queuedImages?.[0];
       const attachments = ready.task?.queuedAttachments?.[0];
-      set(state => withTab(state,id,t=>({...t,queuedPrompts:rest}),0));
+      set(state => withTab(state,id,t=>({...t,queueHold:undefined,queuedPrompts:rest}),0));
       await sendQueuedPrompt(id,prompt,true,ready.task?.routerQueue?.[0],images,attachments);
     },
 
@@ -4027,6 +4173,15 @@ export const useApp = create<AppState>((set, get) => {
       const savedWorkspace = loadWorkspaceState();
       suppressWorkspaceSave = true;
       try {
+        const pendingImages = queueImages(get());
+        if (pendingImages.size) {
+          try {
+            const images = await loadQueueImages(pendingImages);
+            set(state => hydrateQueueImages(state, images));
+          } catch {
+            get().showToast(msg("无法读取队列图片，请重新添加后再发送"), "warn");
+          }
+        }
         // Older task snapshots can still contain unread/error reminders for archived sessions.
         set((state) => ({ tabs: clearArchivedReminders(state, state.workspace.archivedIds) }));
         try {
@@ -6415,7 +6570,6 @@ export const useApp = create<AppState>((set, get) => {
         expectedQueueId,
       );
       if (targetIndex < 0) return;
-      updateJob(current.task?.routerQueue?.[targetIndex],{status:"cancelled",endedAt:Date.now()});
       set((state) =>
         withTab(state, targetId, (tab) => {
           const resolved = resolveQueuedItemIndex(
@@ -6427,22 +6581,26 @@ export const useApp = create<AppState>((set, get) => {
           if (resolved < 0) return tab;
           return {
             ...tab,
+            ...(resolved === 0 && tab.queueHold === "uncertain" ? { queueHold: undefined } : {}),
             queuedPrompts: removeQueuedPromptAt(tab.queuedPrompts, resolved),
           };
         }, targetIndex),
       );
+      offerQueueUndo(current, targetIndex);
     },
 
     clearQueuedPrompts: (tabId) => {
       const targetId = tabId ?? get().activeTabId;
       if (!targetId) return;
-      for(const op of get().tabs[targetId]?.task?.routerQueue ?? []) updateJob(op,{status:"cancelled",endedAt:Date.now()});
+      const current = get().tabs[targetId];
+      if (!current) return;
       set((state) =>
         withTab(state, targetId, (tab) => ({
           ...tab,
           queuedPrompts: [],
         })),
       );
+      offerQueueUndo(current);
     },
 
     steerPrompt: async (text, tabId, images, attachments) => {
@@ -6480,7 +6638,7 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
 
-      const requeue = () => {
+      const requeue = (uncertain = false) => {
         set((state) =>
           withTab(state, targetId, (t) => {
             const nextQueuedImages =
@@ -6497,6 +6655,7 @@ export const useApp = create<AppState>((set, get) => {
                 : undefined;
             return {
               ...t,
+              queueHold: uncertain ? "uncertain" : t.queueHold,
               queuedPrompts: [trimmed, ...t.queuedPrompts],
               ...(nextQueuedImages || nextQueuedAttachments
                 ? {
@@ -6546,7 +6705,7 @@ export const useApp = create<AppState>((set, get) => {
             ...t,
             chat: { ...t.chat, items: t.chat.items.filter((item) => item !== message) },
           })));
-          requeue();
+          requeue(uncertainDelivery(error));
           get().showToast(msg("无法插入消息，已放回队列：{error}", { error: errorText(error) }), "warn");
         }
         return;
@@ -6597,6 +6756,7 @@ export const useApp = create<AppState>((set, get) => {
             return {
               ...t,
               ...remaining,
+              queueHold: uncertainDelivery(error) ? "uncertain" : t.queueHold,
               queuedPrompts: [trimmed, ...t.queuedPrompts],
               ...(nextQueuedImages || nextQueuedAttachments
                 ? {
@@ -6659,6 +6819,9 @@ export const useApp = create<AppState>((set, get) => {
       if (!taken) return;
       const images = tab.task?.queuedImages?.[currentIndex];
       const attachments = resolveQueuedItemAttachments(tab.task, currentIndex);
+      if (missingQueueImage(attachments)) {
+        return get().showToast(msg("无法读取队列图片，请重新添加后再发送"), "warn");
+      }
       const hasImages = Boolean(
         images?.length || attachments.some((att) => att.kind === "image" && Boolean(att.mediaType && att.data)),
       );
@@ -6676,6 +6839,7 @@ export const useApp = create<AppState>((set, get) => {
       set((state) =>
         withTab(state, targetId, (t) => ({
           ...t,
+          queueHold: currentIndex === 0 ? undefined : t.queueHold,
           queuedPrompts: removeQueuedPromptAt(t.queuedPrompts, currentIndex),
         }), currentIndex),
       );
@@ -7397,7 +7561,7 @@ export const useApp = create<AppState>((set, get) => {
       if (tabId) notice(tabId, text, level);
     },
 
-    showToast: (text, level = "info") => {
+    showToast: (text, level = "info", action) => {
       const trimmed = text.trim();
       if (!trimmed) return;
       if (toastTimer) {
@@ -7405,11 +7569,11 @@ export const useApp = create<AppState>((set, get) => {
         toastTimer = null;
       }
       const id = ++toastSeq;
-      set({ toast: { id, text: trimmed, level } });
+      set({ toast: { id, text: trimmed, level, action } });
       toastTimer = setTimeout(() => {
         toastTimer = null;
         set((state) => (state.toast?.id === id ? { toast: null } : {}));
-      }, 2600);
+      }, action ? 7000 : 2600);
     },
 
     dismissToast: () => {
@@ -7634,6 +7798,7 @@ export const useApp = create<AppState>((set, get) => {
           return { ...current, activeId: nextActiveId, threads: remaining };
         }),
       );
+      offerClosedSideQueue(mainId, target);
     },
 
     setSideChatDraft: (text, tabId, threadId) => {
@@ -8452,12 +8617,14 @@ export const useApp = create<AppState>((set, get) => {
         else await bridge.sendUserMessage(btwTabId, prompt, payloadImages);
       } catch (error) {
         if (!get().sideChats[mainId]?.threads.some((thread) => thread.id === resolvedThreadId && thread.live)) return;
-        set((current) => buildStartupFailurePatch(current, {}, fromQueue ? optimisticUserId : undefined));
+        const uncertain = uncertainDelivery(error);
+        set((current) => buildStartupFailurePatch(current,
+          uncertain && fromQueue ? { queueHold: "uncertain" } : {}, fromQueue ? optimisticUserId : undefined));
         dispatchSideChatLocal(mainId, resolvedThreadId, {
           kind: "local_notice",
           level: "error",
-          text: fromQueue
-            ? msg("排队消息未发出：{error}", { error: errorText(error) })
+          text: uncertain ? msg("发送结果未确认，请检查会话后再决定是否重发。{error}", { error: errorText(error) })
+            : fromQueue ? msg("排队消息未发出：{error}", { error: errorText(error) })
             : msg("消息未发出：{error}", { error: errorText(error) }),
         });
         dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
@@ -8556,10 +8723,12 @@ export const useApp = create<AppState>((set, get) => {
           if (resolved < 0) return thread;
           return {
             ...thread,
+            ...(resolved === 0 && thread.queueHold === "uncertain" ? { queueHold: undefined } : {}),
             queuedPrompts: removeQueuedPromptAt(prevQueue, resolved),
           };
         }, targetIndex),
       );
+      offerQueueUndo(get().tabs[mainId], targetIndex, current);
     },
 
     clearSideChatQueuedPrompts: (tabId, threadId) => {
@@ -8568,6 +8737,8 @@ export const useApp = create<AppState>((set, get) => {
       const panel = get().sideChats[mainId];
       if (!panel) return;
       const targetId = threadId ?? panel.activeId;
+      const current = panel.threads.find(t => t.id === targetId);
+      if (!current) return;
       set((state) =>
         withSideChatThread(state, mainId, targetId, (thread) => ({
           ...thread,
@@ -8577,6 +8748,7 @@ export const useApp = create<AppState>((set, get) => {
           queuedAttachments: undefined,
         })),
       );
+      offerQueueUndo(get().tabs[mainId], undefined, current);
     },
 
     steerSideChatPrompt: async (text, tabId, threadId, images, attachments) => {
@@ -8617,7 +8789,7 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
 
-      const requeue = () => {
+      const requeue = (uncertain = false) => {
         set((state) =>
           withSideChatThread(state, mainId, resolvedThreadId, (t) => {
             const prevQueue = t.queuedPrompts ?? [];
@@ -8635,6 +8807,7 @@ export const useApp = create<AppState>((set, get) => {
                 : undefined;
             return {
               ...t,
+              queueHold: uncertain ? "uncertain" : t.queueHold,
               queuedPrompts: [trimmed, ...prevQueue],
               ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
               ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
@@ -8690,7 +8863,7 @@ export const useApp = create<AppState>((set, get) => {
               chat: { ...t.chat, items: t.chat.items.filter((item) => item !== message) },
             })),
           );
-          requeue();
+          requeue(uncertainDelivery(error));
           get().showToast(msg("无法插入消息，已放回队列：{error}", { error: errorText(error) }), "warn");
         }
         return;
@@ -8746,6 +8919,7 @@ export const useApp = create<AppState>((set, get) => {
             return {
               ...t,
               ...remaining,
+              queueHold: uncertainDelivery(error) ? "uncertain" : t.queueHold,
               queuedPrompts: [trimmed, ...prevQueue],
               ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
               ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
@@ -8779,6 +8953,9 @@ export const useApp = create<AppState>((set, get) => {
       if (!taken) return;
       const images = thread.queuedImages?.[currentIndex];
       const attachments = resolveSideQueuedItemAttachments(thread, currentIndex);
+      if (missingQueueImage(attachments)) {
+        return get().showToast(msg("无法读取队列图片，请重新添加后再发送"), "warn");
+      }
       const hasImages = Boolean(
         images?.length || attachments.some((att) => att.kind === "image" && Boolean(att.mediaType && att.data)),
       );
@@ -8793,6 +8970,7 @@ export const useApp = create<AppState>((set, get) => {
       set((state) =>
         withSideChatThread(state, mainId, resolvedThreadId, (t) => ({
           ...t,
+          queueHold: currentIndex === 0 ? undefined : t.queueHold,
           queuedPrompts: removeQueuedPromptAt(t.queuedPrompts ?? [], currentIndex),
         }), currentIndex),
       );
@@ -9416,6 +9594,7 @@ export const useApp = create<AppState>((set, get) => {
       const request: FileRevealRequest = {
         path: relPath,
         ...(line !== undefined ? { line } : {}),
+        ...(opts?.column !== undefined ? { column: opts.column } : {}),
         ...(endLine !== undefined ? { endLine } : {}),
         ...(opts?.fromTree ? { fromTree: true } : {}),
         seq,
@@ -9468,6 +9647,7 @@ export const useApp = create<AppState>((set, get) => {
               rightTabId: targetId,
               path: relPath,
               ...(line !== undefined ? { line } : {}),
+              ...(opts?.column !== undefined ? { column: opts.column } : {}),
               ...(endLine !== undefined ? { endLine } : {}),
             });
           }
@@ -9477,7 +9657,7 @@ export const useApp = create<AppState>((set, get) => {
             rightPanel: {
               ...opened.rightPanel,
               tabs: opened.rightPanel.tabs.map((rt) =>
-                rt.id === targetId ? revealInFiles(rt, request) : rt,
+                rt.id === targetId ? revealInFiles(rt, request, opts?.attachmentPreview && !opts.newTab) : rt,
               ),
             },
           };
@@ -9548,6 +9728,7 @@ export const useApp = create<AppState>((set, get) => {
       const request: FileRevealRequest = {
         path: target.path,
         ...(target.line !== undefined ? { line: target.line } : {}),
+        ...(target.column !== undefined ? { column: target.column } : {}),
         ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
         fromHistory: true,
         ...(target.scrollTop !== undefined ? { restoreScrollTop: target.scrollTop } : {}),
@@ -9806,6 +9987,9 @@ export const useApp = create<AppState>((set, get) => {
           };
         }),
       );
+      if (targetTab.kind === "side_chat") {
+        offerClosedSideQueue(mainId, current.sidePanel.threads.find(t => t.id === targetTab.threadId));
+      }
     },
 
     setRightPanelFullscreen: (fullscreen, tabId) => {
@@ -10791,31 +10975,28 @@ export function findScheduleTargetSession(
   );
 }
 
+export function scheduleTabWaitReason(
+  state: Pick<AppState, "switchingModeTabs" | "recallingTabs" | "forkingTabs">,
+  tab: TabState,
+) {
+  if (tab.chat.pending.length) return "permission";
+  if (tab.restoring || tab.chat.acp?.replay || loadingHistory.has(tab.id)) return "history";
+  if (modeSwitchInFlight.has(tab.id) || state.switchingModeTabs[tab.id]) return "permissionChange";
+  if (tab.chat.status === "running" || tab.injectedPrompts.length) return "reply";
+  if (tab.chat.status === "starting" || tab.startingPrompt || tab.sending ||
+      preparingMainPrompts.has(tab.id) || mainStartsInFlight.has(tab.id) ||
+      mainStopsInFlight.has(tab.id) || authRecycleInFlight.has(tab.id) ||
+      recallInFlight.has(tab.id) || forkInFlight.has(tab.id) ||
+      state.recallingTabs[tab.id] || state.forkingTabs[tab.id]) return "session";
+  if (tab.queuedPrompts.length) return "queue";
+  return null;
+}
+
 export function isTabBusyForSchedule(
   state: Pick<AppState, "switchingModeTabs" | "recallingTabs" | "forkingTabs">,
   tab: TabState,
 ): boolean {
-  return (
-    tab.chat.status === "running" ||
-    tab.chat.status === "starting" ||
-    Boolean(tab.startingPrompt) ||
-    Boolean(tab.sending) ||
-    tab.chat.pending.length > 0 ||
-    tab.injectedPrompts.length > 0 ||
-    tab.queuedPrompts.length > 0 ||
-    Boolean(tab.chat.acp?.replay) ||
-    modeSwitchInFlight.has(tab.id) ||
-    recallInFlight.has(tab.id) ||
-    forkInFlight.has(tab.id) ||
-    preparingMainPrompts.has(tab.id) ||
-    loadingHistory.has(tab.id) ||
-    mainStartsInFlight.has(tab.id) ||
-    mainStopsInFlight.has(tab.id) ||
-    authRecycleInFlight.has(tab.id) ||
-    Boolean(state.switchingModeTabs[tab.id]) ||
-    Boolean(state.recallingTabs[tab.id]) ||
-    Boolean(state.forkingTabs[tab.id])
-  );
+  return scheduleTabWaitReason(state, tab) !== null;
 }
 
 export function isScheduleRuntimePending(harness: HarnessId): boolean {
@@ -11179,7 +11360,7 @@ async function sendPreparedPrompt(
     const disconnected = code === "not_running";
     const reason = disconnected ? msg("会话未就绪，请重新发送") : errorText(error);
     if (!latest.lastError) {
-      failTask(tabId, reason);
+      failTask(tabId, reason, code === "io");
       notice(tabId, code === "io" ? msg("发送结果未确认，请检查会话后再决定是否重发。{error}", { error: reason })
         : queued ? msg("排队消息未发出：{error}", { error: reason })
         : msg("消息未发出：{error}", { error: reason }));
@@ -11425,6 +11606,7 @@ async function sendQueuedPrompt(
         return {
           ...t,
           chat: removeUnsentUser(t.chat, userItemId),
+          queueHold: t.task?.deliveryUncertain ? "uncertain" : t.queueHold,
           queuedPrompts: [prompt, ...t.queuedPrompts],
           ...(operation || t.task?.routerQueue || nextQueuedImages || nextQueuedAttachments
             ? {
@@ -11687,8 +11869,10 @@ async function sendQueuedSideChatPrompt(
   return true;
 }
 
-function failTask(id:string, error:string) {
-  useApp.setState(s=>withTab(s,id,t=>({...t,lastError:true,task:failure(t,error,Date.now())})));
+function failTask(id: string, error: string, deliveryUncertain = false) {
+  useApp.setState(s => withTab(s, id, t => ({
+    ...t, lastError: true, task: { ...failure(t, error, Date.now()), deliveryUncertain },
+  })));
 }
 
 // Restoring the task list alone must never start an agent or send a prompt.
@@ -11780,18 +11964,41 @@ useApp.subscribe((state, previous) => {
   }
 });
 
+function sameSideQueues(state: AppState, previous: AppState) {
+  if (state.sideChats === previous.sideChats) return true;
+  const panels = Object.entries(state.sideChats);
+  return panels.length === Object.keys(previous.sideChats).length && panels.every(([id, panel]) => {
+    const prev = previous.sideChats[id];
+    return prev === panel || (prev?.threads.length === panel.threads.length && panel.threads.every((thread, i) => {
+      const old = prev.threads[i];
+      return old === thread || (thread.id === old.id && thread.title === old.title &&
+        thread.injectedPrompts === old.injectedPrompts && thread.queuedPrompts === old.queuedPrompts &&
+        thread.queueHold === old.queueHold &&
+        thread.queuedAttachments === old.queuedAttachments && thread.queuedImages === old.queuedImages);
+    }));
+  });
+}
+
 let lastSnapshot = "";
 useApp.subscribe((state,previous)=>{
-  if (state.tabs === previous.tabs) return;
+  const sameSide = sameSideQueues(state, previous);
+  if (state.tabs === previous.tabs && sameSide) return;
   const tabs = Object.values(state.tabs);
-  if (tabs.length === Object.keys(previous.tabs).length && tabs.every(tab=>{
+  if (sameSide && tabs.length === Object.keys(previous.tabs).length && tabs.every(tab=>{
     const prev = previous.tabs[tab.id];
     return tab === prev || (prev && tab.unread===prev.unread && tab.lastError===prev.lastError && tab.chat.interruptRequested===prev.chat.interruptRequested &&
-      tab.queuedPrompts===prev.queuedPrompts && tab.task?.completed===prev.task?.completed &&
+      tab.injectedPrompts===prev.injectedPrompts && tab.queuedPrompts===prev.queuedPrompts && tab.queueHold===prev.queueHold &&
+      tab.task?.queuedAttachments===prev.task?.queuedAttachments && tab.task?.queuedImages===prev.task?.queuedImages &&
+      tab.task?.completed===prev.task?.completed &&
       tab.task?.failedAt===prev.task?.failedAt && tab.task?.started===prev.task?.started &&
       tab.chat.sessionId===prev.chat.sessionId && tab.title===prev.title && groupOf(tab)===groupOf(prev));
   })) return;
-  const value = JSON.stringify(tabs.map(snapshot).filter(Boolean));
+  const value = JSON.stringify(tabs.map(tab => snapshot(tab, state.sideChats[tab.id]?.threads)).filter(Boolean));
+  if (typeof indexedDB !== "undefined") {
+    void saveQueueImages(queueImages(previous), queueImages(state)).catch(() => {
+      state.showToast(msg("队列图片保存失败，重启后需要重新添加"), "warn");
+    });
+  }
   if (lastSnapshot === value) return;
   try {
     localStorage.setItem(TASK_STORAGE,value);
@@ -12160,7 +12367,9 @@ function restoreSessionWorkbenchAndSideDrafts(
     const restorableFiles = savedWs ? filterRestorableFileTabs(savedWs.fileTabs) : [];
     const wantedKey = savedWs?.activeWorkbenchTabKey;
     const selected = restorableFiles.find((file) => `files:${file.path}` === wantedKey) ?? restorableFiles[0];
-    const sideRightTabs: RightWorkbenchTab[] = restoredThreads.map(rightTabForThread);
+    const restoringQueue = existingPanel?.threads.some(t => t.queueHold) &&
+      state.rightPanels[tabId]?.tabs.every(t => t.kind === "side_chat");
+    const sideRightTabs = restoringQueue ? state.rightPanels[tabId].tabs : restoredThreads.map(rightTabForThread);
     const mergedTabs: RightWorkbenchTab[] = [...sideRightTabs];
     if (selected || wantedKey === "files") {
       mergedTabs.unshift({
@@ -12198,17 +12407,17 @@ function restoreSessionWorkbenchAndSideDrafts(
         };
       }
       const existingRightPanel = curr.rightPanels[tabId];
-      if (mergedTabs.length > 0 && !existingRightPanel) {
+      if (mergedTabs.length > 0 && (!existingRightPanel || restoringQueue)) {
         const matchedTab = wantedKey
           ? mergedTabs.find((rt) => workbenchTabKeyOf(rt) === wantedKey)
           : undefined;
         patch.rightPanels = {
           ...curr.rightPanels,
           [tabId]: {
-            open: Boolean(savedWs?.rightPanelOpen),
+            open: restoringQueue || Boolean(savedWs?.rightPanelOpen),
             fullscreen: false,
             fullscreenMainActive: false,
-            activeId: (matchedTab ?? mergedTabs[0]).id,
+            activeId: (matchedTab ?? (restoringQueue ? sideRightTabs[0] : mergedTabs[0])).id,
             tabs: mergedTabs,
           },
         };
@@ -12468,7 +12677,7 @@ async function drainWorkers() {
     for(const [id,op] of waitingWorkers) {
       const state = useApp.getState();
       const t = state.tabs[id];
-      if (!t || t.task?.routerQueue?.[0]!==op || t.chat.pending.length || t.chat.status==="running") {
+      if (!t || t.queueHold || t.task?.routerQueue?.[0]!==op || t.chat.pending.length || t.chat.status==="running") {
         waitingWorkers.delete(id);
         const next=t?.task?.routerQueue?.[0];
         if(next && next!==op && !t.chat.pending.length && t.chat.status!=="running") waitingWorkers.set(id,next);

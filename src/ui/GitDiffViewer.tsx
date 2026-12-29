@@ -44,6 +44,8 @@ import {
   IconArrowLeft,
   IconArrowUp,
   IconCheck,
+  IconChevronLeft,
+  IconChevronRight,
   IconColumns,
   IconCopy,
   IconFileDiff,
@@ -213,6 +215,19 @@ export interface GitDiffViewerProps {
   draftOnly?: boolean;
   /** Optional fallback source for expanding unchanged lines in cached historical diffs. */
   fallbackContextSource?: GitDiffContextSource | null;
+  /** Hide the repo badge in the header when the parent container already shows the repo selector. */
+  hideRepoBadge?: boolean;
+  /** Optional prev/next file stepper for multi-file diff browsing. */
+  fileNavigation?: {
+    index: number;
+    count: number;
+    onSelect: (index: number) => void;
+  };
+  /** Optional read-state toggle for snapshot/branch reviews where the list may be hidden. */
+  readToggle?: {
+    read: boolean;
+    onToggle: () => void;
+  };
   /** Callback when user clicks a provenance pill to jump back to originating chat turn. */
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }
@@ -835,6 +850,9 @@ export function GitDiffViewer({
   loadDiffKey,
   readOnlySnapshot = false,
   fallbackContextSource = null,
+  hideRepoBadge = false,
+  fileNavigation,
+  readToggle,
   onJumpToTurn,
   draftOnly = false,
 }: GitDiffViewerProps) {
@@ -1005,6 +1023,7 @@ export function GitDiffViewer({
       setActiveRunSelection(null);
       setActiveEditCaret(null);
       editHistoryRef.current = { entries: [], index: -1 };
+      if (bodyScrollRef.current) bodyScrollRef.current.scrollTop = 0;
     }
   }, [viewKey]);
 
@@ -2068,7 +2087,7 @@ export function GitDiffViewer({
 
             <FileTypeBadge fileName={activeFile.path} />
 
-            {repo.relPath && repo.relPath !== "." && repo.name && (
+            {!hideRepoBadge && repo.relPath && repo.relPath !== "." && repo.name && (
               <span
                 title={repo.relPath}
                 className="max-w-[96px] shrink-0 truncate rounded-[4px] bg-surface px-1.5 py-px font-mono text-ui-xs text-muted"
@@ -2210,6 +2229,37 @@ export function GitDiffViewer({
               </>
             )}
 
+            {fileNavigation && fileNavigation.count > 1 && (
+              <>
+                <div className="inline-flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    disabled={fileNavigation.index <= 0}
+                    onClick={() => fileNavigation.onSelect(fileNavigation.index - 1)}
+                    title={msg("上一个文件")}
+                    aria-label={msg("上一个文件")}
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted"
+                  >
+                    <IconChevronLeft size={13} />
+                  </button>
+                  <span className="px-0.5 font-mono text-code-sm tabular-nums text-muted">
+                    {fileNavigation.index + 1}/{fileNavigation.count}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={fileNavigation.index >= fileNavigation.count - 1}
+                    onClick={() => fileNavigation.onSelect(fileNavigation.index + 1)}
+                    title={msg("下一个文件")}
+                    aria-label={msg("下一个文件")}
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted"
+                  >
+                    <IconChevronRight size={13} />
+                  </button>
+                </div>
+                <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-line" />
+              </>
+            )}
+
             {hunkCount > 1 && (
               <div className="inline-flex items-center gap-0.5">
                 <span className="px-1 font-mono text-code-sm tabular-nums text-muted">
@@ -2283,6 +2333,26 @@ export function GitDiffViewer({
 
             {(hunkCount > 1 || isWide) && (
               <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-line" />
+            )}
+
+            {readToggle && (
+              <button
+                type="button"
+                aria-pressed={readToggle.read}
+                onClick={readToggle.onToggle}
+                title={readToggle.read ? msg("标为未读") : msg("标为已读")}
+                aria-label={readToggle.read ? msg("标为未读") : msg("标为已读")}
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ui-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 ${
+                  readToggle.read
+                    ? "bg-ok-soft text-ok hover:bg-ok-soft/80"
+                    : "text-muted hover:bg-hover hover:text-ink"
+                }`}
+              >
+                <IconCheck size={12.5} />
+                <span className="hidden @[640px]:inline">
+                  {readToggle.read ? msg("已读") : msg("标为已读")}
+                </span>
+              </button>
             )}
 
             <button

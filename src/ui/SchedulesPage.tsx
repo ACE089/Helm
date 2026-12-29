@@ -12,6 +12,7 @@ import {
   openScheduledTarget,
   pauseSchedule,
   resolveScheduleTargetTitle,
+  scheduleWaitLabel,
   useSchedules,
 } from "../scheduled-messages";
 import {
@@ -48,7 +49,13 @@ function examples(): (ScheduleSeed & { icon: ReactNode })[] {
   ];
 }
 
-function runLabel(run: ScheduleRun) {
+export function scheduleGroup(plan: ScheduledMessage) {
+  return plan.runs[0]?.status === "running" ? "running" : plan.status;
+}
+
+export function runLabel(run: ScheduleRun) {
+  if (run.issue === "attachment") return msg("附件不可用");
+  if (run.issue === "uncertain") return msg("发送结果未确认");
   switch (run.status) {
     case "running": return msg("运行中");
     case "completed": return msg("已完成");
@@ -111,8 +118,19 @@ function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number;
   const next = dueAt(plan);
   const last = plan.runs[0];
   const running = last?.status === "running";
-  const when = next !== null ? (next <= now ? msg("等待发送") : msg("下次发送：{time}", { time: scheduleDate(next) }))
-    : paused ? msg("已暂停") : last && scheduleDate(last.at);
+  const waiting = useApp(() => next !== null && next <= now
+    ? scheduleWaitLabel(plan, useSchedules.getState().plans) : null);
+  const liveStatus = useApp(s => {
+    if (!running) return null;
+    const tab = s.tabs[last.tabId];
+    if (tab?.chat.pending.length) return msg("等待你确认权限");
+    if (tab?.restoring || tab?.chat.acp?.replay || (tab?.task?.restored && tab.chat.status !== "running")) {
+      return msg("正在恢复原会话");
+    }
+    return null;
+  });
+  const when = waiting ?? (next !== null ? msg("下次发送：{time}", { time: scheduleDate(next) })
+    : paused ? msg("已暂停") : last && scheduleDate(last.at));
   return (
     <article className="py-1">
       <div className="flex items-center gap-1 rounded-xl pr-1 transition-colors hover:bg-hover/60">
@@ -124,14 +142,17 @@ function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number;
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <h3 className="truncate text-[14px] font-medium">{plan.title}</h3>
-              {last && (running || last.status !== "completed") &&
-                <span className={`shrink-0 text-ui-sm ${running ? "text-blue" : "text-danger"}`}>{runLabel(last)}</span>}
+              {last && (running || last.status !== "completed" || plan.status === "completed") &&
+                <span title={last.error} className={`shrink-0 text-ui-sm ${running ? "text-blue" : last.status === "completed" ? "text-ok" : "text-danger"}`}>{liveStatus ?? runLabel(last)}</span>}
             </div>
             <div className="mt-0.5 truncate text-ui-sm text-muted" title={sessionTargeted ? `${targetTitle} · ${plan.cwd}` : plan.cwd}>
               {projectFolderName(plan.cwd)} · {harnessLabel(plan.runtime.harness)}
               {sessionTargeted && ` · ${msg("原会话：{title}", { title: targetTitle })}`}
               {" · "}{ruleLabel(plan.rule)}
             </div>
+            {last?.issue === "uncertain" && (
+              <div className="mt-0.5 text-ui-sm text-warn">{msg("请检查会话后再决定是否重发")}</div>
+            )}
             <div className="mt-0.5 text-ui-sm tabular-nums text-muted @min-[680px]:hidden">{when}</div>
           </div>
           <div className="hidden max-w-[45%] truncate text-ui-sm tabular-nums text-muted @min-[680px]:block">{when}</div>
@@ -194,14 +215,14 @@ export function SchedulesPage() {
   useUiLanguage();
   const { plans, storageError, ready } = useSchedules();
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<ScheduledMessage["status"] | "all">("all");
+  const [filter, setFilter] = useState<ReturnType<typeof scheduleGroup> | "all">("all");
   const [editor, setEditor] = useState<{ plan?: ScheduledMessage; seed?: ScheduleSeed }>();
   const now = useNow(plans.length ? 15_000 : null);
   const appTabs = useApp(s => s.tabs);
   const appSessions = useApp(s => s.sessions);
   const appWorkspace = useApp(s => s.workspace);
   const search = query.trim().toLowerCase();
-  const shown = plans.filter(plan => (filter === "all" || filter === plan.status) &&
+  const shown = plans.filter(plan => (filter === "all" || filter === scheduleGroup(plan)) &&
     [
       plan.title,
       plan.message,
@@ -210,7 +231,7 @@ export function SchedulesPage() {
       resolveScheduleTargetTitle(plan, { tabs: appTabs, sessions: appSessions, workspace: appWorkspace }),
     ].some(value => value.toLowerCase().includes(search)));
   const groups = [
-    ["active", msg("已开启")], ["paused", msg("已暂停")], ["completed", msg("已完成")],
+    ["active", msg("已开启")], ["running", msg("运行中")], ["paused", msg("已暂停")], ["completed", msg("已结束")],
   ] as const;
   return (
     <div className="@container flex min-h-0 flex-1 flex-col">
@@ -257,10 +278,10 @@ export function SchedulesPage() {
               </div>
               {!shown.length && <p className="py-16 text-center text-ui text-muted">{msg("没有匹配的定时消息")}</p>}
               {groups.map(([status, label]) => {
-                const items = shown.filter(plan => plan.status === status);
+                const items = shown.filter(plan => scheduleGroup(plan) === status);
                 if (!items.length) return null;
                 if (status === "active") items.sort((a, b) => dueAt(a)! - dueAt(b)!);
-                if (status === "completed") items.sort((a, b) => b.cursor - a.cursor);
+                if (status === "running" || status === "completed") items.sort((a, b) => b.cursor - a.cursor);
                 return (
                   <section key={status} className="mt-6">
                     <h2 className="mb-1 flex items-center gap-2 px-2 text-ui-sm font-medium text-muted">{label}<span className="tabular-nums text-subtle">{items.length}</span></h2>

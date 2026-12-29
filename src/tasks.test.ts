@@ -284,6 +284,24 @@ it("keeps consecutive results, notifies only at the end and restores failed send
   expect(target().queuedPrompts).toEqual(["third"]);
   expect(groupOf(target())).toBe("error");
 });
+it("holds an unconfirmed delivery across later results until the user explicitly retries", async () => {
+  const image = { id: "retry-image", mediaType: "image/png", data: "AAAA" };
+  state().enqueuePrompt("retry", "b", [image]);
+  vi.mocked(mock.sendUserMessage).mockRejectedValueOnce({ code: "io", message: "delivery unknown" });
+  emit(result);
+  await vi.waitFor(() => expect(target().queueHold).toBe("uncertain"));
+  expect(target().queuedPrompts).toEqual(["retry"]);
+  expect(readTasks().find(t => t.id === "b")?.queueHold).toBe("uncertain");
+  emit(result);
+  await flush();
+  expect(mock.sendUserMessage).toHaveBeenCalledTimes(1);
+  await state().continueQueue("b");
+  expect(mock.sendUserMessage).toHaveBeenCalledTimes(2);
+  expect(mock.sendUserMessage).toHaveBeenLastCalledWith("b", "retry", [image]);
+  expect(target().queuedPrompts).toEqual([]);
+  expect(target().queueHold).toBeUndefined();
+});
+
 it("suppresses intermediate completion notifications even before the next send starts", async () => {
   state().enqueuePrompt("next", "b");
   const notices: string[] = [];
@@ -359,7 +377,7 @@ it("queues and delivers follow-up images from Task Center and preserves them acr
   state().enqueuePrompt("看第二张", "b", [imgB]);
   expect(target().queuedPrompts).toEqual(["", "看第二张"]);
   expect(target().task?.queuedImages).toEqual([[imgA], [imgB]]);
-  expect(readTasks().find((t) => t.id === "b")?.queuedPrompts).toEqual(["看第二张"]);
+  expect(readTasks().find((t) => t.id === "b")?.queuedPrompts).toEqual(["", "看第二张"]);
 
   // Auto-drains image-only first queued message when running turn finishes
   emit(result);
@@ -415,8 +433,10 @@ it("edits queued messages with images and files, persists file refs, and deliver
   expect(target().queuedPrompts).toEqual(["支持这些运行环境（附截图和文档）", ""]);
   const savedB = readTasks().find((t) => t.id === "b");
   expect(savedB?.queuedPrompts).toEqual(["支持这些运行环境（附截图和文档）", ""]);
+  expect(JSON.stringify(savedB)).not.toContain(img.data);
   expect(savedB?.task.queuedAttachments).toEqual([
-    [{ id: "att-doc", kind: "doc", index: 1, name: "spec.pdf", path: "/demo/docs/spec.pdf", size: 512 }],
+    [{ id: "att-img", kind: "image", index: 1, name: "ui.png", mediaType: "image/png" },
+      { id: "att-doc", kind: "doc", index: 1, name: "spec.pdf", path: "/demo/docs/spec.pdf", size: 512 }],
     [{ id: "att-doc", kind: "doc", index: 1, name: "spec.pdf", path: "/demo/docs/spec.pdf", size: 512 }],
   ]);
 

@@ -1968,17 +1968,28 @@ pub async fn list_workspace_dir(
 }
 
 #[tauri::command]
+pub fn cancel_file_search(request_id: String) {
+    crate::file_search::Search::cancel(&request_id);
+}
+
+#[tauri::command]
 pub async fn search_workspace_files(
+    request_id: Option<String>,
+    recent: Option<Vec<String>>,
+    changed: Option<Vec<String>>,
     cwd: String,
     query: String,
     show_hidden: bool,
     exact_type: Option<bool>,
 ) -> Result<Vec<WorkspaceFileEntry>, CommandError> {
+    let search = crate::file_search::Search::new(request_id);
     tokio::task::spawn_blocking(move || {
         if exact_type == Some(true) {
             project_files::search_java_types(Path::new(&cwd), &query, show_hidden)
         } else {
-            project_files::search_workspace_files(Path::new(&cwd), &query, show_hidden)
+            project_files::search_workspace_files(
+                Path::new(&cwd), &query, show_hidden, &search, recent.as_deref(), changed.as_deref().unwrap_or_default(),
+            )
         }
     })
     .await
@@ -1988,14 +1999,17 @@ pub async fn search_workspace_files(
 
 #[tauri::command]
 pub async fn search_workspace_text(
+    request_id: Option<String>,
     cwd: String,
     query: String,
     case_sensitive: Option<bool>,
     whole_word: Option<bool>,
     show_hidden: Option<bool>,
 ) -> Result<project_files::WorkspaceTextSearchResult, CommandError> {
+    let search = crate::file_search::Search::new(request_id);
     tokio::task::spawn_blocking(move || {
         project_files::search_workspace_text(
+            &search,
             Path::new(&cwd),
             &query,
             case_sensitive.unwrap_or(false),
@@ -2010,11 +2024,13 @@ pub async fn search_workspace_text(
 
 #[tauri::command]
 pub async fn search_external_dependencies(
+    request_id: Option<String>,
     cwd: String,
     query: String,
 ) -> Result<Vec<crate::external_deps::ExternalDependencyEntry>, CommandError> {
+    let search = crate::file_search::Search::new(request_id);
     tokio::task::spawn_blocking(move || {
-        crate::external_deps::search_external_dependencies(Path::new(&cwd), &query)
+        crate::external_deps::search_external_dependencies(&search, Path::new(&cwd), &query)
     })
     .await
     .map_err(io_error)?
@@ -3094,9 +3110,24 @@ pub async fn git_commit_log(
     repo_rel_path: String,
     limit: Option<u32>,
     skip: Option<u32>,
+    target_ref: Option<String>,
 ) -> Result<crate::git_commits::GitCommitLogPage, CommandError> {
     let git_bin = cached_git_bin(&state).await;
-    crate::git_commits::log_page(&git_bin, Path::new(&cwd), &repo_rel_path, limit, skip)
+    crate::git_commits::log_page(&git_bin, Path::new(&cwd), &repo_rel_path, limit, skip, target_ref.as_deref())
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_compare_branch(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    base_ref: String,
+    target_ref: String,
+) -> Result<crate::git_commits::BranchComparison, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_commits::compare_branch(&git_bin, Path::new(&cwd), &repo_rel_path, &base_ref, &target_ref)
         .await
         .map_err(CommandError::from)
 }

@@ -142,6 +142,7 @@ import { msg, useUiLanguage } from "../locale";
 import "./file-viewer.css";
 
 export interface HighlightRange {
+  column?: number;
   start: number;
   end: number;
   seq: number;
@@ -5657,6 +5658,7 @@ export const FilesPane = memo(
       relPath: string,
       opts?: {
         line?: number;
+        column?: number;
         endLine?: number;
         openFile?: boolean;
         preloaded?: WorkspaceFileContent;
@@ -5699,7 +5701,7 @@ export const FilesPane = memo(
           const seq = ++lineHighlightSeqRef.current;
           const end =
             opts.endLine !== undefined && opts.endLine >= opts.line ? opts.endLine : opts.line;
-          setHighlightLines({ start: opts.line, end, seq, ...(!opts.fromHistory ? { flash: true } : {}) });
+          setHighlightLines({ start: opts.line, column: opts.column, end, seq, ...(!opts.fromHistory ? { flash: true } : {}) });
         } else {
           setHighlightLines(null);
         }
@@ -5827,7 +5829,7 @@ export const FilesPane = memo(
           fileRevealRequest.endLine !== undefined && fileRevealRequest.endLine >= fileRevealRequest.line
             ? fileRevealRequest.endLine
             : fileRevealRequest.line;
-        setHighlightLines({ start: fileRevealRequest.line, end, seq });
+        setHighlightLines({ start: fileRevealRequest.line, column: fileRevealRequest.column, end, seq, flash: !fileRevealRequest.fromHistory });
       } else {
         setHighlightLines(null);
       }
@@ -5840,6 +5842,7 @@ export const FilesPane = memo(
     } else {
       void revealFileInTree(fileRevealRequest.path, {
         line: fileRevealRequest.line,
+        column: fileRevealRequest.column,
         endLine: fileRevealRequest.endLine,
         openFile: true,
         fromHistory: Boolean(fileRevealRequest.fromHistory),

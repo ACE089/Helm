@@ -3470,6 +3470,7 @@ export function Composer({
         canLaunch={canLaunch}
         allowImages={!rejectsImages(tab)}
         allowFiles={allowFiles}
+        queueHold={tab.queueHold}
         queuedPrompts={tab.queuedPrompts}
         queuedIds={tab.task?.queuedIds}
         queuedImages={tab.task?.queuedImages}

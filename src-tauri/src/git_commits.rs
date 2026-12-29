@@ -65,6 +65,8 @@ pub struct GitCommitItem {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitCommitLogPage {
+    /// Tip of the requested branch. HEAD and branch always describe the checkout.
+    pub tip: Option<String>,
     pub head: Option<String>,
     pub branch: String,
     pub detached: bool,
@@ -541,12 +543,60 @@ async fn commit_is_unpushed(git_bin: &Path, repo: &Path, hash: &str) -> bool {
     res.exit_code == 0 && res.stdout_lossy().trim().is_empty()
 }
 
+async fn review_branch_oid(git_bin: &Path, repo: &Path, name: &str) -> Result<String, GitError> {
+    let branch = crate::git_branches::validate_ref(git_bin, repo, name, true).await?;
+    resolve_commit_oid(git_bin, repo, &format!("{branch}^{{commit}}")).await
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchComparison {
+    pub commit_count: u64,
+    #[serde(flatten)]
+    pub diff: crate::review_ledger::TreeDiffFiles,
+}
+
+/// Resolve both sides once. File reads use these immutable IDs even if refs advance.
+pub async fn compare_branch(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    base_ref: &str,
+    target_ref: &str,
+) -> Result<BranchComparison, GitError> {
+    let repo = checked_repo(cwd, repo_rel_path)?;
+    let baseline = async {
+        if let Ok(oid) = validate_full_oid(base_ref) {
+            resolve_commit_oid(git_bin, &repo, &format!("{oid}^{{commit}}")).await
+        } else {
+            review_branch_oid(git_bin, &repo, base_ref).await
+        }
+    };
+    let (base, target) = tokio::try_join!(baseline, review_branch_oid(git_bin, &repo, target_ref))?;
+    let common = run_git(git_bin, &repo, &["--no-optional-locks", "merge-base", &base, &target], QUERY_TIMEOUT).await;
+    if common.exit_code == 1 {
+        return Err(GitError::bad_request("所选分支与基线没有共同祖先"));
+    }
+    if common.exit_code != 0 {
+        return Err(GitError::io("无法计算共同祖先"));
+    }
+    let start = validate_full_oid(&common.stdout_lossy())?;
+    let range = format!("{base}..{target}");
+    let args = ["--no-optional-locks", "rev-list", "--count", &range];
+    let (commit_count, diff) = tokio::try_join!(
+        count_commits(git_bin, &repo, &args),
+        crate::review_ledger::diff_tree_files(git_bin, cwd, repo_rel_path, &start, Some(&target))
+    )?;
+    Ok(BranchComparison { commit_count, diff })
+}
+
 pub async fn log_page(
     git_bin: &Path,
     cwd: &Path,
     repo_rel_path: &str,
     limit: Option<u32>,
     skip: Option<u32>,
+    target_ref: Option<&str>,
 ) -> Result<GitCommitLogPage, GitError> {
     let repo = checked_repo(cwd, repo_rel_path)?;
     let limit = limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT);
@@ -578,8 +628,13 @@ pub async fn log_page(
     let parsed = parse_porcelain_v2_status(&status_res.stdout, repo_rel_path);
     let has_uncommitted_changes = !parsed.staged.is_empty() || !parsed.unstaged.is_empty();
 
-    if !parsed.has_head {
+    let checkout = format!("refs/heads/{}", parsed.branch);
+    let current = target_ref.map_or(true, |name| {
+        name == "HEAD" || (!parsed.detached && name == checkout)
+    });
+    if !parsed.has_head && current {
         return Ok(GitCommitLogPage {
+            tip: None,
             head: None,
             branch: parsed.branch,
             detached: parsed.detached,
@@ -592,7 +647,15 @@ pub async fn log_page(
         });
     }
 
-    let head = resolve_commit_oid(git_bin, &repo, "HEAD^{commit}").await?;
+    let head = if parsed.has_head {
+        Some(resolve_commit_oid(git_bin, &repo, "HEAD^{commit}").await?)
+    } else {
+        None
+    };
+    let tip = match target_ref {
+        Some(name) if name != "HEAD" => review_branch_oid(git_bin, &repo, name).await?,
+        _ => head.clone().ok_or_else(|| GitError::bad_request("无法解析提交标识"))?,
+    };
     let unpushed_cap = (skip as usize)
         .saturating_add(limit as usize)
         .saturating_add(UNPUSHED_SET_MARGIN)
@@ -605,7 +668,7 @@ pub async fn log_page(
         "--no-optional-locks",
         "rev-list",
         "--count",
-        &head,
+        &tip,
         "--not",
         "--remotes",
     ];
@@ -615,7 +678,7 @@ pub async fn log_page(
         &skip_arg,
         &max_count_arg,
         "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%b",
-        &head,
+        &tip,
     ];
     let (unpushed_count_res, refs_res, log_res) = tokio::join!(
         run_git(git_bin, &repo, &unpushed_args, QUERY_TIMEOUT),
@@ -659,7 +722,7 @@ pub async fn log_page(
                 "--no-optional-locks",
                 "rev-list",
                 &unpushed_max_arg,
-                &head,
+                &tip,
                 "--not",
                 "--remotes",
             ],
@@ -709,7 +772,7 @@ pub async fn log_page(
         } else {
             true
         };
-        let is_head = rec.hash == head;
+        let is_head = head.as_ref() == Some(&rec.hash);
         let refs = refs_map.remove(&rec.hash).unwrap_or_default();
         commits.push(GitCommitItem {
             hash: rec.hash,
@@ -726,7 +789,8 @@ pub async fn log_page(
     }
 
     Ok(GitCommitLogPage {
-        head: Some(head),
+        tip: Some(tip),
+        head,
         branch: parsed.branch,
         detached: parsed.detached,
         upstream: parsed.upstream,
@@ -1120,6 +1184,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn branch_review_uses_the_fork_point_and_never_changes_the_checkout() {
+        let ws = TempDir::new("branch-review");
+        let repo = ws.path.join("repo");
+        init_repo(&repo);
+        let bin = resolve_git_bin(None);
+        let fork = commit_file(&repo, "file.txt", "original\n", "start");
+        git(&repo, &["checkout", "-b", "topic"]);
+        let midway = commit_file(&repo, "file.txt", "temporary\n", "edit");
+        commit_file(&repo, "file.txt", "original\n", "undo edit");
+        let tip = commit_file(&repo, "new.txt", "topic\n", "add file");
+        git(&repo, &["update-ref", "refs/remotes/origin/topic", &tip]);
+        git(&repo, &["checkout", "main"]);
+        let head = commit_file(&repo, "other.txt", "unrelated\n", "advance main");
+        fs::write(repo.join("file.txt"), "work in progress\n").unwrap();
+        let before = git(&repo, &["status", "--porcelain", "--branch"]);
+
+        for (cwd, rel) in [(&repo, "."), (&ws.path, "repo")] {
+            for target in ["refs/heads/topic", "refs/remotes/origin/topic"] {
+                let page = log_page(&bin, cwd, rel, Some(2), None, Some(target)).await.unwrap();
+                assert_eq!(page.head.as_deref(), Some(head.as_str()));
+                assert_eq!(page.tip.as_deref(), Some(tip.as_str()));
+                assert_eq!(page.branch, "main");
+                assert_eq!(page.commits[0].hash, tip);
+                assert!(!page.commits[0].is_head);
+                assert!(page.has_more);
+                assert_eq!(page.unpushed_commits, 0);
+                let next = log_page(&bin, cwd, rel, Some(2), Some(2), Some(target)).await.unwrap();
+                assert_eq!(next.commits[0].hash, midway);
+
+                let range = compare_branch(&bin, cwd, rel, "refs/heads/main", target).await.unwrap();
+                assert_eq!(range.commit_count, 3);
+                assert_eq!(range.diff.base_tree, fork);
+                assert_eq!(range.diff.target_tree, tip);
+                assert_eq!(range.diff.files.len(), 1);
+                assert_eq!(range.diff.files[0].path, "new.txt");
+                assert_eq!(range.diff.files[0].additions, Some(1));
+            }
+        }
+        let pinned = compare_branch(&bin, &repo, ".", &midway, "refs/heads/topic").await.unwrap();
+        assert_eq!(pinned.commit_count, 2);
+        assert_eq!(pinned.diff.files.len(), 2);
+        let empty = compare_branch(&bin, &repo, ".", "refs/heads/main", "HEAD").await.unwrap();
+        assert_eq!(empty.commit_count, 0);
+        assert!(empty.diff.files.is_empty());
+        for invalid in ["main", "--all", "refs/tags/topic", "refs/heads/topic~1", "refs/heads/missing"] {
+            assert!(log_page(&bin, &repo, ".", None, None, Some(invalid)).await.is_err());
+            assert!(compare_branch(&bin, &repo, ".", invalid, "HEAD").await.is_err());
+        }
+        assert!(compare_branch(&bin, &repo, "../repo", &fork, "HEAD").await.is_err());
+        assert_eq!(git(&repo, &["status", "--porcelain", "--branch"]), before);
+        assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "work in progress\n");
+    }
+
+    #[tokio::test]
     async fn log_page_handles_empty_repo_and_multi_repo_workspace() {
         let ws = TempDir::new("commits-empty-multi");
         let empty = ws.path.join("empty-repo");
@@ -1129,7 +1247,7 @@ mod tests {
         let h1 = commit_file(&active, "a.txt", "1\n", "first commit");
         let bin = resolve_git_bin(None);
 
-        let empty_page = log_page(&bin, &ws.path, "empty-repo", None, None)
+        let empty_page = log_page(&bin, &ws.path, "empty-repo", None, None, None)
             .await
             .unwrap();
         assert_eq!(empty_page.head, None);
@@ -1141,7 +1259,7 @@ mod tests {
         assert!(!empty_page.has_uncommitted_changes);
         assert!(!empty_page.operation_in_progress);
 
-        let active_page = log_page(&bin, &ws.path, "active-repo", None, None)
+        let active_page = log_page(&bin, &ws.path, "active-repo", None, None, None)
             .await
             .unwrap();
         assert_eq!(active_page.head.as_deref(), Some(h1.as_str()));
@@ -1154,13 +1272,13 @@ mod tests {
 
         // Untracked file marks has_uncommitted_changes.
         fs::write(active.join("dirty.txt"), "dirty\n").unwrap();
-        let dirty_page = log_page(&bin, &ws.path, "active-repo", None, None)
+        let dirty_page = log_page(&bin, &ws.path, "active-repo", None, None, None)
             .await
             .unwrap();
         assert!(dirty_page.has_uncommitted_changes);
 
         // Traversal is rejected.
-        assert!(log_page(&bin, &ws.path, "../escape", None, None)
+        assert!(log_page(&bin, &ws.path, "../escape", None, None, None)
             .await
             .is_err());
     }
@@ -1183,7 +1301,7 @@ mod tests {
         let c4 = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
 
         // First page of 2
-        let p1 = log_page(&bin, &ws.path, "repo", Some(2), Some(0))
+        let p1 = log_page(&bin, &ws.path, "repo", Some(2), Some(0), None)
             .await
             .unwrap();
         assert_eq!(p1.unpushed_commits, 2);
@@ -1208,7 +1326,7 @@ mod tests {
         assert!(!p1.commits[1].is_head);
 
         // Second page of 2
-        let p2 = log_page(&bin, &ws.path, "repo", Some(2), Some(2))
+        let p2 = log_page(&bin, &ws.path, "repo", Some(2), Some(2), None)
             .await
             .unwrap();
         assert!(!p2.has_more);
@@ -1237,7 +1355,7 @@ mod tests {
         );
         // Remote HEAD symref is excluded.
         git(&repo, &["remote", "set-head", "origin", "published"]);
-        let p2_with_sym = log_page(&bin, &ws.path, "repo", Some(2), Some(2))
+        let p2_with_sym = log_page(&bin, &ws.path, "repo", Some(2), Some(2), None)
             .await
             .unwrap();
         assert!(!p2_with_sym.commits[0]
@@ -1616,7 +1734,7 @@ mod tests {
         // Ongoing merge conflict blocks reset & revert and sets operation_in_progress in log_page
         let merge_out = run_git(&bin, &repo, &["merge", "other"], QUERY_TIMEOUT).await;
         assert_ne!(merge_out.exit_code, 0);
-        let log_during_merge = log_page(&bin, &ws.path, "app", None, None).await.unwrap();
+        let log_during_merge = log_page(&bin, &ws.path, "app", None, None, None).await.unwrap();
         assert!(log_during_merge.operation_in_progress);
 
         let reset_err = reset_commit(

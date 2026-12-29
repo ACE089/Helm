@@ -1,0 +1,797 @@
+import {
+  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type KeyboardEvent, type ReactNode,
+} from "react";
+import { useApp } from "../app-store";
+import { bridge } from "../bridge";
+import type {
+  GitBranchInfo, GitCommitFileStat, GitCommitItem, RepoSummary, TreeFileDiff, WorkspaceGitSnapshot,
+} from "../bridge/types";
+import { relativeTime } from "../format";
+import { formatGitError, orderedSwitchRefs } from "../git/branch-actions";
+import { checkoutRef, defaultReviewBase, reviewBases, reviewFile, reviewingCheckout } from "../git/branch-review";
+import { filterDistinctRefs, resolveCommitDiffBase } from "../git/commit-history";
+import { formatDisplayPath } from "../git/path-format";
+import { msg, useUiLanguage } from "../locale";
+import { useReviewStore } from "../review/store";
+import { writeClipboardText } from "./clipboard";
+import { startColumnDrag } from "./column-drag";
+import { FileTypeBadge } from "./FileTypeBadge";
+import { GitCommitActions } from "./GitCommitActions";
+import {
+  AnchoredMenu, displayRef, MenuSearch, RefOptionList, useOptionKeys, useRefFilter, type RefOption,
+} from "./GitControls";
+import { GitDiffViewer } from "./GitDiffViewer";
+import {
+  IconAlertCircle, IconCheck, IconChevronDown, IconChevronRight, IconCloud, IconCopy,
+  IconFolder, IconGitBranch, IconGitCommit, IconGitGraph, IconSearch, IconX,
+} from "./Icons";
+import { isImeComposing } from "./ime";
+import { REVIEW_ESCAPE_OVERLAY_SELECTOR, shouldConsumeReviewEscape } from "./review-selection";
+import { gitStatusFileNameClass, gitStatusLabel, LineCounts } from "./ReviewVisuals";
+import { useBranchComparison, useBranchHistory } from "./use-branch-history";
+import "./branch-review.css";
+
+type Mode = "history" | "comparison";
+const DIFF_CACHE_LIMIT = 40;
+
+interface BranchReviewProps {
+  cwd: string;
+  tabId: string;
+  snapshot: WorkspaceGitSnapshot | null;
+  snapshotError: string | null;
+  revision: number;
+  aiBusy: boolean;
+  isWide: boolean;
+  initialRepoRelPath?: string | null;
+  initialRepoSeq?: number;
+  onOpenFullscreen?: () => void;
+  onJumpToFile: (path: string, line?: number, newTab?: boolean) => void;
+  onChanged: () => void;
+}
+
+interface Choice {
+  target?: string;
+  base?: string;
+  baseNote?: string;
+}
+
+function isPinnedCommitRef(value: string | null | undefined): value is string {
+  return Boolean(value && !value.startsWith("refs/") && value !== "HEAD");
+}
+
+function Picker({ label, value, title, icon, options, onSelect, search, className }: {
+  label: string; value: string; title?: string; icon: ReactNode; options: RefOption[];
+  onSelect: (key: string) => void; search?: string; className?: string;
+}) {
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const [query, setQuery] = useState("");
+  const matches = useRefFilter(options, query);
+  const close = () => { setAnchor(null); setQuery(""); };
+  const pick = (item: RefOption) => {
+    close();
+    onSelect(item.key);
+  };
+  const keys = useOptionKeys(matches, pick);
+  const tooltip = title ?? `${label} · ${value}`;
+  return (
+    <>
+      <button
+        type="button" aria-haspopup="menu" aria-expanded={!!anchor}
+        aria-label={`${label} · ${value}`} title={tooltip}
+        onClick={event => anchor ? close() : setAnchor(event.currentTarget)}
+        className={className ? `branch-picker ${className}` : "branch-picker"}
+      >
+        {icon}<span className="min-w-0 truncate">{value}</span><IconChevronDown size={11} className="shrink-0 opacity-65" />
+      </button>
+      {anchor && (
+        <AnchoredMenu anchor={anchor} width={336} onClose={close} ariaLabel={label}>
+          <MenuSearch value={query} onChange={setQuery} onKeyDown={keys.onKeyDown} placeholder={search} />
+          <RefOptionList options={matches} activeIndex={keys.activeIndex} onPick={pick} onHover={keys.setActiveIndex} />
+        </AnchoredMenu>
+      )}
+    </>
+  );
+}
+
+function refOptions(refs: string[], value: string | null, current: string): RefOption[] {
+  return refs.map(ref => ({
+    key: ref, label: displayRef(ref), tick: ref === value,
+    group: ref.startsWith("refs/remotes/") ? msg("远程分支") : msg("本地分支"),
+    trailing: ref === current ? msg("当前分支") : undefined,
+  }));
+}
+
+function RefIcon({ value }: { value: string | null }) {
+  if (value?.startsWith("refs/remotes/")) return <IconCloud size={13} className="shrink-0 text-muted" />;
+  if (isPinnedCommitRef(value)) return <IconGitCommit size={13} className="shrink-0 text-blue" />;
+  return <IconGitBranch size={13} className="shrink-0 text-muted" />;
+}
+
+function Notice({ children, error, retry, action }: {
+  children: ReactNode; error?: boolean; retry?: () => void;
+  action?: { label: string; onClick: () => void };
+}) {
+  return (
+    <div role={error ? "alert" : "status"} className="flex flex-wrap items-center justify-center gap-2 px-4 py-8 text-center text-ui-sm text-muted">
+      {error && <IconAlertCircle size={14} className="shrink-0 text-warn" />}
+      <span className="min-w-0 break-words">{children}</span>
+      {retry && <button type="button" className="text-blue hover:underline" onClick={retry}>{msg("重试")}</button>}
+      {action && (
+        <button type="button" className="text-blue hover:underline" onClick={action.onClick}>
+          {action.label}
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function GitBranchReview(props: BranchReviewProps) {
+  const { cwd, snapshot, snapshotError, revision, initialRepoRelPath, initialRepoSeq } = props;
+  const [path, setPath] = useState<string | undefined>(initialRepoRelPath ?? undefined);
+  const [choices, setChoices] = useState<Map<string, Choice>>(() => new Map());
+  const [mode, setMode] = useState<Mode>("history");
+  const [retry, setRetry] = useState(0);
+  const [branches, setBranches] = useState<{ rel: string; info?: GitBranchInfo; error?: string }>();
+  const lastAppliedRepoSeq = useRef(initialRepoSeq ?? 0);
+
+  useEffect(() => {
+    if (!initialRepoRelPath || !initialRepoSeq || initialRepoSeq === lastAppliedRepoSeq.current) return;
+    lastAppliedRepoSeq.current = initialRepoSeq;
+    setPath(initialRepoRelPath);
+  }, [initialRepoRelPath, initialRepoSeq]);
+
+  const repos = snapshot?.repos ?? [];
+  const repo = repos.find(item => item.relPath === path) ?? repos[0];
+  const rel = repo?.relPath;
+  useEffect(() => {
+    if (!rel) return;
+    let stopped = false;
+    void bridge.gitBranches(cwd, rel).then(
+      info => { if (!stopped) setBranches({ rel, info, error: info.error ?? undefined }); },
+      err => { if (!stopped) setBranches({ rel, error: formatGitError(err) }); },
+    );
+    return () => { stopped = true; };
+  }, [cwd, rel, revision, retry, repo?.branch, repo?.detached, repo?.upstream]);
+
+  if (!cwd) return <Notice>{msg("请先选择工作区文件夹")}</Notice>;
+  if (snapshotError && !repo) return <Notice error retry={props.onChanged}>{snapshotError}</Notice>;
+  if (!snapshot) return <Notice>{msg("正在扫描工作区仓库…")}</Notice>;
+  if (!repo) return <Notice>{msg("未找到 Git 仓库")}</Notice>;
+
+  const current = checkoutRef(repo);
+  const choice = choices.get(repo.relPath) ?? {};
+  const info = branches?.rel === repo.relPath ? branches.info : undefined;
+  const branchError = branches?.rel === repo.relPath ? branches.error : undefined;
+  const refs = info ? orderedSwitchRefs(info) : [];
+  if (!refs.includes(current)) refs.unshift(current);
+  // If an externally deleted branch was previously chosen, fall back smoothly to the current checkout.
+  const target = choice.target && (!info || refs.includes(choice.target)) ? choice.target : current;
+  const update = (value: Choice) => setChoices(prev => new Map(prev).set(repo.relPath, value));
+
+  const availableBases = info ? reviewBases(info, target) : [];
+  const defaultBase = info ? defaultReviewBase(info, target) : null;
+  const chosenBaseValid = choice.base && (isPinnedCommitRef(choice.base) || !info || availableBases.includes(choice.base));
+  const base = chosenBaseValid ? choice.base! : defaultBase;
+  const baseOptions = info ? refOptions(availableBases, base, current) : [];
+  const pinned = isPinnedCommitRef(base);
+  if (pinned) {
+    baseOptions.unshift({
+      key: base,
+      label: base.slice(0, 10),
+      tick: true,
+      group: msg("提交记录"),
+      trailing: choice.baseNote,
+    });
+  }
+
+  const selectBase = (next: string, note?: string) => {
+    update({
+      ...choice,
+      target: target === current ? undefined : target,
+      base: next,
+      baseNote: isPinnedCommitRef(next) ? note : undefined,
+    });
+    setMode("comparison");
+  };
+  const clearPinnedBase = () => {
+    update({
+      target: target === current ? undefined : target,
+      base: undefined,
+      baseNote: undefined,
+    });
+  };
+  const compare = mode === "comparison";
+  const baseTitle = pinned
+    ? choice.baseNote
+      ? `${msg("基线提交")} · ${base.slice(0, 10)} · ${choice.baseNote}`
+      : `${msg("基线提交")} · ${base.slice(0, 10)}`
+    : base
+      ? `${msg("基线分支")} · ${displayRef(base)}`
+      : msg("选择基线");
+
+  return (
+    <div className="branch-review">
+      <div className="branch-toolbar">
+        <div className="branch-sources">
+          {repos.length > 1 ? (
+            <Picker
+              label={msg("仓库")}
+              icon={<IconFolder size={13} className="shrink-0 text-muted" />}
+              value={repo.name}
+              className="branch-picker-repo"
+              options={repos.map(r => ({
+                key: r.relPath,
+                label: r.relPath === "." ? r.name : r.relPath,
+                tick: r.relPath === repo.relPath,
+                trailing: r.unpushedCommits > 0 ? `${r.branch} · ↑${r.unpushedCommits}` : r.branch,
+              }))}
+              search={msg("搜索仓库…")}
+              onSelect={setPath}
+            />
+          ) : (
+            <span className="branch-repo-name" title={repo.name}>
+              {repo.name}
+            </span>
+          )}
+          <Picker
+            label={msg("审查分支")}
+            value={displayRef(target)}
+            icon={<RefIcon value={target} />}
+            search={msg("搜索分支…")}
+            className="branch-picker-target"
+            options={refOptions(refs, target, current)}
+            onSelect={next => {
+              if (next !== target) update({ target: next === current ? undefined : next });
+            }}
+          />
+        </div>
+        <div className="branch-modes">
+          <div role="tablist" aria-label={msg("分支审查")} className="branch-tabs">
+            <button type="button" role="tab" aria-selected={!compare} onClick={() => setMode("history")}>
+              {msg("提交记录")}
+            </button>
+            <button type="button" role="tab" aria-selected={compare} onClick={() => setMode("comparison")}>
+              {msg("基线对比")}
+            </button>
+          </div>
+          {compare && (
+            <div className="branch-baseline">
+              <span className="branch-baseline-label">{msg("基线")}</span>
+              <Picker
+                label={msg("基线分支")}
+                title={baseTitle}
+                icon={<RefIcon value={base} />}
+                search={msg("搜索基线…")}
+                className={pinned ? "branch-picker-pinned" : undefined}
+                options={baseOptions}
+                value={base ? (pinned ? base.slice(0, 7) : displayRef(base)) : msg("选择基线")}
+                onSelect={next => selectBase(next, next === base ? choice.baseNote : undefined)}
+              />
+              {pinned && defaultBase && (
+                <button
+                  type="button"
+                  onClick={clearPinnedBase}
+                  title={msg("恢复默认基线")}
+                  aria-label={msg("恢复默认基线")}
+                  className="branch-icon-btn"
+                >
+                  <IconX size={11.5} />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+      {branchError ? (
+        <Notice error retry={() => setRetry(n => n + 1)}>{branchError}</Notice>
+      ) : !info ? (
+        <Notice>{msg("正在读取分支…")}</Notice>
+      ) : (
+        <BranchBody
+          key={JSON.stringify([repo.relPath, target])}
+          {...props}
+          repo={repo}
+          target={target}
+          base={base}
+          compare={compare}
+          onSwitchToHistory={() => setMode("history")}
+          selectBase={selectBase}
+        />
+      )}
+    </div>
+  );
+}
+
+function Filter({ value, onChange, placeholder }: {
+  value: string; onChange: (value: string) => void; placeholder: string;
+}) {
+  return (
+    <div className="branch-filter">
+      <IconSearch size={13} className="shrink-0 text-subtle" />
+      <input
+        type="text" spellCheck={false} autoCapitalize="off" autoCorrect="off"
+        placeholder={placeholder} aria-label={placeholder} value={value}
+        onChange={e => onChange(e.target.value)}
+        onKeyDown={e => {
+          if (e.key === "Escape" && !isImeComposing(e)) {
+            e.stopPropagation();
+            if (value) onChange("");
+            else e.currentTarget.blur();
+          }
+        }}
+      />
+      {value && (
+        <button type="button" aria-label={msg("清除搜索")} onClick={() => onChange("")} className="branch-filter-clear">
+          <IconX size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function CommitRow({ commit, target, expanded, select, children }: {
+  commit: GitCommitItem; target: string; expanded: boolean; select: () => void; children?: ReactNode;
+}) {
+  const lang = useUiLanguage();
+  const refs = filterDistinctRefs(commit.refs, displayRef(target), target === "HEAD")
+    .filter(r => r.kind !== "remote" || target !== `refs/remotes/${r.name}`);
+  const tag = refs.find(r => r.kind === "tag") ?? refs[0];
+  const timestamp = new Date(commit.authoredAtMs).toLocaleString(lang);
+  return (
+    <div className="branch-commit" data-expanded={expanded}>
+      <button
+        type="button" aria-expanded={expanded} className="branch-commit-row" data-row="commit"
+        onClick={select} title={`${commit.subject}\n${commit.authorName} · ${timestamp}\n${commit.hash}`}
+      >
+        <span className="branch-commit-dot" data-pushed={commit.pushed} />
+        <span className="min-w-0 flex-1">
+          <span className={`block text-ui font-medium leading-snug text-ink-strong ${expanded ? "break-words" : "truncate"}`}>
+            {commit.subject}
+          </span>
+          <span className="mt-1 flex min-w-0 items-center gap-2 text-ui-xs text-muted">
+            <span className="shrink-0 font-mono">{commit.shortHash}</span>
+            <span className="max-w-[84px] shrink-0 truncate">{commit.authorName}</span>
+            {commit.isHead && <span className="shrink-0 font-medium text-blue">HEAD</span>}
+            {!commit.pushed
+              ? <span className="shrink-0 text-ok">{msg("未推送")}</span>
+              : tag ? <span className="min-w-0 flex-1 truncate text-subtle" title={tag.name}>{tag.name}</span>
+                : commit.parents.length > 1 && <span className="shrink-0 text-subtle">{msg("合并")}</span>}
+            <time className="ml-auto shrink-0 tabular-nums text-subtle" title={timestamp}>
+              {relativeTime(commit.authoredAtMs, undefined, lang)}
+            </time>
+          </span>
+        </span>
+        <IconChevronRight size={12} className={`mt-1 shrink-0 text-subtle transition-transform ${expanded ? "rotate-90" : ""}`} />
+      </button>
+      {expanded && <div className="branch-commit-detail">{children}</div>}
+    </div>
+  );
+}
+
+function CommitInfo({ commit, onPin, children }: {
+  commit: GitCommitItem; onPin: () => void; children?: ReactNode;
+}) {
+  const { showToast } = useApp.getState();
+  const [expanded, setExpanded] = useState(false);
+  const copy = async () => {
+    try {
+      await writeClipboardText(commit.hash);
+      showToast(msg("已复制提交哈希"), "info");
+    } catch {
+      showToast(msg("复制哈希失败"), "error");
+    }
+  };
+  return (
+    <>
+      <div className="branch-actions">
+        <button
+          type="button"
+          title={msg("复制完整哈希 {hash}", { hash: commit.hash })}
+          aria-label={msg("复制完整哈希 {hash}", { hash: commit.hash })}
+          onClick={copy}
+        >
+          <IconCopy size={12} />
+          <span className="font-mono">{commit.shortHash}</span>
+        </button>
+        {commit.body && (
+          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+            {expanded ? msg("收起说明") : msg("查看说明")}
+          </button>
+        )}
+        <button type="button" onClick={onPin} title={msg("以此次提交为基线对比当前审查分支")}>
+          <IconGitGraph size={12} />
+          <span>{msg("设为基线")}</span>
+        </button>
+        {children}
+      </div>
+      {expanded && (
+        <p className="branch-commit-body">{commit.body}</p>
+      )}
+    </>
+  );
+}
+
+interface ReviewRange {
+  baseTree: string;
+  targetTree: string;
+  files: GitCommitFileStat[];
+  truncated: boolean;
+}
+
+function FileList({ range, files, selected, onSelect, progressKey, commitCount, rangeHint }: {
+  range: ReviewRange; files: GitCommitFileStat[]; selected?: string;
+  onSelect: (path: string) => void; progressKey: string;
+  commitCount?: number; rangeHint?: string;
+}) {
+  const read = useReviewStore(s => s.readProgressBySession[progressKey]);
+  const { markFileRead } = useReviewStore.getState();
+  const readCount = range.files.filter(file => read?.[file.path]?.fileRead).length;
+  const totals = range.files.reduce((sum, file) => ({
+    additions: sum.additions + (file.additions ?? 0), deletions: sum.deletions + (file.deletions ?? 0),
+  }), { additions: 0, deletions: 0 });
+  if (!range.files.length) return <Notice>{msg("该提交没有文件改动")}</Notice>;
+  return (
+    <div className="branch-files">
+      <div className="branch-files-summary" title={rangeHint}>
+        {commitCount !== undefined && (
+          <>
+            <span className="tabular-nums">{msg("{count} 次提交", { count: commitCount })}</span>
+            <span aria-hidden="true" className="text-subtle">·</span>
+          </>
+        )}
+        <span className="tabular-nums">{msg("{count} 个文件", { count: range.files.length })}</span>
+        <LineCounts {...totals} />
+        {readCount > 0 && (
+          <span className="ml-auto tabular-nums text-subtle">
+            {msg("已读 {read}/{total}", { read: readCount, total: range.files.length })}
+          </span>
+        )}
+      </div>
+      {range.truncated && (
+        <div className="px-2 pb-1 text-ui-xs text-warn">
+          {msg("文件过多，仅显示前 {count} 个", { count: range.files.length })}
+        </div>
+      )}
+      {!files.length && <Notice>{msg("没有匹配的文件")}</Notice>}
+      {files.map(stat => {
+        const { fileName, compactDir } = formatDisplayPath(stat.path);
+        const isRead = read?.[stat.path]?.fileRead ?? false;
+        const label = stat.oldPath ? `${stat.oldPath} → ${stat.path}` : stat.path;
+        return (
+          <div key={stat.path} className="branch-file" data-selected={selected === stat.path} data-read={isRead}>
+            <button
+              type="button" data-row="file" className="branch-file-main"
+              aria-current={selected === stat.path ? "true" : undefined}
+              title={`${gitStatusLabel(stat.status)} · ${label}`}
+              onClick={() => onSelect(stat.path)}
+            >
+              <FileTypeBadge fileName={stat.path} />
+              <span className="min-w-0 flex-1">
+                <span className={`block truncate text-ui-sm font-medium ${gitStatusFileNameClass(stat.status)}`}>
+                  {fileName}
+                </span>
+                {(compactDir || stat.oldPath) && (
+                  <span className="block truncate text-ui-xs text-subtle">
+                    {stat.oldPath ? label : compactDir}
+                  </span>
+                )}
+              </span>
+              <LineCounts additions={stat.additions} deletions={stat.deletions} />
+            </button>
+            <button
+              type="button" aria-pressed={isRead} className="branch-read"
+              title={isRead ? msg("标为未读") : msg("标为已读")}
+              aria-label={isRead ? msg("标为未读") : msg("标为已读")}
+              onClick={() => markFileRead({ sessionKey: progressKey, workspaceRelPath: stat.path, read: !isRead })}
+            >
+              <IconCheck size={13} />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function BranchBody({
+  cwd, tabId, repo, target, base, compare, selectBase, onSwitchToHistory, isWide, revision,
+  aiBusy, onOpenFullscreen, onJumpToFile, onChanged,
+}: BranchReviewProps & {
+  repo: RepoSummary; target: string; base: string | null; compare: boolean;
+  onSwitchToHistory: () => void;
+  selectBase: (value: string, note?: string) => void;
+}) {
+  const history = useBranchHistory(cwd, repo.relPath, target, revision, !compare);
+  const comparison = useBranchComparison(cwd, repo.relPath, target, base, revision, compare);
+  const { log, commit, detail } = history;
+  const [collapsed, setCollapsed] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [opened, setOpened] = useState<{ range: string; path: string } | null>(null);
+  const [dragWidth, setDragWidth] = useState<number>();
+  const width = useApp(s => s.workspace.reviewListWidth);
+  const { setReviewListWidth } = useApp.getState();
+  const root = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const listScrollTop = useRef(0);
+  const drag = useRef<(() => void) | null>(null);
+  const diffCache = useRef<Map<string, Promise<TreeFileDiff>>>(new Map());
+  useEffect(() => () => drag.current?.(), []);
+
+  const loadTreeDiff = useCallback((baseTree: string, targetTree: string, filePath: string, oldPath: string | null) => {
+    const key = JSON.stringify([cwd, repo.relPath, baseTree, targetTree, filePath, oldPath ?? null]);
+    const cache = diffCache.current;
+    const hit = cache.get(key);
+    if (hit) {
+      // Refresh LRU recency.
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+    const pending = bridge.reviewTreeFileDiff(cwd, repo.relPath, baseTree, targetTree, filePath, oldPath)
+      .catch(err => {
+        if (cache.get(key) === pending) cache.delete(key);
+        throw err;
+      });
+    cache.set(key, pending);
+    if (cache.size > DIFF_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    return pending;
+  }, [cwd, repo.relPath]);
+
+  const selectedRange = useMemo<ReviewRange | undefined>(() =>
+    !collapsed && commit && detail ? {
+      baseTree: resolveCommitDiffBase(commit), targetTree: commit.hash,
+      files: detail.files, truncated: detail.truncated,
+    } : undefined, [collapsed, commit, detail]);
+  const range = compare ? comparison.data : selectedRange;
+  const rangeKey = JSON.stringify([range?.baseTree, range?.targetTree]);
+  const progressKey = JSON.stringify(["branch", cwd, repo.relPath, rangeKey]);
+  const query = compare ? filter.trim().toLowerCase() : "";
+  const files = useMemo(() => {
+    if (!range) return [];
+    if (!query) return range.files;
+    return range.files.filter(f => f.path.toLowerCase().includes(query) || f.oldPath?.toLowerCase().includes(query));
+  }, [range, query]);
+  const explicitIndex = opened?.range === rangeKey ? files.findIndex(f => f.path === opened.path) : -1;
+  const index = explicitIndex >= 0 ? explicitIndex : isWide && files.length ? 0 : -1;
+  const active = files[index];
+  const singleDiff = !isWide && Boolean(active);
+
+  const activeRead = useReviewStore(s =>
+    active ? Boolean(s.readProgressBySession[progressKey]?.[active.path]?.fileRead) : false,
+  );
+  const { markFileRead } = useReviewStore.getState();
+
+  // Gently prefetch adjacent immutable tree diffs so stepping prev/next feels instantaneous.
+  useEffect(() => {
+    if (!range || index < 0) return;
+    const neighbors = [files[index + 1], files[index - 1]].filter((f): f is GitCommitFileStat => Boolean(f));
+    if (!neighbors.length) return;
+    const timer = window.setTimeout(() => {
+      for (const file of neighbors) {
+        void loadTreeDiff(range.baseTree, range.targetTree, file.path, file.oldPath).catch(() => {});
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [range, files, index, loadTreeDiff]);
+
+  const selectFile = (filePath: string) => {
+    if (!singleDiff && list.current) {
+      listScrollTop.current = list.current.scrollTop;
+    }
+    setOpened({ range: rangeKey, path: filePath });
+  };
+  const back = () => setOpened(null);
+
+  const previousSingle = useRef(false);
+  useLayoutEffect(() => {
+    if (!singleDiff && previousSingle.current && list.current) {
+      list.current.scrollTop = listScrollTop.current;
+      const selected = list.current.querySelector<HTMLElement>('[data-row="file"][aria-current="true"]');
+      selected?.focus({ preventScroll: true });
+      selected?.scrollIntoView({ block: "nearest" });
+    }
+    previousSingle.current = singleDiff;
+  }, [singleDiff]);
+
+  useEffect(() => {
+    if (!singleDiff) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (!shouldConsumeReviewEscape(e, root.current, { overlaySelector: REVIEW_ESCAPE_OVERLAY_SELECTOR })) return;
+      e.preventDefault();
+      back();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [singleDiff]);
+
+  const selectCommit = (item: GitCommitItem) => {
+    const closing = commit === item && !collapsed;
+    history.setSelected(item.hash);
+    setCollapsed(closing);
+    back();
+  };
+
+  const moveRow = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const row = (event.target as HTMLElement).closest<HTMLElement>("[data-row]");
+    if (!row) return;
+    const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(`[data-row="${row.dataset.row}"]`));
+    const next = rows[rows.indexOf(row) + (event.key === "ArrowDown" ? 1 : -1)];
+    event.preventDefault();
+    if (!next) return;
+    if (row.dataset.row === "commit" || isWide) next.click();
+    next.focus({ preventScroll: true });
+    next.scrollIntoView({ block: "nearest" });
+  };
+
+  const comparisonRangeHint = compare && comparison.data
+    ? `${comparison.data.baseTree.slice(0, 9)} → ${comparison.data.targetTree.slice(0, 9)}`
+    : undefined;
+  const fileList = range && (
+    <FileList
+      range={range}
+      files={files}
+      selected={active?.path}
+      onSelect={selectFile}
+      progressKey={progressKey}
+      commitCount={compare ? comparison.data?.commitCount : undefined}
+      rangeHint={comparisonRangeHint}
+    />
+  );
+  const canMutate = log && reviewingCheckout(repo, target, log) && !history.loading && !history.error;
+  const showSplit = isWide && Boolean(range?.files.length || (!compare && !collapsed && commit && !history.detailError));
+  const handleNavigation = (next: number) => {
+    if (!files[next]) return;
+    selectFile(files[next].path);
+    if (isWide) list.current?.querySelectorAll<HTMLElement>('[data-row="file"]')[next]?.scrollIntoView({ block: "nearest" });
+  };
+
+  return (
+    <div ref={root} className="branch-body">
+      <div
+        className={singleDiff ? "hidden" : `branch-sidebar ${showSplit ? "branch-split" : "flex-1"}`}
+        style={showSplit ? { width: dragWidth ?? width, maxWidth: "calc(100% - 360px)" } : undefined}
+      >
+        {showSplit && (
+          <div
+            role="separator" aria-orientation="vertical" aria-label={msg("调整文件列表宽度")}
+            className="branch-divider"
+            onDoubleClick={() => setReviewListWidth(300)}
+            onMouseDown={event => {
+              if (!root.current) return;
+              const max = Math.min(640, root.current.clientWidth - 360);
+              drag.current = startColumnDrag(event, {
+                startWidth: event.currentTarget.parentElement!.clientWidth, direction: 1, min: 250, max,
+                onChange: next => setDragWidth(next),
+                onEnd: (next, _, moved) => { setDragWidth(undefined); if (moved) setReviewListWidth(next); },
+              });
+            }}
+          />
+        )}
+        <div className="branch-filter-row">
+          {compare ? (
+            <Filter value={filter} onChange={setFilter} placeholder={msg("过滤文件")} />
+          ) : (
+            <>
+              <Filter
+                value={history.query}
+                onChange={value => {
+                  history.setQuery(value);
+                  setCollapsed(false);
+                }}
+                placeholder={msg("筛选提交信息、哈希或作者…")}
+              />
+              {!!log?.unpushedCommits && (
+                <button
+                  type="button" aria-pressed={history.scope === "unpushed"} className="branch-unpushed"
+                  onClick={() => {
+                    history.setScope(history.scope === "all" ? "unpushed" : "all");
+                    setCollapsed(false);
+                  }}
+                >
+                  <span>{msg("未推送")}</span>
+                  <span className="font-mono tabular-nums">{log.unpushedCommits}</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+        <div ref={list} onKeyDown={moveRow} className="branch-scroll">
+          {compare ? (
+            !repo.hasHead ? <Notice>{msg("当前分支还没有提交记录")}</Notice>
+              : !base ? (
+                <Notice action={{ label: msg("前往提交记录"), onClick: onSwitchToHistory }}>
+                  {msg("没有其他分支，可在提交记录中选择一次提交设为基线")}
+                </Notice>
+              )
+              : comparison.error ? <Notice error retry={comparison.reload}>{comparison.error}</Notice>
+              : !comparison.data ? <Notice>{msg("正在对比分支…")}</Notice>
+              : !comparison.data.files.length ? (
+                <Notice>
+                  {comparison.data.commitCount > 0
+                    ? msg("{count} 次提交，相对基线没有净文件改动", { count: comparison.data.commitCount })
+                    : msg("所选分支相对基线没有文件改动")}
+                </Notice>
+              )
+              : fileList
+          ) : (
+            <>
+              {history.error && <Notice error retry={log ? history.loadMore : history.reload}>{history.error}</Notice>}
+              {!log && !history.error && <Notice>{msg("正在读取提交历史…")}</Notice>}
+              {log && !history.commits.length && (
+                <Notice>
+                  {log.commits.length ? msg("没有匹配的提交记录") : msg("当前分支还没有提交记录")}
+                </Notice>
+              )}
+              {log && history.commits.map(item => (
+                <CommitRow
+                  key={item.hash} commit={item} target={target}
+                  expanded={!collapsed && commit === item}
+                  select={() => selectCommit(item)}
+                >
+                  {commit === item && !collapsed && (
+                    <>
+                      <CommitInfo commit={item} onPin={() => selectBase(item.hash, item.subject)}>
+                        {canMutate && detail && (
+                          <GitCommitActions
+                            cwd={cwd} repo={repo} aiBusy={aiBusy} log={log}
+                            selectedCommit={item} selectedDetail={detail} onChanged={onChanged}
+                          />
+                        )}
+                      </CommitInfo>
+                      {history.detailError ? <Notice error retry={history.retryDetail}>{history.detailError}</Notice>
+                        : !detail ? <Notice>{msg("正在读取提交详情…")}</Notice> : fileList}
+                    </>
+                  )}
+                </CommitRow>
+              ))}
+              {history.canLoadMore && !history.error && (
+                <button
+                  type="button"
+                  className="branch-load-more"
+                  disabled={history.more}
+                  onClick={() => void history.loadMore()}
+                >
+                  {history.more ? msg("正在读取提交历史…") : msg("加载更多提交")}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+      {active && range ? (
+        <GitDiffViewer
+          cwd={cwd} repo={repo} tabId={tabId} file={reviewFile(repo.relPath, active)} isWide={isWide}
+          showBackButton={!isWide} onBack={back}
+          onJumpToFile={target === checkoutRef(repo)
+            ? (line, newTab) => onJumpToFile(reviewFile(repo.relPath, active).workspaceRelPath, line, newTab)
+            : undefined}
+          onOpenFullscreen={onOpenFullscreen}
+          onAfterMutate={onChanged}
+          hideRepoBadge
+          fileNavigation={{ index, count: files.length, onSelect: handleNavigation }}
+          readToggle={{
+            read: activeRead,
+            onToggle: () => markFileRead({ sessionKey: progressKey, workspaceRelPath: active.path, read: !activeRead }),
+          }}
+          readOnlySnapshot
+          loadDiffKey={JSON.stringify([rangeKey, active.path, active.oldPath])}
+          loadDiff={() => loadTreeDiff(range.baseTree, range.targetTree, active.path, active.oldPath)}
+          fallbackContextSource={active.status === "added" ? null
+            : { kind: "tree", baseTree: range.baseTree, oldPath: active.oldPath }}
+        />
+      ) : showSplit ? (
+        <div className="flex min-h-0 min-w-0 flex-1 items-center justify-center bg-canvas px-4 text-ui-sm text-muted">
+          {!compare && !detail && !history.detailError
+            ? msg("正在读取提交详情…")
+            : msg("选择文件查看 Diff")}
+        </div>
+      ) : null}
+    </div>
+  );
+}

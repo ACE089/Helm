@@ -1,4 +1,5 @@
 {
+  "最近打开": ["Recently opened","最近開いたファイル","최근에 연 파일"],
   "调整文件树宽度": ["Resize file tree","ファイルツリーの幅を調整","파일 트리 너비 조정"],
   "按名称升序（A-Z），点击切换降序": ["Sorted by name ascending (A-Z). Click to sort descending","名前昇順（A-Z）。クリックで降順に切替","이름 오름차순(A-Z). 클릭하여 내림차순으로 전환"],
   "按名称降序（Z-A），点击切换升序": ["Sorted by name descending (Z-A). Click to sort ascending","名前降順（Z-A）。クリックで昇順に切替","이름 내림차순(Z-A). 클릭하여 오름차순으로 전환"],

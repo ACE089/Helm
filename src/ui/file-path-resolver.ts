@@ -498,6 +498,15 @@ function splitDirectCandidates(rawPath: string, cwd: string): {
   return { exactInWorkspace, fallbackRel };
 }
 
+// Attachments identify an exact file. A renamed or deleted attachment must
+// never fall through to a similarly named workspace file.
+export function attachmentFilePath(path: string, cwd: string): string | null {
+  const raw = normalizeSlashes(path);
+  if (isVirtualDependencyPath(raw)) return raw;
+  return splitDirectCandidates(raw, cwd).exactInWorkspace[0] ??
+    (isExplicitExternalInput(raw) ? toExternalFilePath(raw) : null);
+}
+
 function buildDirectCandidates(rawPath: string, cwd: string): string[] {
   const { exactInWorkspace, fallbackRel } = splitDirectCandidates(rawPath, cwd);
   return [...exactInWorkspace, ...fallbackRel];

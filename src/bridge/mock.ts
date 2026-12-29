@@ -1140,6 +1140,7 @@ function mockSearchWorkspaceText(
         path: file.path,
         name,
         line: i + 1,
+        column: hitIdx + 1,
         lineText,
         matchStart,
         matchEnd,
@@ -1354,6 +1355,27 @@ function mockCommitsRetainedByReset(commits: MockGitCommit[], target: string): S
   return retained;
 }
 
+function mockBranchHistory(repo: MockGitRepo, ref: string): MockGitCommit[] {
+  if (ref === "HEAD" || ref === `refs/heads/${repo.branch}`) return repo.commits;
+  const tip = repo.commits.find(c => c.hash === ref || c.refs.some(r =>
+    r.kind !== "tag" && `refs/${r.kind === "local" ? "heads" : "remotes"}/${r.name}` === ref,
+  ));
+  if (!tip) {
+    if (repo.localBranches.some(b => ref === `refs/heads/${b}`)) return repo.commits;
+    throw { code: "not_found", message: "无法解析提交标识" };
+  }
+  const reachable = mockCommitsRetainedByReset(repo.commits, tip.hash);
+  return repo.commits.filter(c => reachable.has(c.hash));
+}
+
+function markMockPushed(repo: MockGitRepo, ref: string) {
+  for (const c of repo.commits) {
+    c.pushed = true;
+    c.refs = c.refs.filter(r => r.kind !== "remote" || r.name !== ref);
+  }
+  repo.commits[0]?.refs.push({ name: ref, kind: "remote" });
+}
+
 function makeMockHash(seed: string): string {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i += 1) {
@@ -1467,7 +1489,7 @@ function createInitialMockRepos(): MockGitRepo[] {
           authorName: "Sam",
           authoredAtMs: now - 1 * day,
           parents: [ocHash4, ocHash4b],
-          refs: [{ name: "origin/feat/order-validation", kind: "remote" }],
+          refs: [{ name: "origin/feat/order-validation", kind: "remote" }, { name: "origin/feature/reports", kind: "remote" }],
           pushed: true,
           files: [
             { path: "order-service/src/order/routing.ts", oldPath: null, status: "modified", additions: 27, deletions: 11 },
@@ -1482,7 +1504,7 @@ function createInitialMockRepos(): MockGitRepo[] {
           authorName: "Jordan",
           authoredAtMs: now - 3 * day,
           parents: [ocHash5],
-          refs: [{ name: "v1.4.0", kind: "tag" }],
+          refs: [{ name: "v1.4.0", kind: "tag" }, { name: "origin/dev", kind: "remote" }],
           pushed: true,
           files: [
             { path: "order-service/src/ledger/client.ts", oldPath: null, status: "modified", additions: 31, deletions: 5 },
@@ -1496,7 +1518,7 @@ function createInitialMockRepos(): MockGitRepo[] {
           authorName: "Taylor",
           authoredAtMs: now - 12 * day,
           parents: [],
-          refs: [{ name: "origin/main", kind: "remote" }],
+          refs: [{ name: "origin/main", kind: "remote" }, { name: "main", kind: "local" }],
           pushed: true,
           files: [
             { path: "package.json", oldPath: null, status: "added", additions: 48, deletions: 0 },
@@ -1677,7 +1699,7 @@ function createInitialMockRepos(): MockGitRepo[] {
           authorName: "Jordan",
           authoredAtMs: now - 4 * day,
           parents: [pgHash3],
-          refs: [{ name: "v0.9.2", kind: "tag" }],
+          refs: [{ name: "v0.9.2", kind: "tag" }, { name: "origin/dev", kind: "remote" }],
           pushed: true,
           files: [
             { path: "gateway-adapter/config/application-prod.yml", oldPath: null, status: "modified", additions: 12, deletions: 2 },
@@ -4560,7 +4582,17 @@ export function createMockBridge(scenario: string): Bridge {
     inspectFile: async (path) => inferFileMeta(path),
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),
     listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
-    searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
+    cancelFileSearch: async () => {},
+    searchWorkspaceFiles: async (_cwd, query, showHidden, _exact, options) => {
+      const files = mockSearchWorkspaceFiles(query, showHidden);
+      if (!options) return files;
+      const priority = [...options.recent, ...options.changed];
+      const rank = (path: string) => {
+        const index = priority.indexOf(path);
+        return index < 0 ? priority.length : index;
+      };
+      return files.sort((a, b) => rank(a.path) - rank(b.path));
+    },
     searchWorkspaceText: async (cwd, query, opts) =>
       mockSearchWorkspaceText(
         (path, fallback) => mockFileOverrides.get(mockFileKey(cwd, path))?.content ?? fallback,
@@ -5130,9 +5162,9 @@ ${">>>>>>> incoming"}
         };
       }
       const pushed = repo.commits.filter((c) => !c.pushed).length || repo.ahead;
-      for (const c of repo.commits) c.pushed = true;
-      repo.ahead = 0;
       if (!repo.upstream) repo.upstream = `origin/${repo.branch}`;
+      markMockPushed(repo, repo.upstream);
+      repo.ahead = 0;
       return {
         ok: true,
         output: pushed > 0 ? `To ${repo.upstream}\n   ${repo.branch} -> ${repo.branch}` : "Everything up-to-date",
@@ -5308,7 +5340,7 @@ ${">>>>>>> incoming"}
       if (!repo.remoteBranches.includes(ref)) repo.remoteBranches.push(ref);
       if (target.track) repo.upstream = ref;
       const pushed = repo.commits.filter((c) => !c.pushed).length || repo.ahead;
-      for (const c of repo.commits) c.pushed = true;
+      markMockPushed(repo, ref);
       repo.ahead = 0;
       repo.behind = 0;
       return {
@@ -5321,21 +5353,24 @@ ${">>>>>>> incoming"}
       repoRelPath: string,
       limit = 50,
       skip = 0,
+      targetRef = "HEAD",
     ): Promise<GitCommitLogPage> => {
       const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
       const repo = repos.find((r) => r.relPath === repoRelPath);
       if (!repo) throw { code: "bad_request", message: "无法读取提交历史" };
       const safeSkip = Math.max(0, skip);
       const safeLimit = Math.max(1, limit);
-      const slice = repo.commits.slice(safeSkip, safeSkip + safeLimit);
+      const history = mockBranchHistory(repo, targetRef);
+      const slice = history.slice(safeSkip, safeSkip + safeLimit);
       const head = repo.commits[0]?.hash ?? null;
       return {
+        tip: history[0]?.hash ?? null,
         head,
         branch: repo.branch,
         detached: repo.detached,
         upstream: repo.upstream,
-        unpushedCommits: repo.commits.filter((c) => !c.pushed).length,
-        commits: slice.map((c, idx) => ({
+        unpushedCommits: history.filter((c) => !c.pushed).length,
+        commits: slice.map((c) => ({
           hash: c.hash,
           shortHash: c.shortHash,
           subject: c.subject,
@@ -5345,11 +5380,40 @@ ${">>>>>>> incoming"}
           parents: [...c.parents],
           refs: c.refs.map((r) => ({ ...r })),
           pushed: c.pushed,
-          isHead: safeSkip === 0 && idx === 0,
+          isHead: c.hash === head,
         })),
-        hasMore: safeSkip + slice.length < repo.commits.length,
+        hasMore: safeSkip + slice.length < history.length,
         hasUncommittedChanges: repo.entries.length > 0,
         operationInProgress: Boolean(repo.mergeHead),
+      };
+    },
+    gitCompareBranch: async (cwd, repoRelPath, baseRef, targetRef) => {
+      const repo = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace").find(r => r.relPath === repoRelPath);
+      if (!repo) throw { code: "not_found", message: "无法读取提交历史" };
+      const base = new Set(mockBranchHistory(repo, baseRef).map(c => c.hash));
+      const target = mockBranchHistory(repo, targetRef);
+      const fork = target.find(c => base.has(c.hash));
+      if (!fork || !target[0]) throw { code: "bad_request", message: "所选分支与基线没有共同祖先" };
+      const commits = target.filter(c => !base.has(c.hash));
+      const files = new Map<string, TreeDiffFile>();
+      for (const c of commits.reverse()) {
+        for (const file of c.files) {
+          const previous = files.get(file.oldPath ?? file.path);
+          if (file.oldPath) files.delete(file.oldPath);
+          if (file.status === "deleted" && previous?.status === "added") {
+            files.delete(file.path);
+            continue;
+          }
+          files.set(file.path, {
+            ...file, isBinary: false,
+            status: file.status === "copied" || previous?.status === "added" ? "added" : file.status,
+          });
+        }
+      }
+      return {
+        repoRelPath, baseTree: fork.hash, targetTree: target[0].hash, commitCount: commits.length,
+        files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path)),
+        truncated: false,
       };
     },
     gitCommitDetail: async (
@@ -5580,15 +5644,16 @@ ${">>>>>>> incoming"}
         const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
         const repo = repos.find((r) => r.relPath === repoRelPath);
         const commit = repo?.commits.find((c) => c.hash === target);
-        if (commit) {
-          const stat = commit.files.find((f) => f.path === filePath);
+        if (commit && repo) {
+          const stat = mockBranchHistory(repo, target)
+            .flatMap(c => c.files).find(f => f.path === filePath);
           const addCount = Math.max(1, Math.min(stat?.additions ?? 2, 6));
           const delCount = Math.min(stat?.deletions ?? 0, 4);
           const before =
             stat?.status === "added"
               ? null
               : [
-                  `// ${oldPath ?? filePath} (${commit.parents[0]?.slice(0, 7) ?? "root"})`,
+                  `// ${oldPath ?? filePath} (${baseTree.slice(0, 7)})`,
                   ...Array.from({ length: delCount }, (_, i) => `const previousLine${i + 1} = ${i};`),
                   `export const ready = true;`,
                 ].join("\n");

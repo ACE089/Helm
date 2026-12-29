@@ -3,9 +3,11 @@ import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
   ExternalDependencyEntry,
+  QuickOpenContext,
   WorkspaceFileEntry,
   WorkspaceTextMatch,
 } from "../bridge/types";
+import { extractSessionFilePaths, isExternalFilePath, isVirtualDependencyPath } from "./file-path-resolver";
 import { useImeGuard } from "./ime";
 import { IconSearch, IconX } from "./Icons";
 import { FileTypeBadge } from "./FileTypeBadge";
@@ -24,6 +26,7 @@ export type PickerProps = {
 export interface ParsedQuickOpenQuery {
   query: string;
   line?: number;
+  column?: number;
   endLine?: number;
 }
 
@@ -38,15 +41,17 @@ const TEXT_SEARCH_DEBOUNCE_MS = 180;
 export function parseQuickOpenQuery(raw: string): ParsedQuickOpenQuery {
   const trimmed = raw.trim();
   if (!trimmed) return { query: "" };
-  const lineSuffix = trimmed.match(/^(.*?):(\d+)(?:(?::\d+)|(?:-(\d+)))?$/);
+  const lineSuffix = trimmed.match(/^(.*?):(\d+)(?:(?::(\d+))|(?:-(\d+)))?$/);
   if (lineSuffix && lineSuffix[1].trim().length > 0) {
     const line = Number.parseInt(lineSuffix[2], 10);
-    const endLine = lineSuffix[3] ? Number.parseInt(lineSuffix[3], 10) : undefined;
-    if (Number.isFinite(line) && line > 0) {
+    const column = Number(lineSuffix[3]);
+    const endLine = lineSuffix[4] ? Number.parseInt(lineSuffix[4], 10) : undefined;
+    if (Number.isSafeInteger(line) && line > 0) {
       return {
         query: lineSuffix[1].trim(),
         line,
-        endLine: endLine && endLine >= line ? endLine : undefined,
+        ...(Number.isSafeInteger(column) && column > 0 ? { column } : {}),
+        endLine: endLine && Number.isSafeInteger(endLine) && endLine >= line ? endLine : undefined,
       };
     }
   }
@@ -68,6 +73,90 @@ export function formatExternalEntryFooter(entry: ExternalDependencyEntry): strin
   return `${entry.origin} · ${entry.displayPath}`;
 }
 
+const AI_EDIT_TOOL_NAMES = new Set([
+  "write",
+  "edit",
+  "multiedit",
+  "notebookedit",
+  "write_file",
+  "edit_file",
+  "write_to_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "str_replace_editor",
+  "apply_patch",
+  "patch_file",
+  "create_file",
+]);
+
+export function quickOpenKey(item: QuickOpenItem): string {
+  return item.kind === "text"
+    ? JSON.stringify(["text", item.match.path, item.match.line, item.match.column ?? item.match.matchStart])
+    : item.kind + ":" + item.entry.path;
+}
+
+export function selectedQuickOpenIndex(items: QuickOpenItem[], key: string | null): number {
+  return key ? Math.max(0, items.findIndex((item) => quickOpenKey(item) === key)) : 0;
+}
+
+export function quickOpenContext(tabId: string, cwd: string): QuickOpenContext {
+  const { fileNavHistories, rightPanels, tabs } = useApp.getState();
+  const history = fileNavHistories[tabId];
+  const rightPanel = rightPanels[tabId];
+  const filePanels = (rightPanel?.tabs ?? [])
+    .filter((t) => t.kind === "files")
+    .sort((a, b) => (a.id === rightPanel?.activeId ? -1 : b.id === rightPanel?.activeId ? 1 : 0));
+  const recent = [...new Set([
+    ...filePanels.map((p) => p.fileRevealRequest?.path),
+    ...(history?.entries.slice(0, history.index + 1).reverse().map((e) => e.path) ?? []),
+    ...(history?.entries.slice(history.index + 1).map((e) => e.path) ?? []),
+    ...filePanels.flatMap((p) => p.fileTabs?.map((e) => e.path).reverse() ?? []),
+  ].filter((p): p is string => !!p && !isExternalFilePath(p) && !isVirtualDependencyPath(p)))];
+  const edits: string[] = [];
+  for (const item of (tabs[tabId]?.chat.items ?? []).slice(-100).reverse()) {
+    if (item.kind !== "assistant") continue;
+    for (const block of [...item.blocks].reverse()) {
+      if (block.kind !== "tool" || block.status === "error") continue;
+      const input = block.input;
+      if (Array.isArray(input.fileChanges)) {
+        for (const change of input.fileChanges) {
+          if (typeof change?.path === "string") edits.push(change.kind?.move_path || change.kind?.movePath || change.path);
+        }
+      } else if (AI_EDIT_TOOL_NAMES.has(block.name.toLowerCase())) {
+        const path = input.file_path ?? input.path ?? input.target_file ?? input.TargetFile ?? input.notebook_path;
+        if (typeof path === "string") edits.push(path);
+      }
+    }
+  }
+  return { recent, changed: extractSessionFilePaths([], cwd, edits).slice(0, 100) };
+}
+
+export function startPickerSearch<T>(
+  delay: number,
+  search: (requestId: string) => Promise<T>,
+  onResult: (value: T) => void,
+  onError: (error: unknown) => void,
+): () => void {
+  let active = true;
+  let pending: string | undefined;
+  const timer = setTimeout(async () => {
+    pending = crypto.randomUUID();
+    try {
+      const result = await search(pending);
+      if (active) onResult(result);
+    } catch (error) {
+      if (active) onError(error);
+    } finally {
+      pending = undefined;
+    }
+  }, delay);
+  return () => {
+    active = false;
+    clearTimeout(timer);
+    if (pending) void bridge.cancelFileSearch?.(pending).catch(() => {});
+  };
+}
+
 export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerProps) {
   const [mode, setMode] = useState<FilePickerMode>("files");
   const [includeExternal, setIncludeExternal] = useState(true);
@@ -84,13 +173,11 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
   const [externalLoading, setExternalLoading] = useState(false);
   const [textLoading, setTextLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelected] = useState<string | null>(null);
+  const context = useMemo(() => quickOpenContext(tabId, cwd), [tabId, cwd]);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const workspaceSeqRef = useRef(0);
-  const externalSeqRef = useRef(0);
-  const textSeqRef = useRef(0);
   const imeGuard = useImeGuard();
   const [composing, setComposing] = useState(false);
 
@@ -105,6 +192,12 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
     if (mode === "text") {
       return textResults.map((match) => ({ kind: "text", match }));
     }
+    if (!fileSearchTerm) {
+      return context.recent.map((path) => ({
+        kind: "workspace",
+        entry: { name: path.split("/").at(-1)!, path, isDir: false, isHidden: /(^|\/)\./.test(path), size: null },
+      }));
+    }
     const merged: QuickOpenItem[] = workspaceResults.map((entry) => ({ kind: "workspace", entry }));
     if (includeExternal) {
       for (const entry of externalResults) {
@@ -112,126 +205,79 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
       }
     }
     return merged;
-  }, [choices, externalResults, includeExternal, mode, textResults, workspaceResults]);
+  }, [choices, context, externalResults, fileSearchTerm, includeExternal, mode, textResults, workspaceResults]);
 
-  const clampedSelected = items.length === 0 ? 0 : Math.min(selected, items.length - 1);
+  const clampedSelected = selectedQuickOpenIndex(items, selected);
   const activeItem = items[clampedSelected];
 
   useEffect(() => {
     (inputRef.current ?? listRef.current)?.focus();
   }, []);
 
-  // Workspace file search
   useEffect(() => {
     if (choices || mode !== "files") return;
-    const seq = ++workspaceSeqRef.current;
     setWorkspaceResults([]);
-    setSelected(0);
+    setSelected(null);
     setError(null);
-    if (!fileSearchTerm) {
+    const search = bridge?.searchWorkspaceFiles;
+    if (!fileSearchTerm || composing || !search) {
       setWorkspaceLoading(false);
       return;
     }
-    if (composing) return;
-
-    const searchFiles = bridge?.searchWorkspaceFiles;
-    if (typeof searchFiles !== "function") {
-      setWorkspaceLoading(false);
-      return;
-    }
-
     setWorkspaceLoading(true);
-    const timer = setTimeout(() => {
-      searchFiles(cwd, fileSearchTerm, shouldIncludeHiddenForQuery(fileSearchTerm))
-        .then((entries) => {
-          if (workspaceSeqRef.current !== seq) return;
-          setWorkspaceResults(entries.filter((entry) => !entry.isDir));
-          setWorkspaceLoading(false);
-        })
-        .catch((err: unknown) => {
-          if (workspaceSeqRef.current !== seq) return;
-          setError(err instanceof Error ? err.message : String(err));
-          setWorkspaceLoading(false);
-        });
-    }, FILE_SEARCH_DEBOUNCE_MS);
+    return startPickerSearch(FILE_SEARCH_DEBOUNCE_MS,
+      (requestId) => search(cwd, fileSearchTerm, shouldIncludeHiddenForQuery(fileSearchTerm), false, { ...context, requestId }),
+      (entries) => {
+        setWorkspaceResults(entries.filter((entry) => !entry.isDir));
+        setWorkspaceLoading(false);
+      },
+      (err) => {
+        setError(err instanceof Error ? err.message : String(err));
+        setWorkspaceLoading(false);
+      });
+  }, [choices, composing, context, cwd, fileSearchTerm, mode]);
 
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [choices, composing, cwd, fileSearchTerm, mode]);
-
-  // External dependency search (independent so toggling scope never flashes workspace results)
   useEffect(() => {
     if (choices || mode !== "files") return;
-    const seq = ++externalSeqRef.current;
-    const searchExternal = bridge?.searchExternalDependencies;
-    if (!includeExternal || !fileSearchTerm || typeof searchExternal !== "function") {
-      setExternalResults([]);
+    const search = bridge?.searchExternalDependencies;
+    setExternalResults([]);
+    if (!includeExternal || !fileSearchTerm || composing || !search) {
       setExternalLoading(false);
       return;
     }
-    if (composing) return;
-
-    setExternalResults([]);
     setExternalLoading(true);
-    const timer = setTimeout(() => {
-      searchExternal(cwd, fileSearchTerm)
-        .then((entries) => {
-          if (externalSeqRef.current !== seq) return;
-          setExternalResults(entries);
-          setExternalLoading(false);
-        })
-        .catch(() => {
-          if (externalSeqRef.current !== seq) return;
-          setExternalResults([]);
-          setExternalLoading(false);
-        });
-    }, FILE_SEARCH_DEBOUNCE_MS);
-
-    return () => {
-      clearTimeout(timer);
-    };
+    return startPickerSearch(FILE_SEARCH_DEBOUNCE_MS,
+      (requestId) => search(cwd, fileSearchTerm, requestId),
+      (entries) => {
+        setExternalResults(entries);
+        setExternalLoading(false);
+      },
+      () => setExternalLoading(false));
   }, [choices, composing, cwd, fileSearchTerm, includeExternal, mode]);
 
-  // Workspace text search
   useEffect(() => {
     if (choices || mode !== "text") return;
-    const seq = ++textSeqRef.current;
     setTextResults([]);
     setTextTruncated(false);
-    setSelected(0);
+    setSelected(null);
     setError(null);
-    if (!trimmed) {
+    const search = bridge?.searchWorkspaceText;
+    if (!trimmed || composing || !search) {
       setTextLoading(false);
       return;
     }
-    if (composing) return;
-
-    const searchFn = bridge?.searchWorkspaceText;
-    if (typeof searchFn !== "function") {
-      setTextLoading(false);
-      return;
-    }
-
     setTextLoading(true);
-    const timer = setTimeout(() => {
-      searchFn(cwd, query, { caseSensitive, wholeWord, showHidden: false })
-        .then((res) => {
-          if (textSeqRef.current !== seq) return;
-          setTextResults(res.matches);
-          setTextTruncated(res.truncated);
-          setTextLoading(false);
-        })
-        .catch((err: unknown) => {
-          if (textSeqRef.current !== seq) return;
-          setError(err instanceof Error ? err.message : String(err));
-          setTextLoading(false);
-        });
-    }, TEXT_SEARCH_DEBOUNCE_MS);
-
-    return () => {
-      clearTimeout(timer);
-    };
+    return startPickerSearch(TEXT_SEARCH_DEBOUNCE_MS,
+      (requestId) => search(cwd, query, { caseSensitive, wholeWord, showHidden: false, requestId }),
+      (res) => {
+        setTextResults(res.matches);
+        setTextTruncated(res.truncated);
+        setTextLoading(false);
+      },
+      (err) => {
+        setError(err instanceof Error ? err.message : String(err));
+        setTextLoading(false);
+      });
   }, [caseSensitive, choices, composing, cwd, mode, query, trimmed, wholeWord]);
 
   useEffect(() => {
@@ -247,20 +293,13 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
       onChoose(item.entry);
       return;
     }
-    if (item.kind === "workspace") {
+    if (item.kind !== "text") {
       void useApp.getState().openFileInWorkbench(item.entry.path, {
         tabId,
         knownRelative: true,
         newTab: true,
         line: parsedFileQuery.line,
-        endLine: parsedFileQuery.endLine,
-      });
-    } else if (item.kind === "external") {
-      void useApp.getState().openFileInWorkbench(item.entry.path, {
-        tabId,
-        knownRelative: true,
-        newTab: true,
-        line: parsedFileQuery.line,
+        column: parsedFileQuery.column,
         endLine: parsedFileQuery.endLine,
       });
     } else {
@@ -269,6 +308,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
         knownRelative: true,
         newTab: true,
         line: item.match.line,
+        column: item.match.column,
       });
     }
   };
@@ -276,7 +316,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
   const switchMode = (nextMode: FilePickerMode) => {
     if (nextMode === mode) return;
     setMode(nextMode);
-    setSelected(0);
+    setSelected(null);
     setError(null);
     inputRef.current?.focus();
   };
@@ -297,18 +337,18 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
       onClose();
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
-      if (items.length > 0) setSelected((index) => (Math.min(index, items.length - 1) + 1) % items.length);
+      if (items.length > 0) setSelected(quickOpenKey(items[(clampedSelected + 1) % items.length]));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       if (items.length > 0) {
-        setSelected((index) => (Math.min(index, items.length - 1) - 1 + items.length) % items.length);
+        setSelected(quickOpenKey(items[(clampedSelected - 1 + items.length) % items.length]));
       }
     } else if (event.key === "PageDown") {
       event.preventDefault();
-      if (items.length > 0) setSelected((index) => Math.min(items.length - 1, index + 8));
+      if (items.length > 0) setSelected(quickOpenKey(items[Math.min(items.length - 1, clampedSelected + 8)]));
     } else if (event.key === "PageUp") {
       event.preventDefault();
-      if (items.length > 0) setSelected((index) => Math.max(0, index - 8));
+      if (items.length > 0) setSelected(quickOpenKey(items[Math.max(0, clampedSelected - 8)]));
     } else if (event.key === "Enter") {
       event.preventDefault();
       openItem(items[clampedSelected]);
@@ -322,7 +362,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
     ? null
     : isFilesMode
       ? !fileSearchTerm
-        ? msg("输入文件名、路径或外部类名")
+        ? (items.length ? null : msg("输入文件名、路径或外部类名"))
         : error && items.length === 0
           ? msg("搜索失败：{error}", { error })
           : items.length === 0 && workspaceLoading
@@ -506,7 +546,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
                   type="button"
                   onClick={() => {
                     setQuery("");
-                    setSelected(0);
+                    setSelected(null);
                     inputRef.current?.focus();
                   }}
                   title={msg("清空搜索")}
@@ -526,6 +566,9 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
           tabIndex={choices ? 0 : -1}
           className="min-h-0 flex-1 overflow-y-auto p-1.5 outline-none"
         >
+          {!choices && isFilesMode && !fileSearchTerm && items.length > 0 && (
+            <div className="px-2.5 py-1 text-[11px] text-muted">{msg("最近打开")}</div>
+          )}
           {emptyText ? (
             <div className="px-2.5 py-3 text-[12.5px] text-muted">{emptyText}</div>
           ) : (
@@ -545,7 +588,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
                     data-index={index}
                     onClick={() => openItem(item)}
                     onMouseMove={() => {
-                      if (selected !== index) setSelected(index);
+                      if (!isSelected) setSelected(quickOpenKey(item));
                     }}
                     className={`flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
                       isSelected ? "bg-active text-ink" : "text-ink hover:bg-hover"
@@ -587,7 +630,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
                       data-external="true"
                       onClick={() => openItem(item)}
                       onMouseMove={() => {
-                        if (selected !== index) setSelected(index);
+                        if (!isSelected) setSelected(quickOpenKey(item));
                       }}
                       className={`flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
                         isSelected ? "bg-active text-ink" : "text-ink hover:bg-hover"
@@ -627,7 +670,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
                   data-index={index}
                   onClick={() => openItem(item)}
                   onMouseMove={() => {
-                    if (selected !== index) setSelected(index);
+                    if (!isSelected) setSelected(quickOpenKey(item));
                   }}
                   className={`flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
                     isSelected ? "bg-active text-ink" : "text-ink hover:bg-hover"

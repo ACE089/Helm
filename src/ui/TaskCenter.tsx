@@ -1,4 +1,5 @@
 import { useQueueEdit } from "../chat/queue-edits";
+import { missingQueueImage } from "../chat/queue-images";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import type { CompletedTask } from "../completed-tasks";
 import { canRunWorker, rejectsImages, completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
@@ -838,14 +839,19 @@ function QueueAttachmentStrip({
             </div>
           );
         }
+        const unavailableImage = att.kind === "image" && (!att.data || !att.mediaType);
         return (
           <div
             key={att.id}
-            title={att.path ?? att.name}
-            className="inline-flex max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border border-line bg-canvas px-2 py-1 text-ui-xs text-muted"
+            title={unavailableImage ? msg("无法读取队列图片，请重新添加后再发送") : (att.path ?? att.name)}
+            className={`inline-flex max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border bg-canvas px-2 py-1 text-ui-xs ${
+              unavailableImage ? "border-warn/50 text-warn" : "border-line text-muted"
+            }`}
           >
             <QueueAttachmentKindIcon kind={att.kind} size={13} />
-            <span className="min-w-0 truncate text-ink/90">{att.name}</span>
+            <span className={`min-w-0 truncate ${unavailableImage ? "text-warn" : "text-ink/90"}`}>
+              {att.name}
+            </span>
             {onRemove && (
               <button
                 type="button"
@@ -1078,6 +1084,13 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
           editAreaRef.current?.focus();
         }}
       />
+      {missingQueueImage(resolveQueuedItemAttachments(tab.task, 0)) ? (
+        <div className="text-ui-xs text-warn">{msg("无法读取队列图片，请重新添加后再发送")}</div>
+      ) : tab.queueHold === "uncertain" ? (
+        <div className="text-ui-xs text-warn">{msg("发送结果未确认，请检查会话后再重发")}</div>
+      ) : tab.queueHold === "restored" ? (
+        <div className="text-ui-xs text-muted">{msg("队列已恢复，确认后可继续执行")}</div>
+      ) : null}
       {tab.queuedPrompts.map((prompt, i) => {
         const rowId = tab.task?.queuedIds?.[i];
         const itemAttachments = resolveQueuedItemAttachments(tab.task, i);

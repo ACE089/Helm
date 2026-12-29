@@ -5,6 +5,7 @@ import type { Bridge, GitDiffHunk, RepoFileChange, RepoSummary, WorkspaceGitSnap
 import { extractDiffChangeBlocks } from "../git/diff-context";
 import { getFileReadStatus, summarizeReadProgress, useReviewStore } from "../review/store";
 import { FlatReviewFilesView } from "./FlatReviewFilesView";
+import { GitBranchReview } from "./GitBranchReview";
 import {
   GitDiffViewer,
   InlineGitDiffPreview,
@@ -488,5 +489,88 @@ describe("Git review UX regressions", () => {
     if (!conflictRes.ok) {
       expect(conflictRes.conflict).toBe(true);
     }
+  });
+
+  it("renders file stepping and read toggle controls in GitDiffViewer for branch review diffs", () => {
+    const repo = makeRepo();
+    const html = renderToStaticMarkup(
+      createElement(GitDiffViewer, {
+        cwd: "/path/to/workspace",
+        repo,
+        file: repo.unstaged[0],
+        isWide: false,
+        showBackButton: true,
+        onBack: () => {},
+        onAfterMutate: () => {},
+        tabId: "tab-branch",
+        readOnlySnapshot: true,
+        fileNavigation: { index: 1, count: 5, onSelect: () => {} },
+        readToggle: { read: true, onToggle: () => {} },
+      }),
+    );
+
+    expect(html).toContain("上一个文件");
+    expect(html).toContain("下一个文件");
+    expect(html).toContain("2/5");
+    expect(html).toContain("标为未读");
+    expect(html).toContain("返回文件列表");
+  });
+
+  it("renders GitBranchReview toolbar cleanly for both single-repo and multi-repo workspaces", () => {
+    const repoA = makeRepo({ relPath: ".", name: "demo-repo", branch: "feat/review" });
+    const singleSnap: WorkspaceGitSnapshot = {
+      cwd: "/path/to/workspace",
+      repos: [repoA],
+      totalChangedFiles: 0,
+      totalAdditions: 0,
+      totalDeletions: 0,
+      scannedAtMs: 1_700_000_000_000,
+    };
+    const singleHtml = renderToStaticMarkup(
+      createElement(GitBranchReview, {
+        cwd: "/path/to/workspace",
+        tabId: "tab-1",
+        snapshot: singleSnap,
+        snapshotError: null,
+        revision: 0,
+        aiBusy: false,
+        isWide: true,
+        onJumpToFile: () => {},
+        onChanged: () => {},
+      }),
+    );
+    expect(singleHtml).toContain("demo-repo");
+    expect(singleHtml).toContain("feat/review");
+    expect(singleHtml).toContain("提交记录");
+    expect(singleHtml).toContain("基线对比");
+    // Single-repo displays repo name as plain text rather than a repo picker button.
+    expect(singleHtml).not.toContain('aria-label="仓库 · demo-repo"');
+
+    const repoB = makeRepo({ relPath: "service-b", name: "service-b", branch: "main", unpushedCommits: 2 });
+    const multiSnap: WorkspaceGitSnapshot = {
+      cwd: "/path/to/workspace",
+      repos: [makeRepo({ relPath: "service-a", name: "service-a", branch: "feat/a" }), repoB],
+      totalChangedFiles: 0,
+      totalAdditions: 0,
+      totalDeletions: 0,
+      scannedAtMs: 1_700_000_000_000,
+    };
+    const multiHtml = renderToStaticMarkup(
+      createElement(GitBranchReview, {
+        cwd: "/path/to/workspace",
+        tabId: "tab-1",
+        snapshot: multiSnap,
+        snapshotError: null,
+        revision: 0,
+        aiBusy: false,
+        isWide: true,
+        initialRepoRelPath: "service-b",
+        initialRepoSeq: 1,
+        onJumpToFile: () => {},
+        onChanged: () => {},
+      }),
+    );
+    expect(multiHtml).toContain('aria-label="仓库 · service-b"');
+    expect(multiHtml).toContain('aria-label="审查分支 · main"');
   });
 });

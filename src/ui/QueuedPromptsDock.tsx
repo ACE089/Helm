@@ -26,6 +26,7 @@ import {
   IconX,
 } from "./Icons";
 import { extractClipboardAttachmentFiles } from "./image-files";
+import { missingQueueImage } from "../chat/queue-images";
 import { useImeGuard } from "./ime";
 import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
 import {
@@ -49,6 +50,7 @@ export function QueuedPromptsDock({
   canLaunch,
   allowImages,
   allowFiles,
+  queueHold,
   queuedPrompts,
   queuedIds,
   queuedImages,
@@ -68,6 +70,7 @@ export function QueuedPromptsDock({
   canLaunch: boolean;
   allowImages: boolean;
   allowFiles: boolean;
+  queueHold?: "restored" | "uncertain";
   queuedPrompts: string[];
   queuedIds?: string[];
   queuedImages?: UserImage[][];
@@ -256,6 +259,9 @@ export function QueuedPromptsDock({
   if (queuedPrompts.length === 0 && injectedPrompts.length === 0) return null;
 
   const helperText = editing?.index === 0 ? msg("编辑期间暂停自动发送")
+    : missingQueueImage(queuedAttachments?.[0]) ? msg("无法读取队列图片，请重新添加后再发送")
+    : queueHold === "uncertain" ? msg("发送结果未确认，请检查会话后再重发")
+    : queueHold === "restored" ? msg("队列已恢复，点击首条 → 继续发送")
     : running ? msg("当前回复完成后自动发送") : msg("点击 → 立即发送");
 
   return (
@@ -542,14 +548,19 @@ export function QueuedPromptsDock({
                               </div>
                             );
                           }
+                          const unavailableImage = att.kind === "image" && (!att.data || !att.mediaType);
                           return (
                             <div
                               key={att.id}
-                              title={att.path ?? att.name}
-                              className="inline-flex max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border border-line bg-canvas px-2 py-1 text-ui-sm text-muted"
+                              title={unavailableImage ? msg("无法读取队列图片，请重新添加后再发送") : (att.path ?? att.name)}
+                              className={`inline-flex max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border bg-canvas px-2 py-1 text-ui-sm ${
+                                unavailableImage ? "border-warn/50 text-warn" : "border-line text-muted"
+                              }`}
                             >
                               <QueuedKindIcon kind={att.kind} size={13} />
-                              <span className="min-w-0 truncate text-ink/90">{att.name}</span>
+                              <span className={`min-w-0 truncate ${unavailableImage ? "text-warn" : "text-ink/90"}`}>
+                                {att.name}
+                              </span>
                               {isEditing && (
                                 <button
                                   type="button"

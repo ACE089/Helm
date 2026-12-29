@@ -4,6 +4,7 @@ import type { Bridge, PluginInfo, SessionEventPayload } from "./bridge/types";
 import { isEditingQueuedItem, setQueueEdit } from "./chat/queue-edits";
 import type { AttachmentItem } from "./chat/composer-model";
 import { registerPlugins, type HarnessId } from "./harness";
+import { snapshot } from "./tasks";
 import { sideChatProcessId, useApp } from "./app-store";
 
 const mock = createMockBridge("claude");
@@ -368,11 +369,16 @@ describe("side chat native queued messages and mid-turn steering", () => {
       ? useApp.getState().sendQueuedNow(0, id)
       : useApp.getState().sendSideChatQueuedNow(0, id, thread);
     expect(state().injectedPrompts).toEqual(["follow-up"]);
+    const persisted = snapshot(useApp.getState().tabs[id], useApp.getState().sideChats[id].threads)!;
+    const recovered = main ? persisted : persisted.sideQueues?.[0];
+    expect(recovered?.queuedPrompts).toEqual(["follow-up"]);
+    expect(recovered?.queueHold).toBe("uncertain");
     emitEvent(main ? id : processId, { kind: "exit", code: 1 });
     await vi.waitFor(() => expect(state().live).toBe(false));
     rejectWrite(new Error("pipe closed"));
     await delivery;
     expect(state().queuedPrompts).toEqual(["follow-up"]);
+    expect(state().queueHold).toBe("uncertain");
     expect(state().injectedPrompts).toEqual([]);
     const queue = main ? useApp.getState().tabs[id].task : getThread(id, thread);
     expect(queue?.queuedIds).toHaveLength(1);

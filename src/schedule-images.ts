@@ -3,9 +3,9 @@ import { msg } from "./locale";
 
 // Keep image bytes out of localStorage. A new immutable key per save lets the
 // scheduler continue using the previous plan until its replacement is durable.
-async function withImages(mode: IDBTransactionMode, run: (store: IDBObjectStore) => void) {
+export async function withImages(mode: IDBTransactionMode, run: (store: IDBObjectStore) => void, database = "helm-schedule-images") {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("helm-schedule-images", 1);
+    const request = indexedDB.open(database, 1);
     request.onupgradeneeded = () => request.result.createObjectStore("images");
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);

@@ -22,7 +22,16 @@ export function inlineClipboardImage(src: string): MediaPreviewItem | null {
   };
 }
 
-type Menu = { left: number; top: number } & ({ image: MediaPreviewItem } | { text: string });
+type MenuAction = { label: string; run: () => void };
+type Menu = { left: number; top: number } & ({ image: MediaPreviewItem } | { text: string } | { actions: MenuAction[] });
+const actionsEvent = "helm-context-actions";
+
+export function openContextActions(x: number, y: number, actions: MenuAction[]) {
+  if (!actions.length) return;
+  const position = clampPopoverPosition({ x, y, width: 196, height: actions.length * 32 + 8,
+    viewportWidth: window.innerWidth, viewportHeight: window.innerHeight });
+  document.dispatchEvent(new CustomEvent(actionsEvent, { detail: { actions, ...position } }));
+}
 
 export function AppContextMenu() {
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -42,8 +51,13 @@ export function AppContextMenu() {
       const text = window.getSelection()?.toString();
       setMenu(text ? { text, ...position } : null);
     };
+    const onActions = (event: Event) => setMenu((event as CustomEvent<Menu>).detail);
+    document.addEventListener(actionsEvent, onActions);
     document.addEventListener("contextmenu", onContextMenu);
-    return () => document.removeEventListener("contextmenu", onContextMenu);
+    return () => {
+      document.removeEventListener(actionsEvent, onActions);
+      document.removeEventListener("contextmenu", onContextMenu);
+    };
   }, []);
   useEffect(() => {
     if (!menu) return;
@@ -72,13 +86,18 @@ export function AppContextMenu() {
   const copy = async () => {
     setMenu(null);
     if ("text" in menu) return writeClipboardText(menu.text);
+    if (!("image" in menu)) return;
     const ok = await copyImageItemToClipboard(menu.image, null).catch(() => false);
     useApp.getState().showToast(ok ? msg("已复制图片") : msg("复制图片失败"), ok ? "info" : "error");
   };
-  return createPortal(<div ref={menuRef} role="menu" data-app-context-menu aria-label={label}
-    style={{ left: menu.left, top: menu.top }} className="popover-panel fixed z-[110] w-40 p-1"
+  const actions = "actions" in menu ? menu.actions : [{ label, run: copy }];
+  return createPortal(<div ref={menuRef} role="menu" data-app-context-menu aria-label={actions[0].label}
+    style={{ left: menu.left, top: menu.top }} className="popover-panel fixed z-[110] min-w-44 w-max max-w-64 p-1"
     onContextMenu={event => event.preventDefault()}>
-    <button type="button" role="menuitem" className="w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-      onClick={() => void copy()}>{label}</button>
+    {actions.map(action => (
+      <button key={action.label} type="button" role="menuitem"
+        className="w-full whitespace-nowrap rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover focus-visible:bg-hover"
+        onClick={() => { setMenu(null); action.run(); }}>{action.label}</button>
+    ))}
   </div>, document.body);
 }

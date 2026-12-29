@@ -1,5 +1,5 @@
-import type { TabState } from "./app-store";
-import type { AttachmentItem } from "./chat/composer-model";
+import type { SideChatThread, TabState } from "./app-store";
+import { resolveQueuedItemAttachments, type AttachmentItem } from "./chat/composer-model";
 import type { ChatState, Item, UserImage } from "./chat/types";
 import { toolSummary } from "./chat/tool-summary";
 import { retryLabel } from "./chat/retry";
@@ -38,6 +38,7 @@ export interface TaskInfo {
   routerQueue?: (string | null)[];
   routerJob?: string;
   scheduleRunId?: string;
+  deliveryUncertain?: boolean;
   draft?: string;
   draftImages?: UserImage[];
   queuedImages?: UserImage[][];
@@ -188,6 +189,7 @@ export function startTask(tab: TabState, now: number): TaskInfo {
     ...tab.task,
     routerJob: undefined,
     scheduleRunId: undefined,
+    deliveryUncertain: undefined,
     started: now,
     finished: undefined,
     activity: now,
@@ -293,7 +295,18 @@ export function taskKey(tab: TabState) {
 
 export const TASK_STORAGE = "claude-helm.tasks.v1";
 
+interface SavedSideQueue {
+  id: string;
+  title: string;
+  queuedPrompts: string[];
+  queuedIds?: string[];
+  queuedAttachments?: AttachmentItem[][];
+  queueHold?: "uncertain";
+}
+
 interface SavedTask {
+  sideQueues?: SavedSideQueue[];
+  queueHold?: "uncertain";
   id: string;
   sessionId?: string;
   cwd: string;
@@ -310,7 +323,7 @@ function sanitizePersistedAttachments(items: AttachmentItem[] | undefined): Atta
   if (!Array.isArray(items) || items.length === 0) return [];
   const out: AttachmentItem[] = [];
   for (const item of items) {
-    if (!item || item.kind === "image" || !item.path) continue;
+    if (!item || (item.kind !== "image" && !item.path)) continue;
     out.push({
       id: item.id,
       kind: item.kind,
@@ -331,38 +344,63 @@ function isValidPersistedAttachment(value: unknown): value is AttachmentItem {
     typeof item.id === "string" &&
     typeof item.name === "string" &&
     typeof item.index === "number" &&
-    (item.kind === "video" || item.kind === "code" || item.kind === "doc" || item.kind === "file") &&
-    typeof item.path === "string" &&
-    item.path.length > 0
+    (item.kind === "image"
+      ? typeof item.mediaType === "string" && item.mediaType.startsWith("image/")
+      : (item.kind === "video" || item.kind === "code" || item.kind === "doc" || item.kind === "file") &&
+        typeof item.path === "string" && item.path.length > 0)
   );
 }
 
-// Keep only unfinished work and small summaries. Never serialize live requests or chat history.
-export function snapshot(tab: TabState): SavedTask | undefined {
+// A mid-turn message is only confirmed when its echo arrives. On exit it
+// goes back before the unsent rows, with automatic delivery suspended.
+export function pendingQueueRows(owner: TabState | SideChatThread) {
+  const task = "harness" in owner ? owner.task : owner;
+  const injected = { queuedImages: owner.injectedImages, queuedAttachments: owner.injectedAttachments };
+  return [
+    ...(owner.injectedPrompts ?? []).map((prompt, i) => ({
+      prompt, id: owner.injectedIds?.[i], at: undefined, op: null,
+      attachments: resolveQueuedItemAttachments(injected, i),
+    })),
+    ...(owner.queuedPrompts ?? []).map((prompt, i) => ({
+      prompt, id: task?.queuedIds?.[i],
+      at: "harness" in owner ? owner.task?.queuedAt?.[i] : undefined,
+      op: "harness" in owner ? owner.task?.routerQueue?.[i] : null,
+      attachments: resolveQueuedItemAttachments(task, i),
+    })),
+  ];
+}
+
+function savedQueue(owner: TabState | SideChatThread) {
+  const rows = pendingQueueRows(owner)
+    .map(row => ({ ...row, attachments: sanitizePersistedAttachments(row.attachments) }))
+    .filter(row => row.prompt.trim() || row.attachments.length);
+  return {
+    rows,
+    meta: {
+      ...(rows.length && rows.every(row => row.id) ? { queuedIds: rows.map(row => row.id!) } : {}),
+      ...(rows.some(row => row.attachments.length) ? { queuedAttachments: rows.map(row => row.attachments) } : {}),
+    },
+    queuedPrompts: rows.map(row => row.prompt),
+    queueHold: owner.injectedPrompts?.length || owner.queueHold === "uncertain" ? "uncertain" as const : undefined,
+  };
+}
+
+// Persist only queue metadata here. Image bytes are stored separately in IndexedDB.
+export function snapshot(tab: TabState, threads?: SideChatThread[]): SavedTask | undefined {
   const group = groupOf(tab);
-  if (!group) return;
-  const { id, harness, cwd, unread, lastActiveAt, queuedPrompts } = tab;
+  const sideQueues = (threads ?? []).flatMap<SavedSideQueue>(thread => {
+    if (!thread.queuedPrompts?.length && !thread.injectedPrompts?.length) return [];
+    const { meta, queuedPrompts, queueHold } = savedQueue(thread);
+    return [{ id: thread.id, title: thread.title, ...meta, queuedPrompts, queueHold }];
+  });
+  if (!group && !sideQueues.length) return;
+  const { id, harness, cwd, unread, lastActiveAt } = tab;
   const { queuedAt, error, failedAt, progress } = tab.task ?? {};
-  // Image-only queued prompts carry in-memory image payloads that aren't persisted in localStorage.
-  // Lightweight path-based file attachments stay persisted without binary payloads.
-  const kept = queuedPrompts
-    .map((prompt, index) => ({
-      prompt,
-      at: queuedAt?.[index],
-      op: tab.task?.routerQueue?.[index],
-      id: tab.task?.queuedIds?.[index],
-      attachments: sanitizePersistedAttachments(tab.task?.queuedAttachments?.[index]),
-    }))
-    .filter((entry) => entry.prompt.trim().length > 0 || entry.attachments.length > 0);
-  const savedPrompts = kept.map((entry) => entry.prompt);
-  const hasSavedAttachments = kept.some((entry) => entry.attachments.length > 0);
+  const { rows, meta, queuedPrompts, queueHold } = savedQueue(tab);
   const task: TaskInfo = {
-    ...(tab.task?.routerQueue ? { routerQueue: kept.map((entry) => entry.op ?? null) } : {}),
-    ...(queuedAt ? { queuedAt: kept.map((entry) => entry.at ?? lastActiveAt) } : {}),
-    ...(hasSavedAttachments ? { queuedAttachments: kept.map((entry) => entry.attachments) } : {}),
-    ...(kept.length > 0 && kept.every((entry) => typeof entry.id === "string" && entry.id)
-      ? { queuedIds: kept.map((entry) => entry.id!) }
-      : {}),
+    ...meta,
+    ...(tab.task?.routerQueue ? { routerQueue: rows.map(row => row.op ?? null) } : {}),
+    ...(queuedAt ? { queuedAt: rows.map(row => row.at ?? lastActiveAt) } : {}),
     error,
     failedAt,
     progress,
@@ -373,14 +411,16 @@ export function snapshot(tab: TabState): SavedTask | undefined {
     task.failedAt = tab.task?.started ?? lastActiveAt;
     task.progress = tab.startingPrompt?.slice(0, 320) || recentSteps(tab.chat, tab.cwd).prompt.slice(0, 320);
   }
-  if (!task.error && !unread && !savedPrompts.length) return;
+  if (!task.error && !unread && !queuedPrompts.length && !sideQueues.length) return;
   return {
     id,
     sessionId: tab.chat.sessionId,
     cwd,
     harness,
     title: taskTitle(tab),
-    queuedPrompts: savedPrompts,
+    queuedPrompts,
+    queueHold,
+    ...(sideQueues.length ? { sideQueues } : {}),
     task,
     lastActiveAt,
     ...(tab.updatedAt !== undefined ? { updatedAt: tab.updatedAt } : {}),
@@ -407,17 +447,20 @@ export function readTasks(): SavedTask[] {
           (!r.task.completed || Array.isArray(r.task.completed)),
       )
       .map((r: SavedTask) => {
-        if (!Array.isArray(r.task.queuedAttachments)) return r;
-        const cleaned = r.task.queuedAttachments.map((list) =>
-          Array.isArray(list) ? list.filter(isValidPersistedAttachment) : [],
-        );
-        return {
-          ...r,
-          task: {
-            ...r.task,
-            queuedAttachments: cleaned.some((list) => list.length > 0) ? cleaned : undefined,
-          },
+        const clean = (queue: TaskInfo) => {
+          if (!Array.isArray(queue.queuedAttachments)) return undefined;
+          const lists = queue.queuedAttachments.map((list) =>
+            Array.isArray(list) ? sanitizePersistedAttachments(list.filter(isValidPersistedAttachment)) : []);
+          return lists.some((list) => list.length) ? lists : undefined;
         };
+        const sideQueues = Array.isArray(r.sideQueues) ? r.sideQueues.filter((side) =>
+          side && typeof side.id === "string" && typeof side.title === "string" &&
+          Array.isArray(side.queuedPrompts) && side.queuedPrompts.length && side.queuedPrompts.every(q => typeof q === "string"))
+          .map((side) => ({
+            id: side.id, title: side.title, queuedPrompts: side.queuedPrompts, queuedIds: side.queuedIds,
+            queueHold: side.queueHold, queuedAttachments: clean(side),
+          })) : [];
+        return { ...r, sideQueues, task: { ...r.task, queuedAttachments: clean(r.task) } };
       });
   } catch {
     return [];

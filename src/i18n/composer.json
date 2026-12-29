@@ -1,4 +1,12 @@
 {
+  "已删除 {count} 条排队消息": ["Removed {count} queued messages","キューから {count} 件削除しました","대기 메시지 {count}개 삭제됨"],
+  "发送结果未确认，请检查会话后再重发": ["Delivery uncertain. Check the chat before resending.","送信結果が不明です。再送前に会話を確認してください","전송 여부를 확인할 수 없습니다. 대화를 확인한 뒤 다시 보내세요"],
+  "队列已恢复，点击首条 → 继续发送": ["Queue restored. Click → on the first message to resume.","キューを復元しました。先頭の → で送信を再開します","대기열이 복원되었습니다. 첫 메시지의 → 를 눌러 전송을 재개하세요"],
+  "队列已恢复，确认后可继续执行": ["Queue restored. Review before resuming.","キューを復元しました。内容を確認してから再開してください","대기열이 복원되었습니다. 확인 후 계속 실행하세요"],
+  "无法读取队列图片，请重新添加后再发送": ["A queued image is unavailable. Reattach it before sending.","キューの画像を読み込めません。再添付して送信してください","대기열 이미지를 읽을 수 없습니다. 다시 첨부한 후 보내세요"],
+  "队列图片保存失败，重启后需要重新添加": ["Could not save queued images. Reattach them after restarting.","キューの画像を保存できませんでした。再起動後に再添付してください","대기열 이미지를 저장하지 못했습니다. 다시 시작한 후 다시 첨부하세요"],
+  "侧聊已关闭": ["Side chat closed","サイドチャットを閉じました","사이드 채팅을 닫았습니다"],
+  "恢复队列": ["Restore queue","キューを復元","대기열 복원"],
   "编辑期间暂停自动发送": ["Auto-send paused while editing","編集中は自動送信を一時停止","편집 중 자동 전송 일시 중지"],
   "此侧聊有草稿或待发送的消息，确定关闭并丢弃吗？": ["This side chat has drafts or pending messages. Close and discard them?","このサイドチャットには下書きまたは送信待ちのメッセージがあります。破棄して閉じますか？","이 사이드 채팅에 초안이나 대기 중인 메시지가 있습니다. 버리고 닫을까요?"],
   "/btw 不污染主上下文": ["/btw without polluting main context","/btw でメインコンテキストを汚さない","/btw로 메인 컨텍스트를 오염시키지 않음"],

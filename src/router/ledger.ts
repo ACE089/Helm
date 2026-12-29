@@ -318,14 +318,15 @@ export function updateRequest(id:string, change: (entry:Exchange)=>Exchange, per
   if (persist) save(next);
 }
 
-export function updateJob(operation:string | undefined | null, change:Partial<Job>) {
+export function updateJob(operation:string | undefined | null, change:Partial<Job>, undoCancellationAt?: number) {
   if (!operation) return;
   const id = operation.split("/")[0];
   updateRequest(id, entry => {
     const i = entry.jobs.findIndex(j => j.operation === operation);
     const old = entry.jobs[i];
     if (!old || old.status === "removed") return entry;
-    const retry = old.status === "error" && ["waiting","queued","running"].includes(change.status ?? "");
+    const retry = (old.status === "error" && ["waiting","queued","running"].includes(change.status ?? "")) ||
+      (old.status === "cancelled" && change.status === "queued" && undoCancellationAt !== undefined && old.endedAt === undoCancellationAt);
     if (old.endedAt && !retry) return entry;
     const job = {...old,...(retry ? {result:"",endedAt:undefined,...change} : change)};
     if (Object.keys(change).every(k=> job[k as keyof Job] === old[k as keyof Job])) return entry;

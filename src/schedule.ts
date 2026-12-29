@@ -67,6 +67,7 @@ export interface ScheduleRun {
   sessionId?: string;
   status: "running" | "completed" | "failed" | "interrupted";
   error?: string;
+  issue?: "attachment" | "uncertain";
 }
 
 export interface ScheduledMessage extends ScheduleInput {
@@ -213,5 +214,6 @@ export function validPlan(plan: ScheduledMessage): boolean {
       run && (!run.id || typeof run.id === "string") && timestamp(run.at) && typeof run.tabId === "string" && typeof run.cwd === "string" &&
       supportsScheduling(run.harness) && (!run.sessionId || typeof run.sessionId === "string") &&
       (!run.error || typeof run.error === "string") &&
+      (!run.issue || run.issue === "attachment" || run.issue === "uncertain") &&
       ["running", "completed", "failed", "interrupted"].includes(run.status));
 }

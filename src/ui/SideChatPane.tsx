@@ -812,6 +812,7 @@ export function SideChatView({
             canLaunch={canLaunch && !activeThread.switchingPermission}
             allowImages={supportsImages}
             allowFiles={supportsFiles}
+            queueHold={activeThread.queueHold}
             queuedPrompts={queuedPrompts}
             queuedIds={queuedIds}
             queuedImages={queuedImages}
@@ -1448,7 +1449,9 @@ export function buildSideChatMediaItems(item: Extract<Item, { kind: "user" }>): 
   ];
 }
 
-export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "user" }>; cwd?: string }) {
+export function SideChatUserItem({ item, cwd, tabId, threadId }: {
+  item: Extract<Item, { kind: "user" }>; cwd?: string; tabId?: string; threadId?: string;
+}) {
   const [previewMediaIndex, setPreviewMediaIndex] = useState<number | null>(null);
   const imageIds = new Set(item.images.map((img) => img.id));
   const pillAttachments = (item.attachments ?? []).filter(
@@ -1477,6 +1480,9 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
   return (
     <div data-sidechat-interactive className="flex flex-col items-end gap-1.5">
       <UserMessageAttachments
+        tabId={tabId}
+        cwd={cwd}
+        threadId={threadId}
         media={mediaItems}
         files={pillAttachments}
         onPreview={setPreviewMediaIndex}
@@ -1521,7 +1527,7 @@ function SideChatItem({
 }) {
   switch (item.kind) {
     case "user":
-      return <SideChatUserItem item={item} cwd={cwd} />;
+      return <SideChatUserItem item={item} cwd={cwd} tabId={tabId} threadId={threadId} />;
     case "assistant":
       if (!hasVisibleAssistantOutput(item)) return null;
       return (

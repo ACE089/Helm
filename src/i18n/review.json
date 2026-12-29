@@ -272,5 +272,9 @@
   "还原失败：{error}": ["Revert failed: {error}","元に戻せませんでした：{error}","되돌리기 실패: {error}"],
   "还原此新增块（+{count} 行）": ["Revert added block (+{count} lines)","この追加ブロックを元に戻す（+{count} 行）","이 추가 블록 되돌리기 (+{count}줄)"],
   "还原此删除块（−{count} 行）": ["Revert deleted block (−{count} lines)","この削除ブロックを元に戻す（−{count} 行）","이 삭제 블록 되돌리기 (−{count}줄)"],
-  "还原此修改块（−{del} / +{add} 行）": ["Revert modified block (−{del} / +{add} lines)","この変更ブロックを元に戻す（−{del} / +{add} 行）","이 수정 블록 되돌리기 (−{del} / +{add}줄)"]
+  "还原此修改块（−{del} / +{add} 行）": ["Revert modified block (−{del} / +{add} lines)","この変更ブロックを元に戻す（−{del} / +{add} 行）","이 수정 블록 되돌리기 (−{del} / +{add}줄)"],
+  "标为未读": ["Mark as unread","未読にする","읽지 않음으로 표시"],
+  "标为已读": ["Mark as read","既読にする","읽음으로 표시"],
+  "已读": ["Read","既読","읽음"],
+  "选择文件查看 Diff": ["Select a file to view diff","ファイルを選択して Diff を表示","파일을 선택하여 Diff 보기"]
 }

@@ -567,7 +567,14 @@ export interface SearchWorkspaceSymbolOpts {
   callKind?: SymbolCallKind;
 }
 
+export interface QuickOpenContext {
+  recent: string[];
+  changed: string[];
+}
+
 export interface WorkspaceTextMatch {
+  /** One-based UTF-16 column in the original line, before trimming the preview. */
+  column?: number;
   path: string;
   name: string;
   line: number;
@@ -582,6 +589,7 @@ export interface WorkspaceTextSearchResult {
 }
 
 export interface SearchWorkspaceTextOpts {
+  requestId?: string;
   caseSensitive?: boolean;
   wholeWord?: boolean;
   showHidden?: boolean;
@@ -800,6 +808,8 @@ export interface GitCommitItem {
 }
 
 export interface GitCommitLogPage {
+  /** Selected branch tip. head and branch always describe the checkout. */
+  tip: string | null;
   head: string | null;
   branch: string;
   detached: boolean;
@@ -1033,6 +1043,10 @@ export interface TreeFileDiff extends GitFileDiff {
   baseTree?: string;
   targetTree: string;
   status: TreeDiffStatus;
+}
+
+export interface GitBranchComparison extends TreeDiffFiles {
+  commitCount: number;
 }
 
 export interface TreeRestoreResult {
@@ -1281,7 +1295,11 @@ export interface Bridge {
   openMediaFile?(path: string): Promise<void>;
   copyImageToClipboard?(input: { path?: string; data?: string; mediaType?: string }): Promise<void>;
   listWorkspaceDir(cwd: string, relDir: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
-  searchWorkspaceFiles(cwd: string, query: string, showHidden: boolean, exactType?: boolean): Promise<WorkspaceFileEntry[]>;
+  cancelFileSearch?(requestId: string): Promise<void>;
+  searchWorkspaceFiles(
+    cwd: string, query: string, showHidden: boolean, exactType?: boolean,
+    options?: QuickOpenContext & { requestId: string },
+  ): Promise<WorkspaceFileEntry[]>;
   searchWorkspaceText?(
     cwd: string,
     query: string,
@@ -1290,6 +1308,7 @@ export interface Bridge {
   searchExternalDependencies?(
     cwd: string,
     query: string,
+    requestId?: string,
   ): Promise<ExternalDependencyEntry[]>;
   searchWorkspaceSymbol?(
     cwd: string,
@@ -1371,7 +1390,8 @@ export interface Bridge {
   gitMergeBranch(cwd: string, repoRelPath: string, plan: GitMergePlan): Promise<GitSyncResult>;
   gitPushPreview(cwd: string, repoRelPath: string, target: GitPushTarget): Promise<GitPushPreview>;
   gitPushTarget(cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string): Promise<GitSyncResult>;
-  gitCommitLog(cwd: string, repoRelPath: string, limit?: number, skip?: number): Promise<GitCommitLogPage>;
+  gitCommitLog(cwd: string, repoRelPath: string, limit?: number, skip?: number, targetRef?: string): Promise<GitCommitLogPage>;
+  gitCompareBranch(cwd: string, repoRelPath: string, baseRef: string, targetRef: string): Promise<GitBranchComparison>;
   gitCommitDetail(cwd: string, repoRelPath: string, hash: string): Promise<GitCommitDetail>;
   gitResetCommit(
     cwd: string,

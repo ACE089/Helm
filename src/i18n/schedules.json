@@ -1,4 +1,17 @@
 {
+  "等待你确认权限": ["Waiting for your approval","権限の承認待ち","권한 승인 대기 중"],
+  "正在恢复原会话": ["Restoring original chat","元のチャットを復元中","원래 채팅 복원 중"],
+  "正在切换会话权限": ["Updating chat permissions","チャットの権限を変更中","채팅 권한 변경 중"],
+  "等待当前回复完成": ["Waiting for the current reply","現在の応答の完了待ち","현재 응답 완료 대기 중"],
+  "等待原会话就绪": ["Waiting for the original chat","元のチャットの準備待ち","원래 채팅 준비 대기 중"],
+  "等待原会话的排队消息处理完毕": ["Waiting for queued messages in the original chat","元のチャットのキュー処理待ち","원래 채팅의 대기 메시지 처리 대기 중"],
+  "等待上一次定时任务结束": ["Waiting for the previous scheduled run","前の予約タスクの終了待ち","이전 예약 작업 종료 대기 중"],
+  "等待可用运行名额": ["Waiting for an available slot","実行枠の空き待ち","실행 슬롯 대기 중"],
+  "正在检查运行环境": ["Checking runtime","実行環境を確認中","실행 환경 확인 중"],
+  "正在检查附件": ["Checking attachments","添付ファイルを確認中","첨부 파일 확인 중"],
+  "附件不可用": ["Attachment unavailable","添付ファイルを利用できません","첨부 파일 사용 불가"],
+  "发送结果未确认": ["Delivery unconfirmed","送信結果を確認できません","전송 결과 미확인"],
+  "请检查会话后再决定是否重发": ["Check the chat before resending","再送信の前にチャットを確認してください","다시 보내기 전에 채팅을 확인하세요"],
   "会话权限已变化，本次未发送。请编辑定时消息并重新确认权限。": [
     "Session permissions changed. This message was not sent. Edit the schedule to confirm permissions again.",
     "セッションの権限が変更されたため、今回は送信しませんでした。予約メッセージを編集して権限を再確認してください。",

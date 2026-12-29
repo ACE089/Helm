@@ -203,7 +203,7 @@ async fn validate_branch_name<'a>(
 }
 
 /// Only `refs/heads/...`, `refs/remotes/...` (and `HEAD` where allowed) pass.
-async fn validate_ref<'a>(
+pub(crate) async fn validate_ref<'a>(
     git_bin: &Path,
     repo: &Path,
     raw: &'a str,

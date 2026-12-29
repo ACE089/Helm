@@ -5,7 +5,7 @@ import {
   hasScheduleSlot,
   isScheduleRuntimePending,
   isScheduleSessionDiscoveryPending,
-  isTabBusyForSchedule,
+  scheduleTabWaitReason,
   rejectsImages,
   sendScheduledMessage,
   setScheduleWakeCallback,
@@ -381,6 +381,7 @@ function observeRun(planId: string, runId: string, tabId: string, tab?: TabState
     status,
     ...(tab?.chat.sessionId && { sessionId: tab.chat.sessionId }),
     ...(status === "failed" && { error: tab?.task?.error?.slice(0, 400) }),
+    ...(status === "failed" && tab?.task?.deliveryUncertain && { issue: "uncertain" as const }),
   });
 }
 
@@ -440,26 +441,36 @@ function bindScheduledSessionTargets(
   if (changed) persist(nextPlans);
 }
 
-function canClaimPlan(plan: ScheduledMessage, plans: readonly ScheduledMessage[]): "ready" | "wait" {
-  if (plan.runs[0]?.status === "running") return "wait";
-  if (isScheduleRuntimePending(plan.runtime.harness)) return "wait";
+// The scheduler and its status label share the same blocking conditions.
+export function scheduleWaitReason(plan: ScheduledMessage, plans: readonly ScheduledMessage[]) {
+  if (plan.runs[0]?.status === "running") return "previous";
+  if (isScheduleRuntimePending(plan.runtime.harness)) return "runtime";
   const state = useApp.getState();
-  if (!isSessionSchedule(plan)) {
-    return hasScheduleSlot("") ? "ready" : "wait";
-  }
-  if (hasCompetingSessionRun(plan, plans)) return "wait";
-  const targetTab = findScheduleTargetTab(state, plan);
-  if (targetTab) {
-    if (isTabBusyForSchedule(state, targetTab)) return "wait";
-    return hasScheduleSlot(targetTab.id) ? "ready" : "wait";
-  }
+  if (!isSessionSchedule(plan)) return hasScheduleSlot("") ? null : "slot";
+  if (hasCompetingSessionRun(plan, plans)) return "previous";
+  const target = findScheduleTargetTab(state, plan);
+  if (target) return scheduleTabWaitReason(state, target) ?? (hasScheduleSlot(target.id) ? null : "slot");
   if (plan.target.sessionId) {
-    if (isScheduleSessionDiscoveryPending(plan.runtime.harness)) return "wait";
-    if (findScheduleTargetSession(state, plan) && !hasScheduleSlot("")) return "wait";
+    if (isScheduleSessionDiscoveryPending(plan.runtime.harness)) return "history";
+    if (findScheduleTargetSession(state, plan) && !hasScheduleSlot("")) return "slot";
   }
-  // Target is missing (or needs refreshSessions check): proceed to claim so
-  // delivery records a clear failure instead of silently hanging or creating a new chat.
-  return "ready";
+  // A missing session should surface a delivery error instead of waiting forever.
+  return null;
+}
+
+export function scheduleWaitLabel(plan: ScheduledMessage, plans: readonly ScheduledMessage[]): string {
+  switch (scheduleWaitReason(plan, plans)) {
+    case "permission": return msg("等待你确认权限");
+    case "history": return msg("正在恢复原会话");
+    case "permissionChange": return msg("正在切换会话权限");
+    case "reply": return msg("等待当前回复完成");
+    case "session": return msg("等待原会话就绪");
+    case "queue": return msg("等待原会话的排队消息处理完毕");
+    case "previous": return msg("等待上一次定时任务结束");
+    case "runtime": return msg("正在检查运行环境");
+    case "slot": return msg("等待可用运行名额");
+    default: return plan.attachments?.length ? msg("正在检查附件") : msg("正在准备发送");
+  }
 }
 
 // Only the same, still-active plan can be claimed after loading its attachments.
@@ -469,7 +480,7 @@ function claim(plan: ScheduledMessage, now: number, attachments?: AttachmentItem
   if (!ready || storageError || !plans.includes(plan) || isScheduleRuntimePending(plan.runtime.harness)) return;
   if (error) {
     if (plan.runs[0]?.status === "running") return;
-  } else if (canClaimPlan(plan, plans) !== "ready") {
+  } else if (scheduleWaitReason(plan, plans)) {
     return;
   }
 
@@ -511,7 +522,11 @@ function claim(plan: ScheduledMessage, now: number, attachments?: AttachmentItem
     activeRuns.delete(runId);
     return;
   }
-  if (error) return recordRun(plan.id, runId, { tabId, status: "failed", error });
+  if (error) return recordRun(plan.id, runId, { tabId, status: "failed", issue: "attachment", error });
+  const attachmentIssue = scheduleAttachmentIssue(claimed.runtime.harness, attachments);
+  if (attachmentIssue) {
+    return recordRun(plan.id, runId, { tabId, status: "failed", issue: "attachment", error: attachmentIssue });
+  }
 
   void sendScheduledMessage(tabId, { ...claimed, attachments }, {
     runId,
@@ -547,7 +562,9 @@ async function prepareDelivery(plan: ScheduledMessage, now: number, items: Attac
       }
     }
     const loaded = await readAttachments(items).catch(() => undefined);
-    if (!loaded) return claim(plan, now, undefined, msg("无法读取定时消息的图片，请重新添加"));
+    if (!loaded || loaded.some(item => item.kind === "image" && !item.data)) {
+      return claim(plan, now, undefined, msg("无法读取定时消息的图片，请重新添加"));
+    }
     claim(plan, now, loaded);
   } finally {
     reading.delete(plan);
@@ -563,7 +580,7 @@ export function runDueMessages(now = Date.now()) {
   for (const plan of due) {
     const currentPlans = useSchedules.getState().plans;
     if (!currentPlans.includes(plan)) continue;
-    if (canClaimPlan(plan, currentPlans) !== "ready") continue;
+    if (scheduleWaitReason(plan, currentPlans)) continue;
     if (!plan.attachments?.length) claim(plan, now);
     else if (!reading.has(plan)) void prepareDelivery(plan, now, plan.attachments);
   }

@@ -184,6 +184,7 @@ export interface CodeEditorSurfaceHandle {
 }
 
 export interface CodeHighlightRange {
+  column?: number;
   start: number;
   end: number;
   seq: number;
@@ -590,44 +591,6 @@ export const CodeEditorSurface = memo(
       };
     }, [codeContainerRef]);
 
-    // When landing on an explicit jump target line (Cmd+Click, Go to Line, file:line link), place the
-    // caret on the first non-whitespace character of the target line without disturbing centered scrollTop.
-    useLayoutEffect(() => {
-      if (!highlightLines?.flash) return;
-      if (highlightLines.seq === lastJumpHighlightSeqRef.current) return;
-      lastJumpHighlightSeqRef.current = highlightLines.seq;
-      const lineIdx = Math.max(0, Math.min(codeLines.length - 1, highlightLines.start - 1));
-      const lineText = codeLines[lineIdx] ?? "";
-      let firstNonWs = 0;
-      while (
-        firstNonWs < lineText.length &&
-        (lineText.charCodeAt(firstNonWs) === 32 || lineText.charCodeAt(firstNonWs) === 9)
-      ) {
-        firstNonWs += 1;
-      }
-      const offset = lineColToOffset(lineStarts, rawText.length, lineIdx + 1, firstNonWs);
-      if (editable) {
-        pendingSelectionRef.current = { start: offset, end: offset, scroll: false };
-      }
-      setCaretState({ start: offset, end: offset, active: true });
-    }, [codeLines, editable, highlightLines, lineStarts, rawText.length]);
-
-    // Sync pending programmatic selection into the textarea immediately after React updates its value.
-    useLayoutEffect(() => {
-      const pending = pendingSelectionRef.current;
-      if (!pending) return;
-      pendingSelectionRef.current = null;
-      const ta = textareaRef.current;
-      if (!ta) return;
-      const clampedStart = Math.max(0, Math.min(ta.value.length, pending.start));
-      const clampedEnd = Math.max(clampedStart, Math.min(ta.value.length, pending.end));
-      ta.setSelectionRange(clampedStart, clampedEnd);
-      setCaretState({ start: clampedStart, end: clampedEnd, active: true });
-      if (pending.scroll) {
-        scrollOffsetIntoView(clampedEnd);
-      }
-    });
-
     const scrollOffsetIntoView = useCallback(
       (offset: number) => {
         const container = codeContainerRef.current;
@@ -669,6 +632,41 @@ export const CodeEditorSurface = memo(
       },
       [codeContainerRef, codeLines, codeSelectionRef, lineStarts, rowHeight, stickyScopes.length, virtualRange.startIndex, virtualRange.endIndex, wrapLines],
     );
+
+    // Jump columns are one-based. A plain line jump skips indentation.
+    useLayoutEffect(() => {
+      if (!highlightLines?.flash) return;
+      if (highlightLines.seq === lastJumpHighlightSeqRef.current) return;
+      lastJumpHighlightSeqRef.current = highlightLines.seq;
+      const lineIdx = Math.max(0, Math.min(codeLines.length - 1, highlightLines.start - 1));
+      const lineText = codeLines[lineIdx] ?? "";
+      const column = highlightLines.column === undefined
+        ? lineText.match(/^[ \t]*/)![0].length
+        : Math.min(lineText.length, Math.max(0, highlightLines.column - 1));
+      const offset = lineColToOffset(lineStarts, rawText.length, lineIdx + 1, column);
+      if (editable) {
+        pendingSelectionRef.current = { start: offset, end: offset, scroll: highlightLines.column !== undefined };
+      } else if (highlightLines.column !== undefined) {
+        scrollOffsetIntoView(offset);
+      }
+      setCaretState({ start: offset, end: offset, active: true });
+    }, [codeLines, editable, highlightLines, lineStarts, rawText.length, scrollOffsetIntoView]);
+
+    // Sync pending programmatic selection into the textarea immediately after React updates its value.
+    useLayoutEffect(() => {
+      const pending = pendingSelectionRef.current;
+      if (!pending) return;
+      pendingSelectionRef.current = null;
+      const ta = textareaRef.current;
+      if (!ta) return;
+      const clampedStart = Math.max(0, Math.min(ta.value.length, pending.start));
+      const clampedEnd = Math.max(clampedStart, Math.min(ta.value.length, pending.end));
+      ta.setSelectionRange(clampedStart, clampedEnd);
+      setCaretState({ start: clampedStart, end: clampedEnd, active: true });
+      if (pending.scroll) {
+        scrollOffsetIntoView(clampedEnd);
+      }
+    });
 
     useLayoutEffect(() => {
       const offset = pendingRevealRef.current;

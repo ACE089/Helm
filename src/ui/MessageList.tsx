@@ -1995,6 +1995,8 @@ const UserItemView = memo(function UserItemView({
       className={`${item.inlineReply ? "" : "chat-question"} group flex min-w-0 flex-col items-end gap-1.5 ${highlighted ? "chat-turn-highlight" : ""}`}
     >
       <UserMessageAttachments
+        tabId={tabId}
+        cwd={cwd}
         media={mediaItems}
         files={pillAttachments}
         onPreview={setPreviewMediaIndex}

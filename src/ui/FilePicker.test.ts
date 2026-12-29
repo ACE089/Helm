@@ -14,6 +14,10 @@ import {
   formatExternalEntryFooter,
   formatExternalEntryLocation,
   parseQuickOpenQuery,
+  quickOpenKey,
+  selectedQuickOpenIndex,
+  startPickerSearch,
+  type QuickOpenItem,
   shouldIncludeHiddenForQuery,
 } from "./FilePicker";
 import { FileTypeBadge } from "./FileTypeBadge";
@@ -33,12 +37,52 @@ describe("FilePicker query helpers", () => {
     expect(parseQuickOpenQuery("TaskPayloadDTO:12:4")).toEqual({
       query: "TaskPayloadDTO",
       line: 12,
+      column: 4,
       endLine: undefined,
     });
     expect(parseQuickOpenQuery("com.example.domain.TaskPayloadDTO")).toEqual({
       query: "com.example.domain.TaskPayloadDTO",
     });
     expect(parseQuickOpenQuery("   ")).toEqual({ query: "" });
+  });
+
+  it("keeps the keyboard target when workspace results arrive after dependencies", () => {
+    const beta: QuickOpenItem = { kind: "external", entry: {
+      path: "jar:/lib/demo.jar!Beta.class", displayPath: "Beta.class",
+      name: "Beta.class", origin: "demo", ecosystem: "jvm", isDecompiled: true,
+    } };
+    const alpha: QuickOpenItem = { kind: "workspace", entry: {
+      path: "src/Alpha.java", name: "Alpha.java", size: 0, isDir: false, isHidden: false,
+    } };
+    const key = quickOpenKey(beta);
+    expect(selectedQuickOpenIndex([beta], key)).toBe(0);
+    expect(selectedQuickOpenIndex([alpha, beta], key)).toBe(1);
+    expect(selectedQuickOpenIndex([alpha, beta], null)).toBe(0);
+    expect(selectedQuickOpenIndex([alpha], key)).toBe(0);
+  });
+
+  it("cancels in-flight work and ignores results even if cancellation arrives late", async () => {
+    const { bridge } = await import("../bridge");
+    const cancel = vi.spyOn(bridge, "cancelFileSearch");
+    const show = vi.fn();
+    let finish!: (rows: string[]) => void;
+    const search = vi.fn((_id: string) => new Promise<string[]>(resolve => { finish = resolve; }));
+    vi.useFakeTimers();
+    try {
+      startPickerSearch(100, search, show, show)();
+      await vi.advanceTimersByTimeAsync(110);
+      expect(search).not.toHaveBeenCalled();
+      const stop = startPickerSearch(100, search, show, show);
+      await vi.advanceTimersByTimeAsync(110);
+      stop();
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(search.mock.calls[0][0]);
+      finish(["stale"]);
+      await Promise.resolve();
+      expect(show).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      cancel.mockRestore();
+    }
   });
 
   it("includes hidden workspace files only when query targets dotfiles", () => {

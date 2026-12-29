@@ -471,6 +471,14 @@ export function IconSliders(props: IconProps) {
   );
 }
 
+export function IconChevronLeft(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="m14.5 6.5-5.5 5.5 5.5 5.5" />
+    </Svg>
+  );
+}
+
 export function IconChevronRight(props: IconProps) {
   return (
     <Svg {...props}>

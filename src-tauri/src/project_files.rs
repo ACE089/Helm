@@ -6,6 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 
+mod name_index;
+pub use name_index::search_workspace_files;
+
 const MAX_RESULTS: usize = 50;
 const MAX_SEARCH_RESULTS: usize = 200;
 const MAX_SCANNED_ENTRIES: usize = 20_000;
@@ -96,6 +99,7 @@ pub struct WorkspaceSymbolMatch {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceTextMatch {
+    pub column: usize,
     pub path: String,
     pub name: String,
     pub line: usize,
@@ -451,103 +455,6 @@ pub fn list_workspace_dir(
     Ok(entries)
 }
 
-pub fn search_workspace_files(
-    cwd: &Path,
-    query: &str,
-    show_hidden: bool,
-) -> Result<Vec<WorkspaceFileEntry>, ProjectFileError> {
-    let canon_cwd = canonicalize_cwd(cwd)?;
-    let raw_query = query.trim();
-    let needle = raw_query.to_lowercase();
-    let allow_camel = raw_query.len() >= 2
-        && raw_query.is_ascii()
-        && !raw_query.contains('/')
-        && !raw_query.contains('\\')
-        && !raw_query.contains('.');
-    let walker = ignore::WalkBuilder::new(&canon_cwd)
-        .standard_filters(true)
-        .hidden(!show_hidden)
-        .filter_entry(|entry| entry.depth() == 0 || entry.file_name().to_str() != Some(".git"))
-        .build();
-
-    struct SearchCandidate {
-        entry: WorkspaceFileEntry,
-        abs_path: PathBuf,
-        rank: (u8, bool, usize, String),
-    }
-
-    let mut candidates = Vec::new();
-    for dir_entry in walker.flatten().take(MAX_SCANNED_ENTRIES) {
-        if dir_entry.depth() == 0 {
-            continue;
-        }
-        let Some(ft) = dir_entry.file_type() else {
-            continue;
-        };
-        let Some((is_dir, _)) = classify_entry_kind(dir_entry.path(), &ft, &canon_cwd, false) else {
-            continue;
-        };
-
-        let Ok(rel) = dir_entry.path().strip_prefix(&canon_cwd) else {
-            continue;
-        };
-        let rel_str = to_posix_rel(rel);
-        if rel_str.is_empty() {
-            continue;
-        }
-        let name = dir_entry.file_name().to_string_lossy().into_owned();
-        let rel_lower = rel_str.to_lowercase();
-        let name_lower = name.to_lowercase();
-
-        let match_tier = if needle.is_empty() || name_lower == needle {
-            Some(0)
-        } else if name_lower.starts_with(&needle) {
-            Some(1)
-        } else if name_lower.contains(&needle) {
-            Some(2)
-        } else if rel_lower.contains(&needle) {
-            Some(3)
-        } else if allow_camel && !is_dir {
-            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
-            crate::external_deps::matches_camel_case(stem, raw_query).then_some(4)
-        } else {
-            None
-        };
-        let Some(match_tier) = match_tier else {
-            continue;
-        };
-
-        let is_hidden = rel_str.split('/').any(|seg| seg.starts_with('.'));
-        let depth = rel_str.matches('/').count();
-        let rank = (match_tier, is_dir, depth, rel_lower);
-        candidates.push(SearchCandidate {
-            entry: WorkspaceFileEntry {
-                name,
-                path: rel_str,
-                is_dir,
-                size: None,
-                is_hidden,
-            },
-            abs_path: dir_entry.into_path(),
-            rank,
-        });
-    }
-
-    candidates.sort_by(|a, b| a.rank.cmp(&b.rank));
-    candidates.truncate(MAX_SEARCH_RESULTS);
-
-    let results = candidates
-        .into_iter()
-        .map(|mut candidate| {
-            if !candidate.entry.is_dir {
-                candidate.entry.size = fs::metadata(&candidate.abs_path).ok().map(|m| m.len());
-            }
-            candidate.entry
-        })
-        .collect();
-    Ok(results)
-}
-
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -748,6 +655,7 @@ fn is_likely_test_path(rel_path: &str) -> bool {
 }
 
 pub fn search_workspace_text(
+    search: &crate::file_search::Search,
     cwd: &Path,
     query: &str,
     case_sensitive: bool,
@@ -800,6 +708,9 @@ pub fn search_workspace_text(
         let hit_cap = &hit_cap;
 
         Box::new(move |entry| {
+            if search.cancelled() {
+                return ignore::WalkState::Quit;
+            }
             if collected_count.load(Ordering::Relaxed) >= MAX_TEXT_SEARCH_COLLECTED
                 || started.elapsed() >= budget
             {
@@ -860,6 +771,9 @@ pub fn search_workspace_text(
 
             let mut local_matches = Vec::new();
             for (idx, raw_line) in content.lines().enumerate() {
+                if search.cancelled() {
+                    return ignore::WalkState::Quit;
+                }
                 if let Some((b_start, b_end)) = find_line_text_match(
                     raw_line,
                     query,
@@ -875,6 +789,7 @@ pub fn search_workspace_text(
                     let (line_text, match_start, match_end) =
                         build_text_line_preview(raw_line, b_start, b_end);
                     local_matches.push(WorkspaceTextMatch {
+                        column: raw_line[..b_start].encode_utf16().count() + 1,
                         path: rel_str.clone(),
                         name: file_name.clone(),
                         line: idx + 1,
@@ -1782,7 +1697,7 @@ pub fn write_workspace_file(
 mod tests {
     use super::*;
 
-    fn temp_workspace(label: &str) -> PathBuf {
+    pub(super) fn temp_workspace(label: &str) -> PathBuf {
         let unique = format!(
             "helm-project-files-{label}-{}-{}",
             std::process::id(),
@@ -1929,21 +1844,21 @@ mod tests {
         fs::write(root.join("src/bridge/types.ts"), b"export {}").unwrap();
         fs::write(root.join("src/App.tsx"), b"export {}").unwrap();
 
-        let no_hidden = search_workspace_files(&root, "ts", false).unwrap();
+        let no_hidden = search_workspace_files(&root, "ts", false, &Default::default(), None, &[]).unwrap();
         let no_hidden_paths: Vec<&str> = no_hidden.iter().map(|e| e.path.as_str()).collect();
         assert!(no_hidden_paths.contains(&"src/bridge/types.ts"));
         assert!(no_hidden_paths.contains(&"src/App.tsx"));
         assert!(!no_hidden_paths.contains(&"ignored_dir/secret.ts"));
 
-        let no_hidden_settings = search_workspace_files(&root, "settings", false).unwrap();
+        let no_hidden_settings = search_workspace_files(&root, "settings", false, &Default::default(), None, &[]).unwrap();
         assert!(no_hidden_settings.is_empty());
 
-        let with_hidden = search_workspace_files(&root, "settings", true).unwrap();
+        let with_hidden = search_workspace_files(&root, "settings", true, &Default::default(), None, &[]).unwrap();
         assert_eq!(with_hidden.len(), 1);
         assert_eq!(with_hidden[0].path, ".claude/settings.json");
         assert!(with_hidden[0].is_hidden);
 
-        let git_internals = search_workspace_files(&root, "HEAD", true).unwrap();
+        let git_internals = search_workspace_files(&root, "HEAD", true, &Default::default(), None, &[]).unwrap();
         assert!(git_internals.is_empty());
 
         fs::remove_dir_all(&root).unwrap();
@@ -2604,7 +2519,7 @@ public class SessionSearchFilterTest {
         fs::write(root.join("repo-b/src/binary.bin"), b"TaskRunner\0binary").unwrap();
 
         // 1. Default case-insensitive search finds both repos, skips ignored + binary, ranks prod before test
-        let res = search_workspace_text(&root, "taskrunner", false, false, false).unwrap();
+        let res = search_workspace_text(&Default::default(), &root, "taskrunner", false, false, false).unwrap();
         assert!(!res.truncated);
         let paths: Vec<&str> = res.matches.iter().map(|m| m.path.as_str()).collect();
         assert!(paths.contains(&"repo-a/src/Service.java"));
@@ -2632,14 +2547,15 @@ public class SessionSearchFilterTest {
         let utf16: Vec<u16> = cjk_match.line_text.encode_utf16().collect();
         let sliced = String::from_utf16(&utf16[cjk_match.match_start..cjk_match.match_end]).unwrap();
         assert_eq!(sliced, "TaskRunner");
+        assert_eq!(cjk_match.column, "// 任务调度 ".encode_utf16().count() + 1);
 
         // 2. Case-sensitive search skips lowercase `taskrunner` in worker.ts
-        let cs = search_workspace_text(&root, "TaskRunner", true, false, false).unwrap();
+        let cs = search_workspace_text(&Default::default(), &root, "TaskRunner", true, false, false).unwrap();
         assert!(!cs.matches.iter().any(|m| m.path == "repo-b/src/worker.ts"));
         assert!(cs.matches.iter().any(|m| m.path == "repo-a/src/Service.java"));
 
         // 3. Whole-word search on line 3 skips `TaskRunnerService` and hits `TaskRunner`
-        let ww = search_workspace_text(&root, "TaskRunner", true, true, false).unwrap();
+        let ww = search_workspace_text(&Default::default(), &root, "TaskRunner", true, true, false).unwrap();
         let line3 = ww
             .matches
             .iter()
@@ -2651,7 +2567,7 @@ public class SessionSearchFilterTest {
         assert!(line3.match_start > line3.line_text.find("TaskRunnerService").unwrap());
 
         // 4. Unicode query (Chinese text)
-        let zh = search_workspace_text(&root, "任务调度", false, false, false).unwrap();
+        let zh = search_workspace_text(&Default::default(), &root, "任务调度", false, false, false).unwrap();
         assert_eq!(zh.matches.len(), 1);
         let utf16_zh: Vec<u16> = zh.matches[0].line_text.encode_utf16().collect();
         let sliced_zh =
@@ -2663,13 +2579,41 @@ public class SessionSearchFilterTest {
     }
 
     #[test]
+    fn quick_open_prioritizes_recent_edits_and_current_repo_before_truncation() {
+        let root = temp_workspace("quick-open");
+        for dir in ["a/.git", "group/b/.git", "group/b/src"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for name in ["a/App.ts", "group/b/src/App.ts", "a/AppEdited.ts", "group/b/src/MyApp.ts"] {
+            fs::write(root.join(name), "").unwrap();
+        }
+        for i in 0..MAX_SEARCH_RESULTS {
+            fs::write(root.join(format!("a/App{i}.ts")), "").unwrap();
+        }
+        let recent = ["group/b/src/MyApp.ts".into()];
+        let changed = ["a/AppEdited.ts".into()];
+        let search = crate::file_search::Search::default();
+        let hits = search_workspace_files(&root, "App", false, &search, Some(&recent), &changed).unwrap();
+        assert_eq!(hits.len(), MAX_SEARCH_RESULTS);
+        assert_eq!(hits[0].path, recent[0]);
+        assert_eq!(hits[1].path, changed[0]);
+        assert_eq!(hits[2].path, "group/b/src/App.ts");
+        assert_eq!(hits[3].path, "a/App.ts");
+        let cancelled = crate::file_search::Search::new(Some("stop-quick-open".into()));
+        crate::file_search::Search::cancel("stop-quick-open");
+        assert!(search_workspace_files(&root, "App", false, &cancelled, Some(&recent), &[]).unwrap().is_empty());
+        assert!(search_workspace_text(&cancelled, &root, "App", false, false, false).unwrap().matches.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn search_workspace_files_supports_camel_case_queries() {
         let root = temp_workspace("camel-files");
         fs::create_dir_all(root.join("src/ui")).unwrap();
         fs::write(root.join("src/ui/FilePicker.tsx"), "export {}").unwrap();
         fs::write(root.join("src/ui/App.tsx"), "export {}").unwrap();
 
-        let hits = search_workspace_files(&root, "FP", false).unwrap();
+        let hits = search_workspace_files(&root, "FP", false, &Default::default(), None, &[]).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "src/ui/FilePicker.tsx");
 

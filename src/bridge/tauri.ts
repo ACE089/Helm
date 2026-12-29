@@ -25,6 +25,7 @@ import type {
   GitDiffBlame,
   GitDiffHunk,
   GitBranchInfo,
+  GitBranchComparison,
   GitCommitDetail,
   GitCommitLogPage,
   GitCommitResult,
@@ -340,18 +341,20 @@ export function createTauriBridge(): Bridge {
       }),
     listWorkspaceDir: (cwd, relDir, showHidden) =>
       invoke<WorkspaceFileEntry[]>("list_workspace_dir", { cwd, relDir, showHidden }),
-    searchWorkspaceFiles: (cwd, query, showHidden, exactType) =>
-      invoke<WorkspaceFileEntry[]>("search_workspace_files", { cwd, query, showHidden, exactType }),
+    cancelFileSearch: (requestId) => invoke<void>("cancel_file_search", { requestId }),
+    searchWorkspaceFiles: (cwd, query, showHidden, exactType, options) =>
+      invoke<WorkspaceFileEntry[]>("search_workspace_files", { cwd, query, showHidden, exactType, ...options }),
     searchWorkspaceText: (cwd, query, opts) =>
       invoke<WorkspaceTextSearchResult>("search_workspace_text", {
+        requestId: opts?.requestId,
         cwd,
         query,
         caseSensitive: opts?.caseSensitive ?? false,
         wholeWord: opts?.wholeWord ?? false,
         showHidden: opts?.showHidden ?? false,
       }),
-    searchExternalDependencies: (cwd, query) =>
-      invoke<ExternalDependencyEntry[]>("search_external_dependencies", { cwd, query }),
+    searchExternalDependencies: (cwd, query, requestId) =>
+      invoke<ExternalDependencyEntry[]>("search_external_dependencies", { cwd, query, requestId }),
     searchWorkspaceSymbol: (cwd, symbol, mode, opts) =>
       invoke<WorkspaceSymbolMatch[]>("search_workspace_symbol", {
         cwd,
@@ -495,13 +498,16 @@ export function createTauriBridge(): Bridge {
     gitPushTarget: (cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string) =>
       invoke<GitSyncResult>("git_push_target", { cwd, repoRelPath, target, expectedHead })
         .then(result => ({ ...result, output: localizeBackendMessage(result.output) })),
-    gitCommitLog: (cwd: string, repoRelPath: string, limit?: number, skip?: number) =>
+    gitCommitLog: (cwd, repoRelPath, limit, skip, targetRef) =>
       invoke<GitCommitLogPage>("git_commit_log", {
         cwd,
         repoRelPath,
+        targetRef: targetRef ?? null,
         limit: limit ?? null,
         skip: skip ?? null,
       }),
+    gitCompareBranch: (cwd, repoRelPath, baseRef, targetRef) =>
+      invoke<GitBranchComparison>("git_compare_branch", { cwd, repoRelPath, baseRef, targetRef }),
     gitCommitDetail: (cwd: string, repoRelPath: string, hash: string) =>
       invoke<GitCommitDetail>("git_commit_detail", { cwd, repoRelPath, hash }),
     gitResetCommit: (

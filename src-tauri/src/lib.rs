@@ -36,6 +36,7 @@ pub mod media;
 mod plugins;
 mod power;
 pub mod preview;
+mod file_search;
 mod project_files;
 mod quota;
 mod session_path;
@@ -369,6 +370,7 @@ pub fn run() {
         commands::list_extensions,
         commands::list_project_files,
         commands::list_workspace_dir,
+        commands::cancel_file_search,
         commands::search_workspace_files,
         commands::search_workspace_text,
         commands::search_external_dependencies,
@@ -423,6 +425,7 @@ pub fn run() {
         commands::git_push_target,
         commands::git_changed_count,
         commands::git_commit_log,
+        commands::git_compare_branch,
         commands::git_commit_detail,
         commands::git_reset_commit,
         commands::git_revert_commit,
@@ -532,6 +535,7 @@ pub fn run() {
         commands::list_extensions,
         commands::list_project_files,
         commands::list_workspace_dir,
+        commands::cancel_file_search,
         commands::search_workspace_files,
         commands::search_workspace_text,
         commands::search_external_dependencies,
@@ -586,6 +590,7 @@ pub fn run() {
         commands::git_push_target,
         commands::git_changed_count,
         commands::git_commit_log,
+        commands::git_compare_branch,
         commands::git_commit_detail,
         commands::git_reset_commit,
         commands::git_revert_commit,

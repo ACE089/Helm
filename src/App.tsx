@@ -427,24 +427,30 @@ export default function App() {
       {providerOpen && <ProviderPanel />}
       <WorktreeDialogHost />
       {toast && (
-        <button
+        <div
           key={toast.id}
-          type="button"
           role="status"
           aria-live="polite"
-          onClick={() => dismissToast()}
-          title={msg("点击关闭")}
-          className="popover-panel toast-enter fixed left-1/2 top-14 z-50 flex max-w-[min(480px,90vw)] -translate-x-1/2 items-center gap-2 rounded-2xl px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
+          className="popover-panel toast-enter fixed left-1/2 top-14 z-50 flex max-w-[min(480px,90vw)] -translate-x-1/2 items-center gap-1 rounded-2xl px-1.5 py-1 text-ui-sm font-medium text-ink"
         >
-          {toast.level === "error" ? (
-            <IconAlertCircle size={14} className="shrink-0 text-danger" />
-          ) : toast.level === "warn" ? (
-            <IconAlertCircle size={14} className="shrink-0 text-warn" />
-          ) : (
-            <IconCheckCircle size={14} className="shrink-0 text-ok" />
+          <button type="button" onClick={dismissToast} title={msg("点击关闭")}
+            className="flex min-w-0 items-center gap-2 rounded-xl px-2 py-0.5 transition-colors hover:bg-hover">
+            {toast.level === "error" ? (
+              <IconAlertCircle size={14} className="shrink-0 text-danger" />
+            ) : toast.level === "warn" ? (
+              <IconAlertCircle size={14} className="shrink-0 text-warn" />
+            ) : (
+              <IconCheckCircle size={14} className="shrink-0 text-ok" />
+            )}
+            <span className="line-clamp-4 min-w-0 text-left [overflow-wrap:anywhere]">{toast.text}</span>
+          </button>
+          {toast.action && (
+            <button type="button" className="shrink-0 rounded-xl px-2 py-0.5 text-blue transition-colors hover:bg-hover"
+              onClick={() => { dismissToast(); toast.action?.run(); }}>
+              {toast.action.label}
+            </button>
           )}
-          <span className="line-clamp-4 min-w-0 text-left [overflow-wrap:anywhere]">{toast.text}</span>
-        </button>
+        </div>
       )}
     </div>
   );

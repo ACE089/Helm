@@ -50,7 +50,7 @@ import { ScheduleEditor, initialScheduleCwd } from "./ui/ScheduleEditor";
 import { readAttachments } from "./schedule-images";
 import { scheduleRuntime } from "./ui/ScheduleRuntimePicker";
 import { IconArrowRight, IconSideChat } from "./ui/Icons";
-import { SchedulesPage } from "./ui/SchedulesPage";
+import { runLabel, scheduleGroup, SchedulesPage } from "./ui/SchedulesPage";
 
 const STORAGE_KEY = "helm.scheduled-messages.v1";
 const storage = new Map<string, string>();
@@ -448,6 +448,8 @@ describe("scheduled messages store & lifecycle", () => {
     await waitFor(() => plan().runs[0]?.status === "failed");
     expect(inspect).toHaveBeenCalledExactlyOnceWith(file.path);
     expect(plan().runs[0].error).toContain(file.name);
+    expect(plan().runs[0].issue).toBe("attachment");
+    expect(runLabel(plan().runs[0])).toBe("附件不可用");
     expect(start).not.toHaveBeenCalled();
   });
 
@@ -583,6 +585,8 @@ describe("scheduled messages store & lifecycle", () => {
       expect(useSchedules.getState().plans[0].status).toBe("active");
       expect(useSchedules.getState().plans[0].runs).toHaveLength(0);
 
+      const plans = useSchedules.getState().plans;
+      expect(scheduleStore.scheduleWaitReason(plans[0], plans)).toBe("slot");
       // Once the busy tab exits, installSchedules wakes up and launches the waiting schedule.
       const startSpy = vi.spyOn(mockBridge, "startSession").mockResolvedValue();
       const sendSpy = vi.spyOn(mockBridge, "sendUserMessage").mockResolvedValue();
@@ -597,8 +601,18 @@ describe("scheduled messages store & lifecycle", () => {
       }));
       await waitFor(() => sendSpy.mock.calls.length === 1);
       expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(scheduleGroup(useSchedules.getState().plans[0])).toBe("running");
       expect(useSchedules.getState().plans[0].status).toBe("completed");
       expect(useSchedules.getState().plans[0].runs).toHaveLength(1);
+      expect(scheduleGroup({
+        ...useSchedules.getState().plans[0],
+        status: "active",
+      })).toBe("running");
+      expect(scheduleGroup({
+        ...useSchedules.getState().plans[0],
+        status: "active",
+        runs: [{ ...useSchedules.getState().plans[0].runs[0], status: "completed" }],
+      })).toBe("active");
     } finally {
       dispose();
     }
@@ -765,6 +779,9 @@ describe("session-targeted scheduled messages (Composer current chat)", () => {
         const run = () => useSchedules.getState().plans[0].runs[0];
         await waitFor(() => run()?.status === "failed");
         expect(attempt).toHaveBeenCalledTimes(1);
+        expect(run().issue).toBe(method === "sendUserMessage" ? "uncertain" : undefined);
+        expect(runLabel(run())).toBe(method === "sendUserMessage" ? "发送结果未确认" : "失败");
+        expect(scheduleGroup(useSchedules.getState().plans[0])).toBe("completed");
         const tab = useApp.getState().tabs[run().tabId];
         expect(tab.queuedPrompts).toEqual([]);
         expect(tab.chat.items.some((item) => item.kind === "user")).toBe(false);
@@ -934,6 +951,11 @@ describe("session-targeted scheduled messages (Composer current chat)", () => {
       }));
       await new Promise((r) => setTimeout(r, 30));
 
+      const reason = () => {
+        const { plans } = useSchedules.getState();
+        return scheduleStore.scheduleWaitReason(plans[0], plans);
+      };
+      expect(reason()).toBe("reply");
       // Still waiting while running.
       expect(useSchedules.getState().plans[0].runs).toHaveLength(0);
       expect(prompts).not.toHaveBeenCalled();
@@ -954,6 +976,7 @@ describe("session-targeted scheduled messages (Composer current chat)", () => {
       await new Promise((r) => setTimeout(r, 30));
       expect(useSchedules.getState().plans[0].runs).toHaveLength(0);
 
+      expect(reason()).toBe("permission");
       // Clear pending but leave a queued prompt — must still wait.
       useApp.setState((s) => ({
         tabs: {
@@ -967,6 +990,10 @@ describe("session-targeted scheduled messages (Composer current chat)", () => {
       await new Promise((r) => setTimeout(r, 30));
       expect(useSchedules.getState().plans[0].runs).toHaveLength(0);
 
+      expect(reason()).toBe("queue");
+      useApp.setState(s => ({ tabs: { [tabId]: { ...s.tabs[tabId], restoring: true } } }));
+      expect(reason()).toBe("history");
+      useApp.setState(s => ({ tabs: { [tabId]: { ...s.tabs[tabId], restoring: false } } }));
       // Once queue drains and tab is idle, schedule wakes up and delivers on the already-live tab even with maxLiveProcesses=1.
       useApp.setState((s) => ({
         tabs: { [tabId]: { ...s.tabs[tabId], queuedPrompts: [] } },

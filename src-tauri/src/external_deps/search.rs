@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::file_search::Search;
 use crate::project_files::{
     canonicalize_cwd, find_jdk_source_zip, friendly_external_display_path,
     is_sensitive_external_path, to_posix_rel, validate_jdk_source, ProjectFileError,
@@ -182,18 +183,30 @@ fn external_index_cache() -> &'static Mutex<ExternalIndexCache> {
 // ---------------------------------------------------------------------------
 
 pub fn search_external_dependencies(
+    search: &Search,
     cwd: &Path,
     query: &str,
 ) -> Result<Vec<ExternalDependencyEntry>, ProjectFileError> {
     let env = EnvContext::from_process_env();
-    search_external_dependencies_with_env(cwd, query, &env, true)
+    search_with_context(cwd, query, &env, true, search)
 }
 
-pub(crate) fn search_external_dependencies_with_env(
+#[cfg(test)]
+fn search_external_dependencies_with_env(
     cwd: &Path,
     query: &str,
     env: &EnvContext,
     use_cache: bool,
+) -> Result<Vec<ExternalDependencyEntry>, ProjectFileError> {
+    search_with_context(cwd, query, env, use_cache, &Search::default())
+}
+
+fn search_with_context(
+    cwd: &Path,
+    query: &str,
+    env: &EnvContext,
+    use_cache: bool,
+    search: &Search,
 ) -> Result<Vec<ExternalDependencyEntry>, ProjectFileError> {
     let canon_cwd = canonicalize_cwd(cwd)?;
     let trimmed = query.trim();
@@ -214,17 +227,20 @@ pub(crate) fn search_external_dependencies_with_env(
         if let Some(hit) = cached {
             hit
         } else {
-            let built = Arc::new(build_external_dep_index(&canon_cwd, env));
+            let built = Arc::new(build_external_dep_index(&canon_cwd, env, search));
+            if search.cancelled() {
+                return Ok(Vec::new());
+            }
             if let Ok(mut cache) = external_index_cache().lock() {
                 cache.insert(cache_key, Arc::clone(&built));
             }
             built
         }
     } else {
-        Arc::new(build_external_dep_index(&canon_cwd, env))
+        Arc::new(build_external_dep_index(&canon_cwd, env, search))
     };
 
-    Ok(query_external_index(&index, trimmed))
+    Ok(query_external_index(&index, trimmed, search))
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +382,7 @@ fn match_entry_tier(
     None
 }
 
-fn query_external_index(index: &ExternalDepIndex, query: &str) -> Vec<ExternalDependencyEntry> {
+fn query_external_index(index: &ExternalDepIndex, query: &str, search: &Search) -> Vec<ExternalDependencyEntry> {
     let q_lower = query.to_lowercase();
     let stripped_ext = strip_known_ext(&q_lower);
     let q_stem = if stripped_ext != q_lower {
@@ -392,6 +408,9 @@ fn query_external_index(index: &ExternalDepIndex, query: &str) -> Vec<ExternalDe
 
     let mut ranked: Vec<(u8, u8, bool, usize, usize)> = Vec::new();
     for (idx, entry) in index.entries.iter().enumerate() {
+        if search.cancelled() {
+            return Vec::new();
+        }
         if let Some(tier) =
             match_entry_tier(entry, query, &q_lower, q_stem, &q_slash, allow_camel)
         {
@@ -428,6 +447,7 @@ fn query_external_index(index: &ExternalDepIndex, query: &str) -> Vec<ExternalDe
 // ---------------------------------------------------------------------------
 
 struct IndexBuilder<'a> {
+    search: &'a Search,
     canon_cwd: &'a Path,
     env: &'a EnvContext,
     started_at: Instant,
@@ -439,7 +459,7 @@ struct IndexBuilder<'a> {
 }
 
 impl<'a> IndexBuilder<'a> {
-    fn new(canon_cwd: &'a Path, env: &'a EnvContext) -> Self {
+    fn new(canon_cwd: &'a Path, env: &'a EnvContext, search: &'a Search) -> Self {
         let mut allowed_jar_roots = vec![canon_cwd.to_path_buf()];
         if let Some(m2) = env.maven_repo_root() {
             if let Ok(c) = fs::canonicalize(&m2) {
@@ -460,6 +480,7 @@ impl<'a> IndexBuilder<'a> {
             }
         }
         Self {
+            search,
             canon_cwd,
             env,
             started_at: Instant::now(),
@@ -472,7 +493,8 @@ impl<'a> IndexBuilder<'a> {
     }
 
     fn budget_exhausted(&self) -> bool {
-        self.entries.len() >= MAX_TOTAL_EXTERNAL_ENTRIES
+        self.search.cancelled()
+            || self.entries.len() >= MAX_TOTAL_EXTERNAL_ENTRIES
             || self.started_at.elapsed() >= INDEX_BUILD_BUDGET
     }
 
@@ -571,7 +593,7 @@ fn is_skipped_manifest_walk_dir(name: &str) -> bool {
         )
 }
 
-fn discover_workspace_manifest_dirs(canon_cwd: &Path) -> Vec<PathBuf> {
+fn discover_workspace_manifest_dirs(canon_cwd: &Path, search: &Search) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
@@ -580,6 +602,9 @@ fn discover_workspace_manifest_dirs(canon_cwd: &Path) -> Vec<PathBuf> {
     queue.push_back((canon_cwd.to_path_buf(), 0));
 
     while let Some((dir, depth)) = queue.pop_front() {
+        if search.cancelled() {
+            break;
+        }
         if dirs.len() >= MAX_MANIFEST_SCAN_DIRS || depth >= MAX_MANIFEST_SCAN_DEPTH {
             continue;
         }
@@ -650,9 +675,9 @@ fn discover_workspace_manifest_dirs(canon_cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn build_external_dep_index(canon_cwd: &Path, env: &EnvContext) -> ExternalDepIndex {
-    let mut builder = IndexBuilder::new(canon_cwd, env);
-    let manifest_dirs = discover_workspace_manifest_dirs(canon_cwd);
+fn build_external_dep_index(canon_cwd: &Path, env: &EnvContext, search: &Search) -> ExternalDepIndex {
+    let mut builder = IndexBuilder::new(canon_cwd, env, search);
+    let manifest_dirs = discover_workspace_manifest_dirs(canon_cwd, search);
 
     index_jvm_dependencies(&mut builder, &manifest_dirs);
     if !builder.budget_exhausted() {
@@ -1422,7 +1447,7 @@ fn index_jar_pair(
                 );
                 let mut count = 0usize;
                 let _ = zip_scan_cd(&canon, |entry| {
-                    if count >= MAX_ENTRIES_PER_JAR || builder.entries.len() >= MAX_TOTAL_EXTERNAL_ENTRIES
+                    if count >= MAX_ENTRIES_PER_JAR || builder.budget_exhausted()
                     {
                         return true;
                     }
@@ -1459,7 +1484,7 @@ fn index_jar_pair(
                 );
                 let mut count = 0usize;
                 let _ = zip_scan_cd(&canon, |entry| {
-                    if count >= MAX_ENTRIES_PER_JAR || builder.entries.len() >= MAX_TOTAL_EXTERNAL_ENTRIES
+                    if count >= MAX_ENTRIES_PER_JAR || builder.budget_exhausted()
                     {
                         return true;
                     }
@@ -1505,7 +1530,7 @@ fn index_jdk_sources(builder: &mut IndexBuilder<'_>) {
     let mut seen: HashSet<String> = HashSet::new();
     let mut count = 0usize;
     let _ = zip_scan_cd(&src_zip, |entry| {
-        if count >= MAX_JDK_ENTRIES || builder.entries.len() >= MAX_TOTAL_EXTERNAL_ENTRIES {
+        if count >= MAX_JDK_ENTRIES || builder.budget_exhausted() {
             return true;
         }
         if !entry.ends_with(".java") {
@@ -1564,6 +1589,9 @@ fn index_jvm_dependencies(builder: &mut IndexBuilder<'_>, manifest_dirs: &[PathB
     let mut has_jvm_project = false;
 
     for dir in manifest_dirs {
+        if builder.budget_exhausted() {
+            break;
+        }
         let pom_path = dir.join("pom.xml");
         if pom_path.is_file() {
             has_jvm_project = true;
@@ -1848,6 +1876,9 @@ fn index_rust_dependencies(builder: &mut IndexBuilder<'_>, manifest_dirs: &[Path
     let mut direct_names: HashSet<String> = HashSet::new();
     let mut lock_pkgs = Vec::new();
     for dir in manifest_dirs {
+        if builder.budget_exhausted() {
+            break;
+        }
         let toml_path = dir.join("Cargo.toml");
         if toml_path.is_file() {
             builder.watch_file(toml_path.clone());
@@ -1929,6 +1960,9 @@ fn index_go_dependencies(builder: &mut IndexBuilder<'_>, manifest_dirs: &[PathBu
     let mod_cache = builder.env.go_mod_cache();
 
     for dir in manifest_dirs {
+        if builder.budget_exhausted() {
+            break;
+        }
         let gomod_path = dir.join("go.mod");
         if !gomod_path.is_file() {
             continue;
@@ -2014,6 +2048,9 @@ fn index_go_dependencies(builder: &mut IndexBuilder<'_>, manifest_dirs: &[PathBu
 fn index_python_dependencies(builder: &mut IndexBuilder<'_>, manifest_dirs: &[PathBuf]) {
     let mut has_python = false;
     for dir in manifest_dirs {
+        if builder.budget_exhausted() {
+            break;
+        }
         for manifest in ["pyproject.toml", "requirements.txt", "poetry.lock", "uv.lock"] {
             let p = dir.join(manifest);
             if p.is_file() {
@@ -2036,6 +2073,9 @@ fn index_python_dependencies(builder: &mut IndexBuilder<'_>, manifest_dirs: &[Pa
     let mut root_dirs: Vec<PathBuf> = Vec::new();
     let mut seen_roots: HashSet<PathBuf> = HashSet::new();
     for dir in manifest_dirs {
+        if builder.budget_exhausted() {
+            break;
+        }
         for venv in [".venv", "venv", ".env", "env"] {
             let vdir = dir.join(venv);
             if vdir.is_dir() {

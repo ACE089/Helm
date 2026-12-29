@@ -22,7 +22,7 @@
 .popover-panel.rounded-\[10px\] { --sq-r: 12px; }
 :where(.mention-deck__menu, .queued-dock) { --sq-r: 16px; }
 :where(.task-card, .router-batch-card, .router-proposal-card, .repo-card,
-  .git-menu, .git-history-action-menu, .git-history-files-card, .git-history-body-card,
+  .git-menu,
   .merge-picker-menu, .reorder-preview, .automation-start, .automation-templates) { --sq-r: 14px; }
 :where(.merge-card, .merge-choice-card, .merge-stale-card, .project-card-face,
   .sidebar-update, .drawer-group) { --sq-r: 13px; }
@@ -37,8 +37,8 @@
 @supports (corner-shape: superellipse(1.7)) {
   :where(.helm-sheet, .helm-fullscreen-main, .helm-card, .composer-card, .popover-panel,
     .mention-deck__menu, .queued-dock, .task-card, .repo-card, .u-card, .u-empty,
-    .git-modal, .git-menu, .git-history-files-card, .git-history-body-card,
-    .git-history-action-menu, .helm-modal-panel, .merge-card, .merge-confirm,
+    .git-modal, .git-menu,
+    .helm-modal-panel, .merge-card, .merge-confirm,
     .merge-choice-card, .merge-picker-menu, .merge-stale-card, .router-batch-card,
     .router-proposal-card, .bg-user-bubble, .continuous-media, .project-card-face,
     .automation-start, .automation-templates, .drawer-group, .theme-scene, .theme-window,
@@ -51,8 +51,8 @@
   }
   :where(.helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
     .repo-card, .task-card, .router-batch-card, .router-proposal-card, .popover-panel,
-    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
-    .git-history-files-card, .git-history-body-card, .helm-modal-panel, .merge-confirm,
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
+    .helm-modal-panel, .merge-confirm,
     .merge-card, .merge-choice-card, .merge-picker-menu, .merge-stale-card, .reorder-preview,
     .project-card-face, .sidebar-update, .automation-start, .automation-templates,
     .drawer-group, .continuous-media, .nav-row, .sidebar-row, .hover-highlight,
@@ -78,8 +78,8 @@
     .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
     .repo-card, .task-card, .router-batch-card, .router-proposal-card,
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
-    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
-    .git-history-files-card, .git-history-body-card,
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
+
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
@@ -219,7 +219,7 @@
     :is(
       .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
       .repo-card, .task-card, .router-batch-card, .router-proposal-card,
-      .git-modal, .git-history-files-card, .git-history-body-card,
+      .git-modal,
       .merge-card, .merge-choice-card, .merge-stale-card,
       .project-card-face, .sidebar-update, .queued-dock,
       .automation-start, .automation-templates, .drawer-group,
@@ -236,8 +236,8 @@
     .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
     .repo-card, .task-card, .router-batch-card, .router-proposal-card,
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
-    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
-    .git-history-files-card, .git-history-body-card,
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
+
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
@@ -252,8 +252,8 @@
     .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
     .repo-card, .task-card, .router-batch-card, .router-proposal-card,
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
-    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
-    .git-history-files-card, .git-history-body-card,
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
+
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
@@ -273,8 +273,8 @@
     .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
     .repo-card, .task-card, .router-batch-card, .router-proposal-card,
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
-    .mention-deck__menu, .queued-dock, .git-modal, .git-menu, .git-history-action-menu,
-    .git-history-files-card, .git-history-body-card,
+    .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
+
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
@@ -429,27 +429,6 @@
     --sq-ring-color: var(--line-default);
     --sq-ring-gloss: var(--popover-ring-gloss);
     box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.30);
-  }
-  :root:root .git-history-action-menu {
-    --sq-plate: var(--surface-elevated);
-    --sq-ring-color: var(--line-default);
-    --sq-ring-gloss: var(--popover-ring-gloss);
-    box-shadow: 0 14px 36px -8px rgb(0 0 0 / 0.28);
-  }
-  :root:root .git-history-files-card {
-    --sq-plate: var(--surface-2);
-    --sq-ring-color: var(--card-ring);
-    --sq-ring-gloss: var(--card-ring-gloss);
-    box-shadow: var(--card-shadow-soft);
-  }
-  :root[data-theme="dark"] .git-history-files-card {
-    --sq-plate: var(--surface);
-  }
-  :root:root .git-history-body-card {
-    --sq-plate: var(--surface-2);
-    --sq-ring-color: var(--sheet-ring);
-    --sq-ring-gloss: var(--sheet-ring-gloss);
-    box-shadow: var(--sheet-shadow-soft);
   }
   :root:root .helm-modal-panel:where(:not(.overflow-y-auto):not(.overflow-auto)) {
     --sq-plate: var(--surface-elevated);
@@ -1089,7 +1068,7 @@
 
 /* Floating popovers, menus, dialogs, context menus, and toasts — Clear Frosted Glass */
 [data-material="glass"] :is(.popover-panel, .mention-deck__menu, .git-menu,
-  .git-history-action-menu, .merge-picker-menu, .reorder-preview,
+  .merge-picker-menu, .reorder-preview,
   .u-menu, .u-palette-pop, .helm-terminal .xterm-hover) {
   background: var(--glass-float);
   -webkit-backdrop-filter: var(--glass-blur-float);
@@ -1173,11 +1152,8 @@
   -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
 }
-[data-material="glass"] :is(.provider-modal-sidebar, .git-history-left, .git-history-confirm-bar) {
+[data-material="glass"] .provider-modal-sidebar {
   background: var(--glass-soft);
-}
-[data-material="glass"] :is(.git-history-modal .git-modal-head, .git-history-right, .git-history-diff-view) {
-  background: transparent;
 }
 [data-material="glass"] .merge-ui.merge-screen {
   background: color-mix(in srgb, var(--desk) 80%, transparent);
@@ -1314,7 +1290,7 @@
 
   :root[data-material="glass"] :where(
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
-    .mention-deck__menu, .git-menu, .git-history-action-menu, .reorder-preview
+    .mention-deck__menu, .git-menu, .reorder-preview
   ) {
     --sq-plate: var(--glass-float);
     --sq-ring-color: var(--glass-ring);
@@ -1326,7 +1302,7 @@
   }
   :root[data-material="glass"] :where(
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
-    .mention-deck__menu, .git-menu, .git-history-action-menu, .reorder-preview
+    .mention-deck__menu, .git-menu, .reorder-preview
   )::before {
     -webkit-backdrop-filter: var(--glass-blur-float);
     backdrop-filter: var(--glass-blur-float);
