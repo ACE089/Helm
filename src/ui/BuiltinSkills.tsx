@@ -8,7 +8,9 @@ import {
 import { useApp } from "../app-store";
 import { AUTOMATION_SKILL_HOSTS, useAutomations } from "../automations-store";
 import { msg } from "../locale";
-import { HarnessIcon, IconTerminal } from "./Icons";
+import { checkRouterConfig } from "../router/controller";
+import { useRouter } from "../router/ledger";
+import { HarnessIcon, IconRouter, IconTerminal } from "./Icons";
 
 function statusLabel(state: SkillInstallation["state"]): string {
   switch (state) {
@@ -265,7 +267,70 @@ export function AutomationSkillCard({
   );
 }
 
+function RouterSkill({ path }: { path: string }) {
+  const busy = useRouter((s) => !!s.busy);
+  const [result, setResult] = useState<{ files: string[]; applied: boolean }>();
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState<"check" | "update">();
+
+  async function refresh(apply: boolean) {
+    setPending(apply ? "update" : "check");
+    setError("");
+    try {
+      const { updates } = await checkRouterConfig(apply);
+      setResult({ files: updates, applied: apply });
+    } catch (err) {
+      setResult(undefined);
+      setError(skillError(err));
+    } finally {
+      setPending(undefined);
+    }
+  }
+
+  useEffect(() => {
+    if (path && !busy) void refresh(false);
+  }, [path, busy]);
+
+  const available = !!result?.files.length && !result.applied;
+  const status = pending === "update" ? msg("更新中…") : pending ? msg("检测中…")
+    : !result ? "" : !result.files.length ? msg("当前已是最新版本")
+    : available ? msg("可更新") : msg("已更新");
+
+  return (
+    <section className="helm-card flex flex-wrap items-center gap-3 px-4 py-4">
+      <div className="min-w-[min(100%,12rem)] flex-1 space-y-1.5">
+        <h3 className="setting-label flex flex-wrap items-center gap-2 text-ink">
+          <IconRouter size={16} className="text-muted" />
+          Helm Router
+          <span role="status" className={`text-ui-xs ${available || pending ? "text-muted" : "text-ok"}`}>{status}</span>
+        </h3>
+        <p className="setting-note">
+          {msg("使用 Router 前自动更新专属工作区的技能、MCP、钩子和代理配置。保留本地修改。")}
+        </p>
+        {path && <div className="select-text break-all font-mono text-code-sm text-subtle">{path}</div>}
+        {!pending && result?.files.map((file) => (
+          <div key={file} className="break-all font-mono text-code-sm text-muted">{file}</div>
+        ))}
+        {error && <div role="alert" className="select-text break-all text-ui-xs text-danger">{error}</div>}
+      </div>
+      <button
+        type="button"
+        disabled={busy || !!pending}
+        title={busy ? msg("Router 正在回复，完成后可修改") : undefined}
+        onClick={() => {
+          if (path) void refresh(available);
+          else useRouter.setState({ setup: true });
+        }}
+        className="rounded-lg px-2.5 py-1.5 text-ui-sm text-blue transition-colors hover:bg-hover disabled:opacity-50"
+      >
+        {!path ? msg("设置工作区") : available ? msg("更新") : msg("检查更新")}
+      </button>
+    </section>
+  );
+}
+
 export function BuiltinSkills() {
+  const routerPath = useRouter((s) => s.prefs.path);
   return (
     <div className="space-y-4">
       <section className="helm-card divide-y divide-line/70 px-4">
@@ -302,6 +367,7 @@ export function BuiltinSkills() {
         <SkillTarget skill="antigravity-subagent" host="codex" label="Codex" />
       </section>
       <AutomationSkillCard />
+      <RouterSkill key={routerPath} path={routerPath} />
     </div>
   );
 }

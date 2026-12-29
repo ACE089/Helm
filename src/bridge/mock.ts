@@ -3070,6 +3070,7 @@ export function createMockBridge(scenario: string): Bridge {
   };
 
   const router = createMockRouter(emit);
+  const updatedRouters = new Set<string>();
   const routerMemoryFiles = new Map<string, Map<string, string>>();
   return {
     routerWorkspaceDefault: async () => "/Users/demo",
@@ -3079,7 +3080,12 @@ export function createMockBridge(scenario: string): Bridge {
         throw new Error("请选择普通项目以外的专属文件夹");
       return path;
     },
-    routerWorkspaceValidate:async path=>path,
+    routerWorkspaceValidate: async (path, _protectedPaths, apply) => {
+      const updates = scenario === "router-update" && !updatedRouters.has(path)
+        ? [".agents/skills/helm-router/SKILL.md"] : [];
+      if (apply) updatedRouters.add(path);
+      return { path, updates };
+    },
     routerMemory:async ({path,file,text,expected})=>{
       const files=routerMemoryFiles.get(path)??new Map<string,string>();
       routerMemoryFiles.set(path,files);

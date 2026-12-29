@@ -586,6 +586,162 @@ function ThemePreviewCard({
   );
 }
 
+function buildSettingsSections(): {
+  id: SettingsSection;
+  label: string;
+  subtitle: string;
+  keywords: string;
+  icon: ReactNode;
+}[] {
+  return [
+    {
+      id: "general",
+      label: msg("通用"),
+      subtitle: msg("配置运行环境、改动审查视图与快捷键"),
+      keywords:
+        "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 自动收起 较早的会话 归档 按天数 按数量 最近活动天数 每个项目显示的会话数 process collapse older sessions days count start end general harness keyboard shortcut",
+      icon: <IconSettings size={15} />,
+    },
+    {
+      id: "tasks",
+      label: msg("全局任务"),
+      subtitle: msg("管理 Router 工作区、会话上限与 macOS 提醒"),
+      keywords:
+        "全局任务 记忆 memory Router 主会话 进程 并发 上限 调度 工作区 密度 紧凑 标准 详细 通知 角标 Dock",
+      icon: <IconTasks size={15} />,
+    },
+    {
+      id: "appearance",
+      label: msg("外观"),
+      subtitle: msg("设置主题、侧边栏布局、字体和输入框天气，更改立即生效"),
+      keywords:
+        "侧边栏 布局 项目卡片 头像 平铺列表 按项目分组 sidebar layout cards avatar サイドバー 사이드바 界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " +
+        [...UI_FONTS, ...CODE_FONTS].map((f) => f.label).join(" "),
+      icon: <IconAppearance size={15} />,
+    },
+    {
+      id: "experiments",
+      label: msg("实验性功能"),
+      subtitle: msg("体验开发中的功能，使用方式可能随版本调整"),
+      keywords:
+        "AI 提交信息 输出语言 自定义语言 补充要求 commit message 运行环境 模型 推理强度 Claude Codex Antigravity harness model effort 思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
+      icon: <IconFlask size={15} />,
+    },
+    {
+      id: "skills",
+      label: msg("技能"),
+      subtitle: msg("按运行环境安装内置技能，管理 Router 专属配置"),
+      keywords: "技能 skill skills 子代理 子智能体 Antigravity agy Claude Codex 安装 卸载 Router MCP hooks 更新 升级",
+      icon: <IconSparkles size={15} />,
+    },
+    {
+      id: "harness-plugins",
+      label: msg("运行环境插件"),
+      subtitle: msg("接入其他 CLI，管理来源、配置和接口兼容性"),
+      keywords: "插件 导入 本地 文件夹 Git 更新 CLI ACP adapter plugins harness",
+      icon: <HarnessIcon id="plugin.settings" size={15} />,
+    },
+    {
+      id: "claude",
+      label: "Claude",
+      subtitle: msg("Claude Code CLI、模型来源与接入方式"),
+      keywords:
+        "新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型 管理模型来源配置 接入 ClaudeGuard Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
+      icon: <IconHarnessClaude size={15} />,
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      subtitle: msg("使用本机 Codex CLI 的登录和网络配置"),
+      keywords: "历史 导入 会话 额度 登录 模型 权限 自动审批 推理强度 CLI config.toml",
+      icon: <IconHarnessCodex size={15} />,
+    },
+    {
+      id: "pi",
+      label: "Pi",
+      subtitle: msg("通过 pi-acp 使用本机 Pi CLI 和已有登录配置"),
+      keywords: "pi-acp 模型 思考强度 登录 ACP",
+      icon: <HarnessIcon id="pi" size={15} />,
+    },
+    {
+      id: "kimi",
+      label: "Kimi Code",
+      subtitle: msg("使用本机 kimi acp 和已有登录配置"),
+      keywords: "kimi code 模型 思考强度 登录 权限 计划 历史会话 导入 ACP",
+      icon: <HarnessIcon id="kimi" size={15} />,
+    },
+    {
+      id: "opencode",
+      label: "OpenCode",
+      subtitle: msg("使用本机 opencode acp 和已有登录配置"),
+      keywords: "opencode 模型 思考强度 登录 ACP",
+      icon: <HarnessIcon id="opencode" size={15} />,
+    },
+    {
+      id: "antigravity",
+      label: "Antigravity",
+      subtitle: msg("Antigravity 使用自带的运行环境，网络设置沿用你的终端环境"),
+      keywords:
+        "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 install version login model mode",
+      icon: <IconHarnessAntigravity size={15} />,
+    },
+  ];
+}
+
+function filterSettingsSections<
+  T extends { id: SettingsSection; label: string; subtitle: string; keywords: string },
+>(
+  sections: readonly T[],
+  query: string,
+  options?: {
+    guardEnabled?: boolean | null;
+    shortcuts?: Parameters<typeof shortcutLabel>[1];
+    antigravityOptions?: ReturnType<typeof resolveEffectiveAcpOptions>["options"];
+  },
+): readonly T[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return sections;
+  const guardEnabled = options?.guardEnabled;
+  const shortcuts = options?.shortcuts ?? {};
+  const antigravityOptions = options?.antigravityOptions ?? [];
+  return sections.filter(
+    (item) =>
+      item.label.toLowerCase().includes(q) ||
+      item.subtitle.toLowerCase().includes(q) ||
+      item.keywords.toLowerCase().includes(q) ||
+      (item.id === "general" &&
+        `${msg("界面语言")} ${msg("自动收起较早的会话")} ${msg("最近活动天数")} ${msg("每个项目显示的会话数")} ${msg("按天数")} ${msg("按数量")}`
+          .toLowerCase()
+          .includes(q)) ||
+      (item.id === "claude" &&
+        (guardEnabled
+          ? "映射模型与路由 网关与状态 ClaudeGuard 连接状态 出口与租约"
+          : "本机 Claude CLI 登录 认证 重新检测"
+        )
+          .toLowerCase()
+          .includes(q)) ||
+      (item.id === "general" &&
+        SHORTCUTS.some((shortcut) =>
+          `${shortcut.description} ${shortcutLabel(shortcut.id, shortcuts)}`.toLowerCase().includes(q),
+        )) ||
+      (item.id === "antigravity" &&
+        antigravityOptions.some((option) =>
+          `${option.name} ${option.id} ${acpOptionLabel(option, "antigravity")} ${option.options
+            .map((value) => `${value.name} ${value.value}`)
+            .join(" ")}`
+            .toLowerCase()
+            .includes(q),
+        )),
+  );
+}
+
+export function searchSettingsSectionIds(
+  query: string,
+  options?: Parameters<typeof filterSettingsSections>[2],
+): SettingsSection[] {
+  return filterSettingsSections(buildSettingsSections(), query, options).map((item) => item.id);
+}
+
 export function SettingsPage() {
   const [appVersion, setAppVersion] = useState(previewVersion);
   useEffect(() => {
@@ -635,98 +791,7 @@ export function SettingsPage() {
     { value: "max", label: msg("最大") },
   ];
 
-  const SECTIONS: {
-    id: SettingsSection;
-    label: string;
-    subtitle: string;
-    keywords: string;
-    icon: ReactNode;
-  }[] = [
-    {
-      id: "general",
-      label: msg("通用"),
-      subtitle: msg("配置运行环境、改动审查视图与快捷键"),
-      keywords: "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 process collapse start end general harness keyboard shortcut",
-      icon: <IconSettings size={15} />,
-    },
-    {
-      id: "tasks",
-      label: msg("全局任务"),
-      subtitle: msg("管理 Router 工作区、会话上限与 macOS 提醒"),
-      keywords: "全局任务 记忆 memory Router 主会话 进程 并发 上限 调度 工作区 密度 紧凑 标准 详细 通知 角标 Dock",
-      icon: <IconTasks size={15} />,
-    },
-    {
-      id: "appearance",
-      label: msg("外观"),
-      subtitle: msg("设置主题、侧边栏布局、字体和输入框天气，更改立即生效"),
-      keywords: "侧边栏 布局 项目卡片 头像 平铺列表 按项目分组 自动收起 较早的会话 折叠 归档 按天数 按数量 sidebar layout cards avatar collapse older sessions days count サイドバー 사이드바 界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
-      icon: <IconAppearance size={15} />,
-    },
-    {
-      id: "experiments",
-      label: msg("实验性功能"),
-      subtitle: msg("体验开发中的功能，使用方式可能随版本调整"),
-      keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 运行环境 模型 推理强度 Claude Codex Antigravity harness model effort 思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
-      icon: <IconFlask size={15} />,
-    },
-    {
-      id: "skills",
-      label: msg("技能"),
-      subtitle: msg("按运行环境安装内置技能，安装后在 Helm 和终端中均可使用"),
-      keywords: "技能 skill skills 子代理 子智能体 Antigravity agy Claude Codex 安装 卸载",
-      icon: <IconSparkles size={15} />,
-    },
-    {
-      id: "harness-plugins",
-      label: msg("运行环境插件"),
-      subtitle: msg("接入其他 CLI，管理来源、配置和接口兼容性"),
-      keywords: "插件 导入 本地 文件夹 Git 更新 CLI ACP adapter plugins harness",
-      icon: <HarnessIcon id="plugin.settings" size={15} />,
-    },
-    {
-      id: "claude",
-      label: "Claude",
-      subtitle: msg("Claude Code CLI、模型来源与接入方式"),
-      keywords: "新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型 管理模型来源配置 接入 ClaudeGuard Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
-      icon: <IconHarnessClaude size={15} />,
-    },
-    {
-      id: "codex",
-      label: "Codex",
-      subtitle: msg("使用本机 Codex CLI 的登录和网络配置"),
-      keywords: "历史 导入 会话 额度 登录 模型 权限 自动审批 推理强度 CLI config.toml",
-      icon: <IconHarnessCodex size={15} />,
-    },
-    {
-      id: "pi",
-      label: "Pi",
-      subtitle: msg("通过 pi-acp 使用本机 Pi CLI 和已有登录配置"),
-      keywords: "pi-acp 模型 思考强度 登录 ACP",
-      icon: <HarnessIcon id="pi" size={15} />,
-    },
-    {
-      id: "kimi",
-      label: "Kimi Code",
-      subtitle: msg("使用本机 kimi acp 和已有登录配置"),
-      keywords: "kimi code 模型 思考强度 登录 权限 计划 历史会话 导入 ACP",
-      icon: <HarnessIcon id="kimi" size={15} />,
-    },
-    {
-      id: "opencode",
-      label: "OpenCode",
-      subtitle: msg("使用本机 opencode acp 和已有登录配置"),
-      keywords: "opencode 模型 思考强度 登录 ACP",
-      icon: <HarnessIcon id="opencode" size={15} />,
-    },
-    {
-      id: "antigravity",
-      label: "Antigravity",
-      subtitle: msg("Antigravity 使用自带的运行环境，网络设置沿用你的终端环境"),
-      keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 install version login model mode",
-      icon: <IconHarnessAntigravity size={15} />,
-    },
-  ];
+  const SECTIONS = useMemo(buildSettingsSections, [language]);
 
   const settings = useApp((state) => state.settings);
   const { sessionFold } = settings;
@@ -885,22 +950,15 @@ export function SettingsPage() {
     [agent, resolvedAntigravityOptions, catalog?.configOptions, catalog?.modelCapabilities, catalog?.defaultMode, defaults, language],
   );
 
-  const visibleSections = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return SECTIONS;
-    const matched = SECTIONS.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.subtitle.toLowerCase().includes(q) ||
-        item.keywords.toLowerCase().includes(q) ||
-        (item.id === "general" && msg("界面语言").toLowerCase().includes(q)) ||
-        (item.id === "claude" && (guardEnabled ? "映射模型与路由 网关与状态 ClaudeGuard 连接状态 出口与租约" : "本机 Claude CLI 登录 认证 重新检测").toLowerCase().includes(q)) ||
-        (item.id === "general" && SHORTCUTS.some((shortcut) => `${shortcut.description} ${shortcutLabel(shortcut.id, settings.shortcuts)}`.toLowerCase().includes(q))) ||
-        (item.id === "antigravity" && resolvedAntigravityOptions.some((option) =>
-          `${option.name} ${option.id} ${acpOptionLabel(option, "antigravity")} ${option.options.map((value) => `${value.name} ${value.value}`).join(" ")}`.toLowerCase().includes(q))),
-    );
-    return matched;
-  }, [language, search, resolvedAntigravityOptions, settings.shortcuts, guardEnabled]);
+  const visibleSections = useMemo(
+    () =>
+      filterSettingsSections(SECTIONS, search, {
+        guardEnabled,
+        shortcuts: settings.shortcuts,
+        antigravityOptions: resolvedAntigravityOptions,
+      }),
+    [SECTIONS, search, resolvedAntigravityOptions, settings.shortcuts, guardEnabled],
+  );
 
   useEffect(() => {
     if (visibleSections.length && !visibleSections.some((s) => s.id === section)) {
@@ -1266,6 +1324,47 @@ export function SettingsPage() {
                     }
                   />
                 </SettingCard>
+                <SettingCard>
+                  <SettingRow
+                    title={msg("自动收起较早的会话")}
+                    description={msg("收起不会归档，仍可展开或搜索。当前、置顶、未读和需要关注的会话始终显示。")}
+                    control={
+                      <div role="group" aria-label={msg("自动收起较早的会话")} className="seg-track flex flex-wrap">
+                        <SelectionThumb value={sessionFold.mode} />
+                        {([["off", msg("关闭")], ["days", msg("按天数")], ["count", msg("按数量")]] as const).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            aria-pressed={sessionFold.mode === mode}
+                            onClick={() => updateSettings({ sessionFold: { ...sessionFold, mode } })}
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${FOCUS_RING} ${
+                              sessionFold.mode === mode
+                                ? "seg-thumb text-ink"
+                                : "text-muted hover:text-ink"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    }
+                  />
+                  {sessionFold.mode !== "off" && (
+                    <SettingRow
+                      title={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
+                      description={sessionFold.mode === "days"
+                        ? msg("收起超过 {days} 天没有活动的会话。", { days: sessionFold.days })
+                        : msg("按最近活动时间保留前 {count} 个会话，置顶和需要关注的会话不占名额。", { count: sessionFold.count })}
+                      control={
+                        <PositiveIntegerControl key={sessionFold.mode}
+                          label={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
+                          value={sessionFold[sessionFold.mode]}
+                          onCommit={value => updateSettings({ sessionFold: { ...sessionFold, [sessionFold.mode]: value } })}
+                        />
+                      }
+                    />
+                  )}
+                </SettingCard>
                 <h3 className="flex items-center justify-between text-ink">
                   <span className="inline-flex items-center gap-2"><IconKeyboard size={15} className="text-muted" />{msg("快捷键")}</span>
                   {Object.keys(settings.shortcuts).length > 0 && (
@@ -1498,40 +1597,6 @@ export function SettingsPage() {
                 </SettingCard>
                 <h3 className="text-ink">{msg("侧边栏布局")}</h3>
                 <SidebarLayoutPicker />
-                <SettingCard>
-                  <SettingRow
-                    title={msg("自动收起较早的会话")}
-                    description={msg("收起不会归档，仍可展开或搜索。当前、置顶、未读和需要关注的会话始终显示。")}
-                    control={
-                      <div role="group" aria-label={msg("自动收起较早的会话")} className="seg-track flex flex-wrap">
-                        <SelectionThumb value={sessionFold.mode} />
-                        {([["off", msg("关闭")], ["days", msg("按天数")], ["count", msg("按数量")]] as const).map(([mode, label]) => (
-                          <button key={mode} type="button" aria-pressed={sessionFold.mode === mode}
-                            onClick={() => updateSettings({ sessionFold: { ...sessionFold, mode } })}
-                            className={`rounded-[6px] px-2.5 py-1 text-ui-sm transition-colors ${sessionFold.mode === mode
-                              ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"}`}>
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    }
-                  />
-                  {sessionFold.mode !== "off" && (
-                    <SettingRow
-                      title={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
-                      description={sessionFold.mode === "days"
-                        ? msg("收起超过 {days} 天没有活动的会话。", { days: sessionFold.days })
-                        : msg("按最近活动时间保留前 {count} 个会话，置顶和需要关注的会话不占名额。", { count: sessionFold.count })}
-                      control={
-                        <PositiveIntegerControl key={sessionFold.mode}
-                          label={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
-                          value={sessionFold[sessionFold.mode]}
-                          onCommit={value => updateSettings({ sessionFold: { ...sessionFold, [sessionFold.mode]: value } })}
-                        />
-                      }
-                    />
-                  )}
-                </SettingCard>
                 <FontSettings settings={settings} update={updateSettings} />
                 <SettingCard>
                   <SettingRow

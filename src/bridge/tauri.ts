@@ -125,7 +125,7 @@ export function createTauriBridge(): Bridge {
   return {
     routerWorkspaceDefault: () => invoke("router_workspace_default"),
     routerWorkspaceSetup: (args) => invoke("router_workspace_setup", args),
-    routerWorkspaceValidate: (path, protectedPaths) => invoke("router_workspace_validate", {path, protectedPaths}),
+    routerWorkspaceValidate: (path, protectedPaths, apply) => invoke("router_workspace_validate", {path, protectedPaths, apply}),
     // The Router also returns these errors to its agent as tool results.
     routerMemory: (args) => invokeNative("router_memory", args),
     routerSearchHistory: (query, sessions, recent, fullText, requestId) => invokeNative("router_search_history", {query, sessions, recent, fullText, requestId}),

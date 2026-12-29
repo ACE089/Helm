@@ -6,6 +6,7 @@ import type {
   GitFileDiff,
   TreeFileDiff,
 } from "../bridge/types";
+import { computeFileGutterMarkers, type FileGutterMarker } from "./hunk-revert";
 
 /** Maximum number of unchanged lines expanded per click to avoid massive DOM bursts. */
 export const DIFF_CONTEXT_EXPAND_STEP = 200;
@@ -381,4 +382,158 @@ export function createDiffContextController({
     dispose,
     getGaps: () => gaps,
   };
+}
+
+export interface DiffChangeBlock {
+  /** Zero-based index of this change block within its hunk. */
+  blockIndex: number;
+  /** Stable identifier (`${hunkIndex}:${blockIndex}`). */
+  key: string;
+  /** Exact `FileGutterMarker` compatible with `applyRevertHunk(fileTextLf, hunk, marker)`. */
+  marker: FileGutterMarker;
+  /** Contiguous `[lineStart, lineEnd)` range in `hunk.lines` (Unified view). */
+  lineStart: number;
+  lineEnd: number;
+  /** Contiguous `[splitRowStart, splitRowEnd)` range in `buildSplitDiffRows(hunk)` (Split view). */
+  splitRowStart: number;
+  splitRowEnd: number;
+}
+
+/**
+ * Partition a single Git diff hunk into its contiguous green/red change blocks
+ * (`del*` + `add*` runs separated by context lines) with exact index mappings for
+ * both Unified lines and Split rows, paired 1-to-1 with `FileGutterMarker` for
+ * accurate per-block revert via `applyRevertHunk`.
+ */
+export function extractDiffChangeBlocks(
+  hunk: GitDiffHunk,
+  hunkIndex: number,
+  isTruncated = false,
+): DiffChangeBlock[] {
+  const { markers } = computeFileGutterMarkers([hunk], isTruncated);
+  const blocks: DiffChangeBlock[] = [];
+  const { lines } = hunk;
+  let i = 0;
+  let splitRow = 0;
+  let blockIndex = 0;
+
+  while (i < lines.length) {
+    if (lines[i].type === "context") {
+      i += 1;
+      splitRow += 1;
+      continue;
+    }
+
+    const lineStart = i;
+    const splitRowStart = splitRow;
+    let delCount = 0;
+    while (i < lines.length && lines[i].type === "del") {
+      delCount += 1;
+      i += 1;
+    }
+    let addCount = 0;
+    while (i < lines.length && lines[i].type === "add") {
+      addCount += 1;
+      i += 1;
+    }
+    const lineEnd = i;
+    splitRow += Math.max(delCount, addCount);
+
+    const rawMarker = markers[blockIndex];
+    if (!rawMarker) continue;
+    blocks.push({
+      blockIndex,
+      key: `${hunkIndex}:${blockIndex}`,
+      marker: { ...rawMarker, hunkIndex },
+      lineStart,
+      lineEnd,
+      splitRowStart,
+      splitRowEnd: splitRow,
+    });
+    blockIndex += 1;
+  }
+
+  return blocks;
+}
+
+/**
+ * Update in-memory diff hunks after reverting a single `DiffChangeBlock` inside `hunks[hunkIdx]`.
+ * Keeps remaining change blocks inside the same hunk and downstream hunks aligned for
+ * subsequent inline edits or block reverts.
+ */
+export function applyRevertBlockToHunks(
+  hunks: readonly GitDiffHunk[],
+  hunkIdx: number,
+  block: DiffChangeBlock,
+): GitDiffHunk[] {
+  const lineDelta = block.marker.oldLines.length - block.marker.newLines.length;
+  const nextHunks: GitDiffHunk[] = [];
+
+  for (let idx = 0; idx < hunks.length; idx += 1) {
+    const hunk = hunks[idx];
+    if (idx < hunkIdx) {
+      nextHunks.push(hunk);
+      continue;
+    }
+    if (idx > hunkIdx) {
+      nextHunks.push({
+        ...hunk,
+        newStart:
+          hunk.newCount === 0
+            ? Math.max(0, hunk.newStart + lineDelta)
+            : Math.max(1, hunk.newStart + lineDelta),
+        lines: hunk.lines.map((line) =>
+          line.newLine !== null
+            ? { ...line, newLine: Math.max(1, line.newLine + lineDelta) }
+            : line,
+        ),
+      });
+      continue;
+    }
+
+    const nextLines: GitDiffLine[] = [];
+    let restoredIdx = 0;
+    for (let i = 0; i < hunk.lines.length; i += 1) {
+      const line = hunk.lines[i];
+      if (i < block.lineStart) {
+        nextLines.push(line);
+      } else if (i < block.lineEnd) {
+        if (line.type === "del") {
+          nextLines.push({
+            type: "context",
+            oldLine: line.oldLine,
+            newLine: block.marker.newStartIndex + 1 + restoredIdx,
+            text: line.text,
+          });
+          restoredIdx += 1;
+        }
+      } else {
+        nextLines.push(
+          line.newLine !== null
+            ? { ...line, newLine: Math.max(1, line.newLine + lineDelta) }
+            : line,
+        );
+      }
+    }
+
+    if (!nextLines.some((line) => line.type !== "context")) {
+      continue;
+    }
+
+    const nextNewCount = Math.max(0, hunk.newCount + lineDelta);
+    const firstNewLine = nextLines.find((line) => line.newLine !== null)?.newLine ?? null;
+    const nextNewStart =
+      nextNewCount === 0
+        ? Math.max(0, hunk.newStart + (block.lineStart === 0 ? lineDelta : 0))
+        : (firstNewLine ?? Math.max(1, hunk.newStart));
+
+    nextHunks.push({
+      ...hunk,
+      newStart: nextNewStart,
+      newCount: nextNewCount,
+      lines: nextLines,
+    });
+  }
+
+  return nextHunks;
 }

@@ -2,16 +2,20 @@ import { describe, expect, it } from "vitest";
 import type { GitDiffHunk, GitFileDiff, TreeFileDiff } from "../bridge/types";
 import { formatGitFileDiffSnippet } from "./commit-message";
 import {
+  applyRevertBlockToHunks,
   buildExpandedContextLines,
   computeDiffContextGap,
   createDiffContextController,
   DIFF_CONTEXT_EXPAND_STEP,
+  extractDiffChangeBlocks,
   isValidContextLinesResponse,
   mergeContextChunk,
   nextContextFetchRange,
   resolveDiffContextSource,
   type GapExpansionState,
 } from "./diff-context";
+import { applyRevertHunk } from "./hunk-revert";
+import { buildSplitDiffRows } from "./split-diff";
 
 function makeHunk(
   oldStart: number,
@@ -256,5 +260,190 @@ describe("diff-context helpers", () => {
     expect(shortReadState[gap.key]?.expanded).toBe(false);
     expect(shortReadState[gap.key]?.lines).toHaveLength(0);
     expect(shortReadState[gap.key]?.error).toContain("不一致");
+  });
+
+  it("extracts independent per-change-blocks within a multi-block hunk and maps unified + split coordinates", () => {
+    const multiBlockHunk: GitDiffHunk = {
+      header: "@@ -1,5 +1,6 @@",
+      sectionHeading: "",
+      oldStart: 1,
+      oldCount: 5,
+      newStart: 1,
+      newCount: 6,
+      lines: [
+        { type: "del", oldLine: 1, newLine: null, text: "removed-head" },
+        { type: "context", oldLine: 2, newLine: 1, text: "keep-a" },
+        { type: "del", oldLine: 3, newLine: null, text: "old-mid" },
+        { type: "add", oldLine: null, newLine: 2, text: "new-mid-1" },
+        { type: "add", oldLine: null, newLine: 3, text: "new-mid-2" },
+        { type: "context", oldLine: 4, newLine: 4, text: "keep-b" },
+        { type: "add", oldLine: null, newLine: 5, text: "added-tail" },
+        { type: "context", oldLine: 5, newLine: 6, text: "keep-c" },
+      ],
+    };
+
+    const splitRows = buildSplitDiffRows(multiBlockHunk);
+    const blocks = extractDiffChangeBlocks(multiBlockHunk, 2);
+
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0]).toMatchObject({
+      blockIndex: 0,
+      key: "2:0",
+      lineStart: 0,
+      lineEnd: 1,
+      splitRowStart: 0,
+      splitRowEnd: 1,
+    });
+    expect(blocks[0].marker).toMatchObject({
+      hunkIndex: 2,
+      kind: "delete",
+      oldLines: ["removed-head"],
+      newLines: [],
+    });
+
+    expect(blocks[1]).toMatchObject({
+      blockIndex: 1,
+      key: "2:1",
+      lineStart: 2,
+      lineEnd: 5,
+      splitRowStart: 2,
+      splitRowEnd: 4,
+    });
+    expect(blocks[1].marker).toMatchObject({
+      hunkIndex: 2,
+      kind: "modify",
+      oldLines: ["old-mid"],
+      newLines: ["new-mid-1", "new-mid-2"],
+    });
+    expect(splitRows[blocks[1].splitRowStart].left.kind).toBe("del");
+    expect(splitRows[blocks[1].splitRowStart].right.kind).toBe("add");
+    expect(splitRows[blocks[1].splitRowEnd - 1].right.text).toBe("new-mid-2");
+
+    expect(blocks[2]).toMatchObject({
+      blockIndex: 2,
+      key: "2:2",
+      lineStart: 6,
+      lineEnd: 7,
+      splitRowStart: 5,
+      splitRowEnd: 6,
+    });
+    expect(blocks[2].marker).toMatchObject({
+      hunkIndex: 2,
+      kind: "add",
+      oldLines: [],
+      newLines: ["added-tail"],
+    });
+
+    // Reverting each block individually leaves the other blocks untouched.
+    const disk = "keep-a\nnew-mid-1\nnew-mid-2\nkeep-b\nadded-tail\nkeep-c\n";
+    expect(applyRevertHunk(disk, multiBlockHunk, blocks[0].marker)).toEqual({
+      ok: true,
+      text: "removed-head\nkeep-a\nnew-mid-1\nnew-mid-2\nkeep-b\nadded-tail\nkeep-c\n",
+    });
+    expect(applyRevertHunk(disk, multiBlockHunk, blocks[1].marker)).toEqual({
+      ok: true,
+      text: "keep-a\nold-mid\nkeep-b\nadded-tail\nkeep-c\n",
+    });
+    expect(applyRevertHunk(disk, multiBlockHunk, blocks[2].marker)).toEqual({
+      ok: true,
+      text: "keep-a\nnew-mid-1\nnew-mid-2\nkeep-b\nkeep-c\n",
+    });
+
+    // Truncated trailing block is flagged so callers disable reverting it.
+    const truncatedHunk: GitDiffHunk = {
+      ...multiBlockHunk,
+      lines: multiBlockHunk.lines.slice(0, 7),
+      oldCount: 4,
+      newCount: 5,
+    };
+    const truncatedBlocks = extractDiffChangeBlocks(truncatedHunk, 0, true);
+    expect(truncatedBlocks[0].marker.truncated).toBeUndefined();
+    expect(truncatedBlocks[1].marker.truncated).toBeUndefined();
+    expect(truncatedBlocks[2].marker.truncated).toBe(true);
+  });
+
+  it("updates draft hunks accurately when reverting one block inside a multi-block hunk and shifts downstream hunks", () => {
+    const hunk0: GitDiffHunk = {
+      header: "@@ -1,4 +1,6 @@",
+      sectionHeading: "",
+      oldStart: 1,
+      oldCount: 4,
+      newStart: 1,
+      newCount: 6,
+      lines: [
+        { type: "context", oldLine: 1, newLine: 1, text: "a" },
+        { type: "del", oldLine: 2, newLine: null, text: "old-1" },
+        { type: "add", oldLine: null, newLine: 2, text: "new-1a" },
+        { type: "add", oldLine: null, newLine: 3, text: "new-1b" },
+        { type: "context", oldLine: 3, newLine: 4, text: "b" },
+        { type: "add", oldLine: null, newLine: 5, text: "added-2" },
+        { type: "context", oldLine: 4, newLine: 6, text: "c" },
+      ],
+    };
+    const hunk1: GitDiffHunk = {
+      header: "@@ -10,1 +12,2 @@",
+      sectionHeading: "",
+      oldStart: 10,
+      oldCount: 1,
+      newStart: 12,
+      newCount: 2,
+      lines: [
+        { type: "context", oldLine: 10, newLine: 12, text: "tail-ctx" },
+        { type: "add", oldLine: null, newLine: 13, text: "tail-add" },
+      ],
+    };
+
+    const fileLines = [
+      "a",
+      "new-1a",
+      "new-1b",
+      "b",
+      "added-2",
+      "c",
+      "u7",
+      "u8",
+      "u9",
+      "u10",
+      "u11",
+      "tail-ctx",
+      "tail-add",
+    ];
+    const initialText = fileLines.join("\n") + "\n";
+    const blocks0 = extractDiffChangeBlocks(hunk0, 0);
+    expect(blocks0).toHaveLength(2);
+
+    // Step 1: Revert the first block (-1/+2 -> delta = -1).
+    const reverted1 = applyRevertHunk(initialText, hunk0, blocks0[0].marker);
+    expect(reverted1.ok).toBe(true);
+    if (!reverted1.ok) return;
+
+    const afterFirst = applyRevertBlockToHunks([hunk0, hunk1], 0, blocks0[0]);
+    expect(afterFirst).toHaveLength(2);
+    expect(afterFirst[0].newCount).toBe(5);
+    expect(afterFirst[1].newStart).toBe(11);
+    expect(afterFirst[1].lines[0].newLine).toBe(11);
+    expect(afterFirst[1].lines[1].newLine).toBe(12);
+
+    // Step 2: Revert the remaining second block in hunk0 using the updated hunk.
+    const remainingBlocks = extractDiffChangeBlocks(afterFirst[0], 0);
+    expect(remainingBlocks).toHaveLength(1);
+    expect(remainingBlocks[0].marker.newLines).toEqual(["added-2"]);
+
+    const reverted2 = applyRevertHunk(reverted1.text, afterFirst[0], remainingBlocks[0].marker);
+    expect(reverted2.ok).toBe(true);
+    if (!reverted2.ok) return;
+    expect(reverted2.text.startsWith("a\nold-1\nb\nc\n")).toBe(true);
+
+    // Once all blocks in hunk0 are reverted, hunk0 is dropped and hunk1 shifts by another -1.
+    const afterSecond = applyRevertBlockToHunks(afterFirst, 0, remainingBlocks[0]);
+    expect(afterSecond).toHaveLength(1);
+    expect(afterSecond[0].newStart).toBe(10);
+    expect(afterSecond[0].lines[0].newLine).toBe(10);
+    expect(afterSecond[0].lines[1].newLine).toBe(11);
+
+    // Step 3: Downstream hunk still validates cleanly against the updated file text!
+    const downstreamBlocks = extractDiffChangeBlocks(afterSecond[0], 0);
+    const reverted3 = applyRevertHunk(reverted2.text, afterSecond[0], downstreamBlocks[0].marker);
+    expect(reverted3.ok).toBe(true);
   });
 });

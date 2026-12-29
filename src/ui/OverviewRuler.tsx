@@ -1,4 +1,12 @@
-import { memo, useMemo, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
 import { msg } from "../locale";
 
 export interface OverviewRulerProps {
@@ -20,6 +28,10 @@ export interface OverviewRulerProps {
   diffDeleteLines?: readonly number[];
   /** 1-based current caret line */
   cursorLine?: number | null;
+  /** Optional scroll container for zero-re-render viewport thumb sync and drag scrubbing */
+  scrollContainerRef?: RefObject<HTMLElement | null>;
+  /** Optional key that forces viewport thumb resync when file content or wrap mode changes with same line count */
+  syncKey?: string | number;
   /** Called when the user clicks a point along the ruler */
   onJumpToLine?: (line: number) => void;
   reserveSpace?: boolean;
@@ -65,7 +77,7 @@ export function coalesceLineSegments(
 
 /**
  * Compact IDEA / VSCode Overview Ruler placed along the right edge of code & diff viewports.
- * Shows full-document symbol occurrences (read/write), Cmd+F matches, Git diff bands, and caret line.
+ * Shows full-document symbol occurrences (read/write), Cmd+F matches, Git diff bands, viewport thumb, and caret line.
  */
 export const OverviewRuler = memo(function OverviewRuler({
   totalLines,
@@ -77,10 +89,16 @@ export const OverviewRuler = memo(function OverviewRuler({
   diffModifyLines,
   diffDeleteLines,
   cursorLine,
+  scrollContainerRef,
+  syncKey,
   onJumpToLine,
   reserveSpace = false,
   className = "",
 }: OverviewRulerProps) {
+  const rulerRef = useRef<HTMLDivElement>(null);
+  const viewportThumbRef = useRef<HTMLSpanElement>(null);
+  const scrubbingRef = useRef(false);
+  const scrubMovedRef = useRef(false);
   const safeTotal = Math.max(1, totalLines);
 
   const addSegs = useMemo(() => coalesceLineSegments(diffAddLines, safeTotal), [diffAddLines, safeTotal]);
@@ -100,9 +118,109 @@ export const OverviewRuler = memo(function OverviewRuler({
     (activeFindLine != null && activeFindLine > 0) ||
     (cursorLine != null && cursorLine > 0);
 
-  if (totalLines <= 0 || (!hasMarkers && !reserveSpace)) return null;
+  const rendered = totalLines > 0 && (hasMarkers || reserveSpace);
+
+  // Update the subtle viewport position indicator directly via DOM transform (zero React renders during scroll).
+  useEffect(() => {
+    if (!rendered) return;
+    const container = scrollContainerRef?.current;
+    const ruler = rulerRef.current;
+    const thumb = viewportThumbRef.current;
+    if (!container || !ruler || !thumb) return;
+
+    let frame = 0;
+    const syncThumb = () => {
+      const scrollHeight = container.scrollHeight;
+      const clientHeight = container.clientHeight;
+      const rulerHeight = ruler.clientHeight;
+      if (scrollHeight <= clientHeight + 2 || clientHeight <= 0 || rulerHeight <= 0) {
+        thumb.style.opacity = "0";
+        return;
+      }
+      const ratio = Math.min(1, clientHeight / scrollHeight);
+      const heightPx = Math.max(18, Math.round(ratio * rulerHeight));
+      const maxScroll = Math.max(1, scrollHeight - clientHeight);
+      const progress = Math.max(0, Math.min(1, container.scrollTop / maxScroll));
+      const topPx = progress * Math.max(0, rulerHeight - heightPx);
+      thumb.style.opacity = "1";
+      thumb.style.height = `${heightPx}px`;
+      thumb.style.transform = `translate3d(0, ${topPx}px, 0)`;
+    };
+
+    const scheduleSync = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        syncThumb();
+      });
+    };
+
+    syncThumb();
+    container.addEventListener("scroll", scheduleSync, { passive: true });
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleSync) : null;
+    observer?.observe(container);
+    observer?.observe(ruler);
+    if (container.firstElementChild) {
+      observer?.observe(container.firstElementChild);
+    }
+    return () => {
+      cancelAnimationFrame(frame);
+      observer?.disconnect();
+      container.removeEventListener("scroll", scheduleSync);
+    };
+  }, [rendered, scrollContainerRef, syncKey, totalLines]);
+
+  if (!rendered) return null;
+
+  const scrubToClientY = (clientY: number) => {
+    const ruler = rulerRef.current;
+    const container = scrollContainerRef?.current;
+    if (!ruler || !container) return;
+    const rect = ruler.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    if (maxScroll <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    container.scrollTop = ratio * maxScroll;
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !scrollContainerRef?.current) return;
+    scrubbingRef.current = true;
+    scrubMovedRef.current = false;
+    event.currentTarget.dataset.scrubbing = "true";
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without pointer capture support.
+    }
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!scrubbingRef.current) return;
+    scrubMovedRef.current = true;
+    scrubToClientY(event.clientY);
+  };
+
+  const finishScrub = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!scrubbingRef.current) return;
+    scrubbingRef.current = false;
+    delete event.currentTarget.dataset.scrubbing;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore if already released.
+      }
+    }
+  };
 
   const handleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (scrubMovedRef.current) {
+      scrubMovedRef.current = false;
+      return;
+    }
     if (!onJumpToLine) return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.height <= 0) return;
@@ -116,13 +234,27 @@ export const OverviewRuler = memo(function OverviewRuler({
 
   return (
     <div
+      ref={rulerRef}
       role="presentation"
       onClick={handleClick}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishScrub}
+      onPointerCancel={finishScrub}
       title={msg("点击刻度跳转到对应行")}
       className={`code-overview-ruler relative w-[10px] shrink-0 select-none border-l border-line/50 bg-canvas/70 ${
         onJumpToLine ? "cursor-pointer" : "pointer-events-none"
       } ${className}`}
     >
+      {scrollContainerRef && (
+        <span
+          ref={viewportThumbRef}
+          aria-hidden="true"
+          style={{ opacity: 0 }}
+          className="code-overview-viewport"
+        />
+      )}
+
       {/* Left lane (3px): Git diff stripes */}
       {addSegs.map((seg, i) => (
         <span

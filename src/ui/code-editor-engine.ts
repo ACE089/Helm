@@ -581,6 +581,26 @@ export function applyDeleteLines(
   return { text: "", selectionStart: 0, selectionEnd: 0 };
 }
 
+/** Return the full line (with trailing newline when present) for VS Code / IDEA empty-selection copy. */
+export function extractCurrentLineForCopy(text: string, offset: number): string {
+  if (text.length === 0) return "";
+  const clamped = Math.max(0, Math.min(text.length, offset));
+  const { start, end } = lineBoundsAt(text, clamped);
+  return end < text.length && text[end] === "\n" ? text.slice(start, end + 1) : `${text.slice(start, end)}\n`;
+}
+
+/** Cut the current line when cutting with an empty selection (VS Code / IDEA Cmd+X). */
+export function applyCutCurrentLine(
+  text: string,
+  offset: number,
+): { clipboardText: string; edit: EditResult } | null {
+  if (text.length === 0) return null;
+  const clamped = Math.max(0, Math.min(text.length, offset));
+  const clipboardText = extractCurrentLineForCopy(text, clamped);
+  const edit = applyDeleteLines(text, clamped, clamped);
+  return { clipboardText, edit };
+}
+
 export function applyReplaceMatch(
   text: string,
   start: number,
@@ -647,8 +667,15 @@ export function applyReplaceAll(
   query: string,
   replacement: string,
   caseSensitive = false,
+  wholeWord = false,
 ): { text: string; count: number } {
   if (!query) return { text, count: 0 };
+  const isWordBoundaryMatch = (idx: number, len: number): boolean => {
+    if (!wholeWord) return true;
+    const before = idx > 0 ? text[idx - 1] : "";
+    const after = idx + len < text.length ? text[idx + len] : "";
+    return !isWordChar(before) && !isWordChar(after);
+  };
   const haystack = caseSensitive ? text : text.toLowerCase();
   const needle = caseSensitive ? query : query.toLowerCase();
   if (haystack.length !== text.length || needle.length !== query.length) {
@@ -656,7 +683,8 @@ export function applyReplaceAll(
     let count = 0;
     const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const re = new RegExp(escaped, caseSensitive ? "g" : "gi");
-    const next = text.replace(re, () => {
+    const next = text.replace(re, (match, offset: number) => {
+      if (!isWordBoundaryMatch(offset, match.length)) return match;
       count += 1;
       return replacement;
     });
@@ -667,10 +695,14 @@ export function applyReplaceAll(
   let count = 0;
   let found = haystack.indexOf(needle, pos);
   while (found !== -1) {
-    parts.push(text.slice(pos, found), replacement);
-    pos = found + needle.length;
-    count += 1;
-    found = haystack.indexOf(needle, pos);
+    if (isWordBoundaryMatch(found, needle.length)) {
+      parts.push(text.slice(pos, found), replacement);
+      pos = found + needle.length;
+      count += 1;
+      found = haystack.indexOf(needle, pos);
+    } else {
+      found = haystack.indexOf(needle, found + 1);
+    }
   }
   if (count === 0) return { text, count: 0 };
   parts.push(text.slice(pos));

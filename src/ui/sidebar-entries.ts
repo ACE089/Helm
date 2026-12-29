@@ -27,6 +27,72 @@ export interface MenuAnchorRect {
   right: number;
 }
 
+export interface InlineRenamePointerDown {
+  x: number;
+  y: number;
+  canRename: boolean;
+  menuOpen: boolean;
+  button: number;
+  modified: boolean;
+}
+
+export interface InlineRenameClickInput {
+  canRename: boolean;
+  editing: boolean;
+  menuOpen: boolean;
+  dragging: boolean;
+  button: number;
+  detail: number;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  clientX: number;
+  clientY: number;
+  hasSelection: boolean;
+  pointerDown?: InlineRenamePointerDown | null;
+}
+
+export const INLINE_RENAME_DRAG_THRESHOLD_PX = 5;
+
+/**
+ * Only allow inline title rename on a clean primary single click directly on
+ * the already-active session's title text (never during drag/reorder, with
+ * modifiers, while a row menu is open, or on an unselected card).
+ */
+export function canStartInlineRename(input: InlineRenameClickInput): boolean {
+  if (!input.canRename || input.editing || input.menuOpen || input.dragging) return false;
+  if (input.button !== 0 || input.detail > 1) return false;
+  if (input.metaKey || input.ctrlKey || input.altKey || input.shiftKey) return false;
+  if (input.hasSelection) return false;
+  const down = input.pointerDown;
+  if (down) {
+    if (!down.canRename || down.menuOpen || down.button !== 0 || down.modified) return false;
+    if (
+      Math.hypot(input.clientX - down.x, input.clientY - down.y) >=
+      INLINE_RENAME_DRAG_THRESHOLD_PX
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function resolveInlineRenameCommit(
+  draft: string,
+  currentTitle: string,
+  hasCustomAlias: boolean,
+): { shouldCommit: boolean; nextTitle: string } {
+  const trimmed = draft.trim();
+  if (trimmed === currentTitle.trim()) {
+    return { shouldCommit: false, nextTitle: trimmed };
+  }
+  if (!trimmed && !hasCustomAlias) {
+    return { shouldCommit: false, nextTitle: "" };
+  }
+  return { shouldCommit: true, nextTitle: trimmed };
+}
+
 export function collectVisibleSidebar({ entries, workspace, recentProjects, activeCwd, routerRoots }: {
   entries: Entry[];
   workspace: Pick<WorkspaceMeta, "managedProjects" | "worktreeSpaces">;

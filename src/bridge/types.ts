@@ -1142,7 +1142,7 @@ export interface HarnessAuthChangedPayload {
 export interface Bridge {
   routerWorkspaceDefault(): Promise<string>;
   routerWorkspaceSetup(args: {parent: string; name?: string; existing: boolean; protectedPaths: string[]}): Promise<string>;
-  routerWorkspaceValidate(path: string, protectedPaths: string[]): Promise<string>;
+  routerWorkspaceValidate(path: string, protectedPaths: string[], apply: boolean): Promise<{path: string; updates: string[]}>;
   routerMemory(args: RouterMemoryArgs): Promise<{files: string[]; text: string; sensitive?: boolean}>;
   routerSearchHistory(query: string, sessions: HistoryTarget[], recent?: boolean, fullText?: boolean, requestId?: string): Promise<RouterHistory>;
   cancelSessionHistorySearch(requestId: string): Promise<void>;

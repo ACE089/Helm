@@ -100,6 +100,7 @@ import { FilePicker } from "./FilePicker";
 import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
 import {
   clearJavaLookups,
+  EMPTY_FIND_MATCHES,
   findMatches,
   textRangeInElement,
 } from "./file-navigation";
@@ -128,10 +129,17 @@ import {
   gitStatusLabel,
   isTestFilePath,
 } from "./ReviewVisuals";
-import { computeMaxLineChars, fileViewerCache } from "./file-viewer-cache";
+import {
+  computeMaxLineChars,
+  fileViewStateStore,
+  fileViewerCache,
+  prepareCachedFileText,
+  resolveCachedHighlightedLines,
+} from "./file-viewer-cache";
 import { computeScrollTopForIndex, computeVirtualRange } from "./virtual-list";
 import { useCodeNavigation } from "./use-code-navigation";
 import { msg, useUiLanguage } from "../locale";
+import "./file-viewer.css";
 
 export interface HighlightRange {
   start: number;
@@ -175,6 +183,7 @@ const TREE_VIRTUAL_OVERSCAN = 24;
 const TREE_VIRTUAL_STEP = 12;
 const TREE_VIRTUAL_SSR_COUNT = 120;
 const DEFAULT_CODE_LINE_HEIGHT = 22;
+const DEFAULT_ESTIMATED_VIEWPORT_HEIGHT = 560;
 const CODE_PADDING_TOP = 8;
 const SCROLL_NOTIFY_IDLE_MS = 600;
 const EDIT_HIGHLIGHT_DEBOUNCE_MS = 180;
@@ -196,10 +205,6 @@ interface FileDraft {
   dirty: boolean;
   externalConflict: boolean;
   saving?: boolean;
-}
-
-function prepareEditableText(raw: string) {
-  return { text: normalizeToLf(raw), eol: detectLineEnding(raw) };
 }
 
 export function editFileDraft(
@@ -494,6 +499,105 @@ export function uncachedRevealDirs(
     if (dir === "" && rootLoading) return false;
     return !(dir in dirEntries);
   });
+}
+
+/** Parse Go-to-Line input such as `42`, `:42`, `42:10`, or `42,10` into 1-based line and optional 0-based col. */
+export function parseGoToLineInput(
+  raw: string,
+  totalLines: number,
+): { line: number; col?: number } | null {
+  if (totalLines <= 0) return null;
+  const trimmed = raw.trim().replace(/^:/, "");
+  if (!trimmed) return null;
+  const match = /^(\d+)(?:[:,](\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const parsedLine = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(parsedLine) || parsedLine <= 0) return null;
+  const line = Math.max(1, Math.min(totalLines, parsedLine));
+  if (match[2] !== undefined) {
+    const parsedCol = Number.parseInt(match[2], 10);
+    if (Number.isFinite(parsedCol) && parsedCol >= 1) {
+      return { line, col: parsedCol - 1 };
+    }
+  }
+  return { line };
+}
+
+/**
+ * Compute the effective initial scrollTop synchronously during render so switching files,
+ * restoring history, or Cmd+Click jumping to a target line renders the target virtual slice
+ * on frame 0 without a double-render or wasted viewport highlight pass.
+ */
+export function resolveEffectiveCodeScrollTop(opts: {
+  filePath: string | null;
+  selectedPath: string | null;
+  prevRenderedPath: string | null;
+  codeScrollTop: number;
+  savedScrollTop?: number;
+  wrapLines: boolean;
+  totalLines: number;
+  rowHeight: number;
+  viewportHeight: number;
+  pendingHistoryRestore?: { path: string; scrollTop?: number; seq: number } | null;
+  lastHistoryRestoreSeq: number;
+  highlightLines?: HighlightRange | null;
+  lastConsumedHighlight: HighlightRange | null;
+}): number {
+  const { filePath } = opts;
+  if (!filePath || opts.wrapLines || opts.totalLines <= 0) return 0;
+
+  if (
+    opts.pendingHistoryRestore &&
+    opts.pendingHistoryRestore.path === filePath &&
+    opts.pendingHistoryRestore.scrollTop !== undefined &&
+    opts.pendingHistoryRestore.seq !== opts.lastHistoryRestoreSeq
+  ) {
+    return Math.max(0, opts.pendingHistoryRestore.scrollTop);
+  }
+
+  if (
+    opts.highlightLines &&
+    filePath === opts.selectedPath &&
+    opts.highlightLines !== opts.lastConsumedHighlight
+  ) {
+    return computeScrollTopForIndex({
+      index: opts.highlightLines.start - 1,
+      itemHeight: opts.rowHeight,
+      viewportHeight: opts.viewportHeight > 0 ? opts.viewportHeight : DEFAULT_ESTIMATED_VIEWPORT_HEIGHT,
+      totalCount: opts.totalLines,
+      align: "center",
+      paddingTop: CODE_PADDING_TOP,
+    });
+  }
+
+  if (opts.prevRenderedPath !== filePath) {
+    return opts.savedScrollTop !== undefined && Number.isFinite(opts.savedScrollTop)
+      ? Math.max(0, opts.savedScrollTop)
+      : 0;
+  }
+
+  return opts.codeScrollTop;
+}
+
+/**
+ * Guard File Viewer window-level shortcuts so they never hijack text editing in other panes
+ * (e.g. Chat Composer or Commit Message textareas) or override user-remapped global shortcuts.
+ */
+export function shouldHandleFileViewerShortcut(opts: {
+  kind: "nav-history" | "find-step" | "go-to-line";
+  insideViewer: boolean;
+  inViewerInput: boolean;
+  outsideEditable: boolean;
+  findScopeIsFiles: boolean;
+  matchesGlobalShortcut: boolean;
+}): boolean {
+  if (opts.matchesGlobalShortcut) return false;
+  if (opts.outsideEditable) return false;
+  if (opts.kind === "nav-history") {
+    if (opts.inViewerInput) return false;
+    return opts.insideViewer || opts.findScopeIsFiles;
+  }
+  return opts.insideViewer || opts.findScopeIsFiles;
 }
 
 export function splitCodeLines(text: string): string[] {
@@ -1118,7 +1222,7 @@ export const FileTreePanel = memo(function FileTreePanel({
       savedScrollTopRef.current = nextScrollTop;
       const next = computeVirtualRange({
         scrollTop: nextScrollTop,
-        viewportHeight: el.clientHeight || treeViewportHeightRef.current,
+        viewportHeight: treeViewportHeightRef.current || el.clientHeight,
         totalCount: nodesLengthRef.current,
         itemHeight: TREE_ROW_HEIGHT,
         threshold: TREE_VIRTUAL_THRESHOLD,
@@ -1722,6 +1826,7 @@ export interface FileViewerPanelProps {
   onRevealInFinder?: () => void;
   onSelectLine?: (line: number) => void;
   onJumpToLine?: (line: number) => void;
+  onDismissJumpHighlight?: () => void;
   onRetry?: () => void;
   blameOpen?: boolean;
   blameLoading?: boolean;
@@ -1772,6 +1877,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   onRevealInFinder,
   onSelectLine,
   onJumpToLine,
+  onDismissJumpHighlight,
   onRetry,
   blameOpen = false,
   blameLoading = false,
@@ -1801,14 +1907,21 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const viewerRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const replaceInputRef = useRef<HTMLInputElement>(null);
+  const goToLineInputRef = useRef<HTMLInputElement>(null);
+  const goToLinePopoverRef = useRef<HTMLDivElement>(null);
   const codeContextMenuRef = useRef<HTMLDivElement>(null);
   const blamePopoverRef = useRef<HTMLDivElement>(null);
   const findImeGuard = useImeGuard();
+  const goToLineImeGuard = useImeGuard();
   const [findOpen, setFindOpen] = useState(false);
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findWholeWord, setFindWholeWord] = useState(false);
   const [replaceQuery, setReplaceQuery] = useState("");
   const [findIndex, setFindIndex] = useState(0);
+  const [goToLineOpen, setGoToLineOpen] = useState(false);
+  const [goToLineInput, setGoToLineInput] = useState("");
   const [cursorStatus, setCursorStatus] = useState<CursorStatus | null>(null);
   const [hoveredBlameHash, setHoveredBlameHash] = useState<string | null>(null);
   const [blamePopover, setBlamePopover] = useState<{
@@ -1824,7 +1937,11 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     selection: string;
   } | null>(null);
   const deferredFindQuery = useDeferredValue(findQuery);
-  const rawDisplayPath = fileContent?.path ?? selectedPath ?? "";
+  const isTransitioningFile = Boolean(
+    loading && fileContent && selectedPath && fileContent.path !== selectedPath,
+  );
+  const effectiveDraftText = isTransitioningFile ? undefined : draftText;
+  const rawDisplayPath = isTransitioningFile ? (selectedPath ?? "") : (fileContent?.path ?? selectedPath ?? "");
   const isExternal = isExternalFilePath(rawDisplayPath);
   const isVirtualDep = isVirtualDependencyPath(rawDisplayPath);
   const parsedJar = isVirtualDep ? parseJarFilePath(rawDisplayPath) : null;
@@ -1836,7 +1953,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
   const previewKind = fileContent ? getTextPreviewKind(fileContent) : null;
   const isTextPreviewActive = Boolean(previewKind && effectivePreviewMode);
-  const activePreviewText = draftText ?? fileContent?.content ?? "";
+  const activePreviewText = effectiveDraftText ?? fileContent?.content ?? "";
   const binaryMediaKind = fileContent ? getBinaryMediaKind(fileContent) : null;
   const stampedMediaUrl = useMemo(
     () => withCacheStamp(fileContent?.mediaUrl, fileContent?.stamp),
@@ -1865,10 +1982,10 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   );
   const svgPreviewSrc = useMemo(() => {
     if (!fileContent || previewKind !== "svg") return null;
-    if (draftText !== undefined) return buildSvgDataUrl(draftText);
+    if (effectiveDraftText !== undefined) return buildSvgDataUrl(effectiveDraftText);
     if (fileContent.truncated && stampedMediaUrl) return stampedMediaUrl;
     return buildSvgDataUrl(activePreviewText) ?? stampedMediaUrl;
-  }, [activePreviewText, draftText, fileContent, previewKind, stampedMediaUrl]);
+  }, [activePreviewText, effectiveDraftText, fileContent, previewKind, stampedMediaUrl]);
   const parsedCsv = useMemo(() => {
     if (!fileContent || previewKind !== "csv" || !isTextPreviewActive || fileContent.content === null) {
       return null;
@@ -1877,9 +1994,9 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       activePreviewText,
       isTsvFile(fileContent) ? "\t" : ",",
       undefined,
-      draftText === undefined && fileContent.truncated,
+      effectiveDraftText === undefined && fileContent.truncated,
     );
-  }, [activePreviewText, draftText, fileContent, isTextPreviewActive, previewKind]);
+  }, [activePreviewText, effectiveDraftText, fileContent, isTextPreviewActive, previewKind]);
   const [useFallbackDataUrl, setUseFallbackDataUrl] = useState(false);
   const activeImageSrc =
     useFallbackDataUrl && fallbackImageDataUrl ? fallbackImageDataUrl : resolvedImageUrl;
@@ -1992,7 +2109,8 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   }, [cwd, fileContent]);
 
   const isEditable = Boolean(
-    onDraftChange &&
+    !isTransitioningFile &&
+      onDraftChange &&
       bridge.writeWorkspaceFile &&
       fileContent &&
       !isExternal &&
@@ -2008,27 +2126,28 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
   const preparedBase = useMemo(() => {
     if (!fileContent || fileContent.content === null) return null;
-    return prepareEditableText(fileContent.content);
-  }, [fileContent]);
+    return prepareCachedFileText(fileContent, cachedEntry?.lines);
+  }, [cachedEntry?.lines, fileContent]);
 
-  const activeEditorText = draftText !== undefined ? draftText : (preparedBase?.text ?? "");
+  const activeEditorText = effectiveDraftText !== undefined ? effectiveDraftText : (preparedBase?.normalizedText ?? "");
   const activeEol = draftEol ?? preparedBase?.eol ?? "\n";
-  const isUsingDraft = draftText !== undefined;
+  const isUsingDraft = effectiveDraftText !== undefined;
 
   const codeLines = useMemo(() => {
     if (!fileContent || fileContent.content === null) return [];
-    if (isUsingDraft || (isEditable && activeEditorText.endsWith("\n"))) return activeEditorText.split("\n");
+    if (isUsingDraft) return activeEditorText.split("\n");
+    if (isEditable && preparedBase) return preparedBase.editableLines;
     if (fileContent.content.length === 0) return isEditable ? [""] : [];
     if (cachedEntry) return cachedEntry.lines;
     return splitCodeLines(fileContent.content);
-  }, [activeEditorText, cachedEntry, fileContent, isEditable, isUsingDraft]);
+  }, [activeEditorText, cachedEntry, fileContent, isEditable, isUsingDraft, preparedBase]);
 
   const baseEditorLines = useMemo(() => {
     if (!fileContent || fileContent.content === null || !preparedBase) return [];
     if (!isUsingDraft) return codeLines;
-    if (isEditable && preparedBase.text.endsWith("\n")) return preparedBase.text.split("\n");
-    if (preparedBase.text.length === 0) return isEditable ? [""] : [];
-    return splitCodeLines(preparedBase.text);
+    if (isEditable) return preparedBase.editableLines;
+    if (preparedBase.normalizedText.length === 0) return [];
+    return splitCodeLines(preparedBase.normalizedText);
   }, [codeLines, fileContent, isEditable, isUsingDraft, preparedBase]);
 
   const maxLineChars = useMemo(() => {
@@ -2059,6 +2178,31 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     selectionText: string;
   } | null>(null);
 
+  const editorFileKey = fileContent
+    ? `${tabId ?? ""}:${rightTabId ?? ""}:${cwd ?? ""}:${fileContent.path}`
+    : null;
+  const savedViewScrollTop = editorFileKey ? fileViewStateStore.peek(editorFileKey)?.scrollTop : undefined;
+
+  const prevCodePathRef = useRef<string | null>(fileContent?.path ?? null);
+  const lastHighlight = useRef<HighlightRange | null>(null);
+  const lastHistoryRestoreSeqRef = useRef(0);
+
+  const effectiveCodeScrollTop = resolveEffectiveCodeScrollTop({
+    filePath: fileContent?.path ?? null,
+    selectedPath,
+    prevRenderedPath: prevCodePathRef.current,
+    codeScrollTop,
+    savedScrollTop: savedViewScrollTop,
+    wrapLines,
+    totalLines: codeLines.length,
+    rowHeight,
+    viewportHeight: codeViewportHeight,
+    pendingHistoryRestore,
+    lastHistoryRestoreSeq: lastHistoryRestoreSeqRef.current,
+    highlightLines,
+    lastConsumedHighlight: lastHighlight.current,
+  });
+
   const virtualRange = useMemo(
     () =>
       wrapLines
@@ -2071,7 +2215,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
             totalHeightPx: codeLines.length * rowHeight,
           }
         : computeVirtualRange({
-            scrollTop: codeScrollTop,
+            scrollTop: effectiveCodeScrollTop,
             viewportHeight: codeViewportHeight,
             totalCount: codeLines.length,
             itemHeight: rowHeight,
@@ -2080,7 +2224,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
             step: CODE_VIRTUAL_STEP,
             ssrCount: CODE_VIRTUAL_SSR_COUNT,
           }),
-    [codeLines.length, codeScrollTop, codeViewportHeight, rowHeight, wrapLines],
+    [codeLines.length, codeViewportHeight, effectiveCodeScrollTop, rowHeight, wrapLines],
   );
   const virtualRangeRef = useRef(virtualRange);
   virtualRangeRef.current = virtualRange;
@@ -2126,7 +2270,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
     };
-  }, [hasCodeSurface, fileContent?.path, wrapLines]);
+  }, [hasCodeSurface, wrapLines]);
 
   useEffect(() => {
     return () => {
@@ -2141,7 +2285,6 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     };
   }, []);
 
-  const prevCodePathRef = useRef<string | null>(fileContent?.path ?? null);
   useLayoutEffect(() => {
     const nextPath = fileContent?.path ?? null;
     if (prevCodePathRef.current === nextPath) return;
@@ -2151,14 +2294,27 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     if (
       pendingHistoryRestore &&
       pendingHistoryRestore.path === nextPath &&
-      pendingHistoryRestore.scrollTop !== undefined
+      pendingHistoryRestore.scrollTop !== undefined &&
+      pendingHistoryRestore.seq !== lastHistoryRestoreSeqRef.current
     ) {
       return;
     }
+    if (
+      highlightLines &&
+      nextPath &&
+      nextPath === selectedPath &&
+      highlightLines !== lastHighlight.current
+    ) {
+      return;
+    }
+    const fallbackScrollTop =
+      editorFileKey ? Math.max(0, fileViewStateStore.peek(editorFileKey)?.scrollTop ?? 0) : 0;
     const container = codeContainerRef.current;
-    if (container) container.scrollTop = 0;
-    setCodeScrollTop(0);
-  }, [fileContent?.path, pendingHistoryRestore]);
+    if (container && Math.abs(container.scrollTop - fallbackScrollTop) > 0.5) {
+      container.scrollTop = fallbackScrollTop;
+    }
+    setCodeScrollTop((prev) => (Math.abs(prev - fallbackScrollTop) > 0.5 ? fallbackScrollTop : prev));
+  }, [editorFileKey, fileContent?.path, highlightLines, pendingHistoryRestore, selectedPath]);
 
   const useProgressive = Boolean(
     active &&
@@ -2167,10 +2323,9 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       codeLines.length > 0 &&
       shouldUseProgressiveHighlight(codeLines, activeEditorText.length),
   );
-  const cachedCompleteHighlights =
-    !isUsingDraft && cachedEntry?.highlightedComplete && cachedEntry.highlightedLines?.length === codeLines.length
-      ? cachedEntry.highlightedLines
-      : null;
+  const cachedCompleteHighlights = !isUsingDraft
+    ? resolveCachedHighlightedLines(cachedEntry, codeLines)
+    : null;
 
   const syncHighlightedLines = useMemo(() => {
     if (!active || isTextPreviewActive || !fileContent || codeLines.length === 0) return null;
@@ -2377,8 +2532,6 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     [],
   );
 
-  const lastHighlight = useRef<HighlightRange | null>(null);
-  const lastHistoryRestoreSeqRef = useRef(0);
   useLayoutEffect(() => {
     if (!highlightLines || !fileContent || fileContent.path !== selectedPath) return;
     if (lastHighlight.current === highlightLines) return;
@@ -2394,7 +2547,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     }
     const container = codeContainerRef.current;
     if (!container) return;
-    if (!wrapLines && virtualRange.virtualized) {
+    if (!wrapLines) {
       lastHighlight.current = highlightLines;
       const vh = container.clientHeight || codeViewportHeightRef.current;
       const targetScrollTop = computeScrollTopForIndex({
@@ -2405,8 +2558,10 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         align: "center",
         paddingTop: CODE_PADDING_TOP,
       });
-      container.scrollTop = targetScrollTop;
-      setCodeScrollTop(targetScrollTop);
+      if (Math.abs(container.scrollTop - targetScrollTop) > 0.5) {
+        container.scrollTop = targetScrollTop;
+      }
+      setCodeScrollTop((prev) => (Math.abs(prev - targetScrollTop) > 0.5 ? targetScrollTop : prev));
       return;
     }
     const lineEl = container.querySelector<HTMLElement>(
@@ -2414,7 +2569,13 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     );
     if (!lineEl) return;
     lastHighlight.current = highlightLines;
-    lineEl.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
+    const box = container.getBoundingClientRect();
+    const rect = lineEl.getBoundingClientRect();
+    const targetScrollTop = Math.max(
+      0,
+      container.scrollTop + (rect.top - box.top) - Math.max(0, (container.clientHeight - rect.height) / 2),
+    );
+    container.scrollTop = targetScrollTop;
   }, [
     codeLines.length,
     highlightLines,
@@ -2422,7 +2583,6 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     selectedPath,
     isTextPreviewActive,
     pendingHistoryRestore,
-    virtualRange.virtualized,
     wrapLines,
   ]);
 
@@ -2491,6 +2651,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   useEffect(() => {
     if (!rightTabId) return;
     return registerFileViewerSnapshot(rightTabId, () => {
+      if (isTransitioningFile) return null;
       const path = fileContent?.path ?? selectedPath;
       if (!path) return null;
       const container = codeContainerRef.current;
@@ -2540,7 +2701,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         ...(selectionText !== undefined ? { selectionText } : {}),
       };
     });
-  }, [activeEditorText, fileContent?.path, highlightLines, isEditable, rightTabId, selectedPath]);
+  }, [activeEditorText, fileContent?.path, highlightLines, isEditable, isTransitioningFile, rightTabId, selectedPath]);
 
   const textPath = fileContent?.path ?? null;
   const language = fileContent ? resolveHighlightLanguage(fileContent.language, fileContent.path) : null;
@@ -2548,8 +2709,14 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     fileContent && fileContent.content !== null && !fileContent.isBinary && codeLines.length > 0,
   );
   const matches = useMemo(
-    () => (findOpen && canFind ? findMatches(codeLines, deferredFindQuery) : findMatches([], "")),
-    [canFind, codeLines, deferredFindQuery, findOpen],
+    () =>
+      findOpen && canFind
+        ? findMatches(codeLines, deferredFindQuery, {
+            caseSensitive: findCaseSensitive,
+            wholeWord: findWholeWord,
+          })
+        : EMPTY_FIND_MATCHES,
+    [canFind, codeLines, deferredFindQuery, findCaseSensitive, findOpen, findWholeWord],
   );
   const activeFindIndex = matches.count === 0 ? 0 : Math.min(findIndex, matches.count - 1);
 
@@ -2581,7 +2748,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     rightTabId,
     sourcePath: textPath,
     dependencySource: Boolean(originLabel || isExternal || isVirtualDep),
-    active,
+    active: active && !isTransitioningFile,
     containerRef: codeContainerRef,
     lineSelector: "[data-code-line]",
     resolveLineContext,
@@ -2594,42 +2761,225 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     findPath.current = textPath;
     setFindOpen(false);
     setReplaceOpen(false);
+    setGoToLineOpen(false);
     setFindIndex(0);
     setCursorStatus(null);
   }, [textPath]);
 
+  const readSingleLineSelection = useCallback((): string => {
+    if (isEditable && editorSurfaceRef.current) {
+      const range = editorSurfaceRef.current.getSelectionRange();
+      if (range.end > range.start && range.end - range.start <= 120) {
+        const selected = activeEditorText.slice(range.start, range.end);
+        if (selected && !selected.includes("\n")) return selected;
+      }
+    }
+    const container = codeContainerRef.current;
+    if (container && typeof window !== "undefined") {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.anchorNode && container.contains(sel.anchorNode)) {
+        const selected = sel.toString();
+        if (selected && selected.length <= 120 && !selected.includes("\n")) return selected;
+      }
+    }
+    return "";
+  }, [activeEditorText, isEditable]);
+
+  const openGoToLine = useCallback(() => {
+    if (!canFind) return;
+    if (isTextPreviewActive) handleTogglePreview(false);
+    setFindOpen(false);
+    setGoToLineInput(cursorStatus ? String(cursorStatus.line) : "");
+    setGoToLineOpen(true);
+    requestAnimationFrame(() => {
+      goToLineInputRef.current?.focus();
+      goToLineInputRef.current?.select();
+    });
+  }, [canFind, cursorStatus, handleTogglePreview, isTextPreviewActive]);
+
+  const closeGoToLine = useCallback((refocusEditor = true) => {
+    setGoToLineOpen(false);
+    if (refocusEditor) {
+      requestAnimationFrame(() => editorSurfaceRef.current?.focus());
+    }
+  }, []);
+
+  const submitGoToLine = useCallback(() => {
+    const parsed = parseGoToLineInput(goToLineInput, codeLines.length);
+    if (!parsed) return;
+    setGoToLineOpen(false);
+    if (tabId && textPath) {
+      useApp.getState().recordFileNavJump(
+        tabId,
+        {
+          rightTabId,
+          path: textPath,
+          ...(cursorStatus?.line ? { line: cursorStatus.line } : {}),
+        },
+        { rightTabId, path: textPath, line: parsed.line },
+      );
+    }
+    (onJumpToLine ?? onSelectLine)?.(parsed.line);
+    requestAnimationFrame(() => {
+      editorSurfaceRef.current?.setCaretLineCol(parsed.line, parsed.col);
+    });
+  }, [codeLines.length, cursorStatus?.line, goToLineInput, onJumpToLine, onSelectLine, rightTabId, tabId, textPath]);
+
+  useEffect(() => {
+    if (!goToLineOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!goToLinePopoverRef.current?.contains(event.target as Node)) {
+        setGoToLineOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [goToLineOpen]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event) || !active || !canFind) return;
+      if (isImeComposing(event) || !active) return;
       const state = useApp.getState();
       const mod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-      const isFind = matchShortcut(event, IS_MAC, state.settings.shortcuts)?.id === "file-find";
-      const isReplace =
-        isEditable &&
-        ((IS_MAC && mod && event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") ||
-          (!IS_MAC && mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h"));
-      if (!isFind && !isReplace) return;
+      const lower = event.key.toLowerCase();
       const hasModal = Boolean(document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]'));
-      const flags = activeRightPaneFlags(tabId ?? state.activeTabId ?? undefined);
-      const target = resolveFindTarget({
-        activeElement: document.activeElement,
-        selectionNode: typeof window !== "undefined" ? window.getSelection()?.anchorNode : null,
-        lastPointerScope: getLastPointerFindScope(),
-        settingsOpen: state.settingsOpen,
-        tasksOpen: state.tasksOpen,
-        hasModal,
-        hasActiveTab: Boolean(state.activeTabId),
-        ...flags,
-      });
-      if (target !== "files") return;
+      if (hasModal || state.settingsOpen || state.tasksOpen) return;
+
       const root = viewerRef.current;
       if (!root || root.getClientRects().length === 0 || root.closest("[inert]")) return;
+
+      const matchedGlobal = matchShortcut(event, IS_MAC, state.settings.shortcuts);
+      const targetEl = event.target instanceof Element ? event.target : null;
+      const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+      const insideViewer = Boolean(
+        (activeEl && root.contains(activeEl)) || (targetEl && root.contains(targetEl)),
+      );
+      const editableSelector = 'input, textarea, [contenteditable="true"], [contenteditable=""]';
+      const outsideEditable = Boolean(
+        !insideViewer && (activeEl?.closest(editableSelector) || targetEl?.closest(editableSelector)),
+      );
+      const inViewerInput = Boolean(
+        insideViewer &&
+          (activeEl?.closest('input, [contenteditable="true"], [contenteditable=""]') ||
+            targetEl?.closest('input, [contenteditable="true"], [contenteditable=""]')),
+      );
+      const resolveScopeIsFiles = () => {
+        const flags = activeRightPaneFlags(tabId ?? state.activeTabId ?? undefined);
+        return (
+          resolveFindTarget({
+            activeElement: document.activeElement,
+            selectionNode: typeof window !== "undefined" ? window.getSelection()?.anchorNode : null,
+            lastPointerScope: getLastPointerFindScope(),
+            settingsOpen: state.settingsOpen,
+            tasksOpen: state.tasksOpen,
+            hasModal,
+            hasActiveTab: Boolean(state.activeTabId),
+            ...flags,
+          }) === "files"
+        );
+      };
+
+      // IDE Back / Forward navigation shortcuts inside the active File Viewer:
+      // macOS IDEA: Cmd+Option+Left / Cmd+Option+Right; macOS VS Code: Ctrl+- / Ctrl+Shift+-; non-Mac: Alt+Left / Alt+Right
+      const isBackNav =
+        (IS_MAC && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey && event.key === "ArrowLeft") ||
+        (IS_MAC && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (event.key === "-" || event.code === "Minus")) ||
+        (!IS_MAC && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowLeft");
+      const isForwardNav =
+        (IS_MAC && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey && event.key === "ArrowRight") ||
+        (IS_MAC && event.ctrlKey && !event.metaKey && !event.altKey && event.shiftKey && (event.key === "_" || event.key === "-" || event.code === "Minus")) ||
+        (!IS_MAC && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "ArrowRight");
+
+      if (isBackNav || isForwardNav) {
+        if (
+          tabId &&
+          shouldHandleFileViewerShortcut({
+            kind: "nav-history",
+            insideViewer,
+            inViewerInput,
+            outsideEditable,
+            findScopeIsFiles: insideViewer ? true : resolveScopeIsFiles(),
+            matchesGlobalShortcut: Boolean(matchedGlobal),
+          })
+        ) {
+          if (state.navigateFileHistory(isBackNav ? -1 : 1, tabId)) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }
+        return;
+      }
+
+      if (!canFind) return;
+
+      // Find Next / Find Previous while Find is open: Cmd+G / Cmd+Shift+G (macOS) or F3 / Shift+F3
+      if (findOpen && matches.count > 0) {
+        const isStepFind =
+          (IS_MAC && mod && !event.altKey && lower === "g") ||
+          (!event.metaKey && !event.ctrlKey && !event.altKey && event.key === "F3");
+        if (isStepFind) {
+          if (
+            shouldHandleFileViewerShortcut({
+              kind: "find-step",
+              insideViewer,
+              inViewerInput,
+              outsideEditable,
+              findScopeIsFiles: insideViewer ? true : resolveScopeIsFiles(),
+              matchesGlobalShortcut: Boolean(matchedGlobal),
+            })
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            setFindIndex((prev) => {
+              const clamped = Math.min(prev, matches.count - 1);
+              return (clamped + (event.shiftKey ? -1 : 1) + matches.count) % matches.count;
+            });
+          }
+          return;
+        }
+      }
+
+      // Go to Line: Ctrl+G (VS Code on all platforms) or Cmd+L (IntelliJ IDEA on macOS when focus is in files)
+      const isGoToLine =
+        (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && lower === "g") ||
+        (IS_MAC && mod && !event.altKey && !event.shiftKey && lower === "l");
+      if (isGoToLine) {
+        if (
+          shouldHandleFileViewerShortcut({
+            kind: "go-to-line",
+            insideViewer,
+            inViewerInput,
+            outsideEditable,
+            findScopeIsFiles: resolveScopeIsFiles(),
+            matchesGlobalShortcut: Boolean(matchedGlobal),
+          })
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          openGoToLine();
+        }
+        return;
+      }
+
+      const isFind = matchedGlobal?.id === "file-find";
+      const isReplace =
+        isEditable &&
+        ((IS_MAC && mod && event.altKey && !event.shiftKey && lower === "f") ||
+          (!IS_MAC && mod && !event.altKey && !event.shiftKey && lower === "h"));
+      if (!isFind && !isReplace) return;
+      if (!resolveScopeIsFiles()) return;
       event.preventDefault();
       if (isTextPreviewActive) handleTogglePreview(false);
+      const selectedSeed = readSingleLineSelection();
+      if (selectedSeed) {
+        setFindQuery(selectedSeed);
+        setFindIndex(0);
+      }
+      setGoToLineOpen(false);
       setFindOpen(true);
       if (isReplace) setReplaceOpen(true);
       requestAnimationFrame(() => {
-        if (isReplace && findQuery) {
+        if (isReplace && (selectedSeed || findQuery)) {
           replaceInputRef.current?.focus();
           replaceInputRef.current?.select();
         } else {
@@ -2640,7 +2990,19 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, canFind, findQuery, handleTogglePreview, isEditable, isTextPreviewActive, tabId]);
+  }, [
+    active,
+    canFind,
+    findOpen,
+    findQuery,
+    handleTogglePreview,
+    isEditable,
+    isTextPreviewActive,
+    matches.count,
+    openGoToLine,
+    readSingleLineSelection,
+    tabId,
+  ]);
 
   useEffect(() => {
     if (!active || !isEditable || !onSave) return;
@@ -2681,7 +3043,13 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
   const handleReplaceAll = useCallback(() => {
     if (!isEditable || !findQuery || matches.count === 0) return;
-    const { text: nextText, count } = applyReplaceAll(activeEditorText, findQuery, replaceQuery, false);
+    const { text: nextText, count } = applyReplaceAll(
+      activeEditorText,
+      findQuery,
+      replaceQuery,
+      findCaseSensitive,
+      findWholeWord,
+    );
     if (count === 0) return;
     if (editorSurfaceRef.current) {
       editorSurfaceRef.current.applyExternalEdit(nextText, 0, 0, true);
@@ -2689,7 +3057,16 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       handleEditorTextChange(nextText);
     }
     useApp.getState().showToast(msg("已替换 {count} 处", { count }), "info");
-  }, [activeEditorText, findQuery, handleEditorTextChange, isEditable, matches.count, replaceQuery]);
+  }, [
+    activeEditorText,
+    findCaseSensitive,
+    findQuery,
+    findWholeWord,
+    handleEditorTextChange,
+    isEditable,
+    matches.count,
+    replaceQuery,
+  ]);
 
   useEffect(() => {
     const onSelectionChange = () => {
@@ -2750,7 +3127,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
   // Keep the original Git side stable while edits shift the displayed lines.
   const draftBase = useMemo(
-    () => isUsingDraft && preparedBase ? gutterBaseLines(preparedBase.text, gutterDiffModel) : null,
+    () => isUsingDraft && preparedBase ? gutterBaseLines(preparedBase.normalizedText, gutterDiffModel) : null,
     [gutterDiffModel, isUsingDraft, preparedBase],
   );
   const draftInput = useMemo(() => draftBase && { base: draftBase, text: activeEditorText }, [draftBase, activeEditorText]);
@@ -2866,6 +3243,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
   const closeFind = useCallback(() => {
     setFindOpen(false);
+    requestAnimationFrame(() => editorSurfaceRef.current?.focus());
   }, []);
 
   const stepFind = useCallback(
@@ -3085,7 +3463,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       const nextScrollTop = el.scrollTop;
       const nextRange = computeVirtualRange({
         scrollTop: nextScrollTop,
-        viewportHeight: el.clientHeight || codeViewportHeightRef.current,
+        viewportHeight: codeViewportHeightRef.current || el.clientHeight,
         totalCount: codeLinesLenRef.current,
         itemHeight: rowHeightRef.current,
         threshold: CODE_VIRTUAL_THRESHOLD,
@@ -3117,6 +3495,22 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const handleClearSelectAll = useCallback(() => {
     virtualSelectAllRef.current = false;
   }, []);
+
+  const handleEditableSave = useCallback(() => {
+    onSave?.(false);
+  }, [onSave]);
+
+  const handleViewerMouseNav = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      if (!active || !tabId) return;
+      if (event.button === 3 || event.button === 4) {
+        event.preventDefault();
+        event.stopPropagation();
+        useApp.getState().navigateFileHistory(event.button === 3 ? -1 : 1, tabId);
+      }
+    },
+    [active, tabId],
+  );
 
   const fallbackIndent = useMemo(
     () => (hasCodeSurface ? detectIndentStyle(activeEditorText, language) : null),
@@ -3152,7 +3546,15 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   }
 
   return (
-    <div ref={viewerRef} data-find-scope="files" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+    <div
+      ref={viewerRef}
+      data-find-scope="files"
+      onMouseDown={handleViewerMouseNav}
+      onAuxClick={(event) => {
+        if (event.button === 3 || event.button === 4) event.preventDefault();
+      }}
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-canvas"
+    >
       {/* Sticky File Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-canvas px-3 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -3396,6 +3798,36 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               autoComplete="off"
               className="h-6 w-44 min-w-0 bg-transparent px-1 text-ui-sm text-ink outline-none placeholder:text-muted"
             />
+            <button
+              type="button"
+              onClick={() => {
+                setFindCaseSensitive((v) => !v);
+                setFindIndex(0);
+              }}
+              aria-pressed={findCaseSensitive}
+              title={msg("区分大小写")}
+              aria-label={msg("区分大小写")}
+              className={`flex h-6 w-6 items-center justify-center rounded-md font-mono text-[11px] font-medium transition-colors hover:bg-hover hover:text-ink ${
+                findCaseSensitive ? "bg-active text-ink" : "text-muted"
+              }`}
+            >
+              Aa
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFindWholeWord((v) => !v);
+                setFindIndex(0);
+              }}
+              aria-pressed={findWholeWord}
+              title={msg("全词匹配")}
+              aria-label={msg("全词匹配")}
+              className={`flex h-6 w-6 items-center justify-center rounded-md font-mono text-[11px] font-medium transition-colors hover:bg-hover hover:text-ink ${
+                findWholeWord ? "bg-active text-ink" : "text-muted"
+              }`}
+            >
+              W
+            </button>
             <span className="min-w-[44px] text-center text-code-sm text-muted">
               {findQuery === "" ? "" : matches.count === 0 ? msg("无结果") : `${activeFindIndex + 1}/${matches.count}`}
             </span>
@@ -3492,8 +3924,64 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         />
       )}
 
+      {goToLineOpen && canFind && (
+        <div
+          ref={goToLinePopoverRef}
+          role="dialog"
+          aria-label={msg("跳转到行")}
+          className="popover-panel mx-3 my-1.5 flex max-w-[calc(100%-1.5rem)] shrink-0 items-center gap-1.5 self-end px-2.5 py-1.5"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !goToLineImeGuard.isImeEvent(event)) {
+              event.preventDefault();
+              event.stopPropagation();
+              closeGoToLine(true);
+            }
+          }}
+        >
+          <input
+            ref={goToLineInputRef}
+            type="text"
+            inputMode="numeric"
+            value={goToLineInput}
+            onChange={(event) => setGoToLineInput(event.target.value)}
+            onCompositionStart={goToLineImeGuard.onCompositionStart}
+            onCompositionEnd={goToLineImeGuard.onCompositionEnd}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || goToLineImeGuard.isImeEvent(event)) return;
+              event.preventDefault();
+              submitGoToLine();
+            }}
+            placeholder={msg("行号或 行:列 (1–{total})", { total: codeLines.length })}
+            aria-label={msg("跳转到行")}
+            spellCheck={false}
+            autoComplete="off"
+            className="h-6 w-48 min-w-0 bg-transparent px-1 font-mono text-ui-sm text-ink outline-none placeholder:text-subtle"
+          />
+          <button
+            type="button"
+            disabled={!parseGoToLineInput(goToLineInput, codeLines.length)}
+            onClick={submitGoToLine}
+            className="h-6 shrink-0 rounded-md px-2 text-ui-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-40"
+          >
+            {msg("跳转")}
+          </button>
+          <button
+            type="button"
+            onClick={() => closeGoToLine(true)}
+            title={msg("关闭 (Esc)")}
+            aria-label={msg("关闭")}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <IconX size={12} />
+          </button>
+        </div>
+      )}
+
       {/* Viewer Body */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {isTransitioningFile && (
+          <div aria-hidden="true" className="file-viewer-loading-bar" />
+        )}
         {loading && !fileContent ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
@@ -3953,7 +4441,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                 )}
               </div>
             ) : previewKind === "html" && isTextPreviewActive ? (
-              draftText === undefined && stampedPreviewUrl ? (
+              effectiveDraftText === undefined && stampedPreviewUrl ? (
                 <iframe
                   key={stampedPreviewUrl}
                   src={stampedPreviewUrl}
@@ -4111,7 +4599,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               <>
                 <CodeEditorSurface
                   ref={editorSurfaceRef}
-                  fileKey={`${tabId ?? ""}:${rightTabId ?? ""}:${cwd ?? ""}:${fileContent.path}`}
+                  fileKey={editorFileKey!}
                   rawText={activeEditorText}
                   codeLines={codeLines}
                   fullHighlightedLines={fullHighlightedLines}
@@ -4124,7 +4612,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   maxLineChars={maxLineChars}
                   rowHeight={rowHeight}
                   gutterWidthClass={gutterWidthClass}
-                  highlightLines={highlightLines}
+                  highlightLines={isTransitioningFile ? null : highlightLines}
                   virtualRange={virtualRange}
                   showBlameColumn={showBlameColumn}
                   blameEntries={blameEntries}
@@ -4136,8 +4624,9 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   onRevertGutterHunk={isEditable && displayedGutter ? handleRevertGutterHunk : undefined}
                   onOpenFileDiff={onOpenFileDiff}
                   onSelectLine={onSelectLine}
+                  onDismissJumpHighlight={onDismissJumpHighlight}
                   onTextChange={isEditable ? handleEditorTextChange : undefined}
-                  onSave={isEditable && onSave ? () => onSave(false) : undefined}
+                  onSave={isEditable && onSave ? handleEditableSave : undefined}
                   onCursorStatusChange={setCursorStatus}
                   onCodeMouseMove={handleCodeMouseMove}
                   onCodeMouseDown={handleCodeMouseDown}
@@ -4151,16 +4640,24 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                 {hasCodeSurface && (
                   <div className="flex h-[22px] shrink-0 select-none items-center justify-between gap-3 border-t border-line bg-canvas px-3 font-mono text-[11px] tabular-nums text-subtle">
                     <div className="flex min-w-0 items-center gap-2.5">
-                      {cursorStatus ? (
-                        <span>
-                          {msg("行 {line}, 列 {col}", { line: cursorStatus.line, col: cursorStatus.col })}
-                          {cursorStatus.selectionChars > 0
-                            ? ` · ${msg("{count} 选中", { count: cursorStatus.selectionChars })}`
-                            : ""}
-                        </span>
-                      ) : (
-                        <span>{msg("第 {line} 行", { line: codeLines.length })}</span>
-                      )}
+                      <button
+                        type="button"
+                        onClick={openGoToLine}
+                        title={IS_MAC ? msg("跳转到行 (⌃G / ⌘L)") : msg("跳转到行 (Ctrl+G)")}
+                        aria-label={msg("跳转到行")}
+                        className="code-status-action cursor-pointer text-left text-subtle"
+                      >
+                        {cursorStatus ? (
+                          <span>
+                            {msg("行 {line}, 列 {col}", { line: cursorStatus.line, col: cursorStatus.col })}
+                            {cursorStatus.selectionChars > 0
+                              ? ` · ${msg("{count} 选中", { count: cursorStatus.selectionChars })}`
+                              : ""}
+                          </span>
+                        ) : (
+                          <span>{msg("第 {line} 行", { line: codeLines.length })}</span>
+                        )}
+                      </button>
                       {dirty && <span className="text-blue">{msg("未保存")}</span>}
                     </div>
                     <div className="flex shrink-0 items-center gap-3">
@@ -4688,8 +5185,7 @@ export const FilesPane = memo(
         setFileError(null);
       }
       if (!opts?.preserveExisting) {
-        setFileContent(null);
-        setPreviewMode(resolveInitialPreviewMode(relPath, opts?.forceSource, opts?.fromHistory));
+        // Keep the previous file content rendered during fast local IPC loads to prevent blank-frame flicker.
         fileStampRef.current = null;
       } else if (opts?.forceSource && !opts?.fromHistory) {
         setPreviewMode(false);
@@ -4700,6 +5196,9 @@ export const FilesPane = memo(
         if (fileSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
         cacheLoadedFile(targetCwd, data);
         fileStampRef.current = { path: data.path, stamp: data.stamp ?? null };
+        if (!opts?.preserveExisting) {
+          setPreviewMode(resolveInitialPreviewMode(relPath, opts?.forceSource, opts?.fromHistory));
+        }
         if (isSameFileContent(fileContentRef.current, data) && fileErrorRef.current === null) {
           return;
         }
@@ -4709,6 +5208,9 @@ export const FilesPane = memo(
       } catch (err) {
         if (fileSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
         fileStampRef.current = { path: relPath, stamp: null };
+        if (!opts?.preserveExisting) {
+          setFileContent(null);
+        }
         setFileError(formatError(err));
       } finally {
         if (fileSeqRef.current === seq && activeCwdRef.current === targetCwd) {
@@ -4814,7 +5316,10 @@ export const FilesPane = memo(
   useLayoutEffect(() => {
     const prevCwd = initializedCwd.current;
     if (prevCwd === tab.cwd) return;
-    if (prevCwd) fileViewerCache.clearCwd(prevCwd);
+    if (prevCwd) {
+      fileViewerCache.clearCwd(prevCwd);
+      fileViewStateStore.clearMatching((k) => k.includes(`:${prevCwd}:`));
+    }
     initializedCwd.current = tab.cwd;
     const nextGen = ++treeGenRef.current;
     resetDirLoadingTracker(dirLoadTrackerRef.current, nextGen);
@@ -4877,7 +5382,7 @@ export const FilesPane = memo(
   const prevTabIdRef = useRef(tab.id);
   const prevStatusRef = useRef(tab.chat.status);
   const turnEndCount = useMemo(
-    () => tab.chat.items.filter((item) => item.kind === "turn_end").length,
+    () => countTurnEnds(tab.chat.items),
     [tab.chat.items],
   );
   const prevTurnEndRef = useRef(turnEndCount);
@@ -5155,6 +5660,7 @@ export const FilesPane = memo(
         endLine?: number;
         openFile?: boolean;
         preloaded?: WorkspaceFileContent;
+        fromHistory?: boolean;
       },
     ) => {
       const targetCwd = activeCwdRef.current;
@@ -5193,28 +5699,50 @@ export const FilesPane = memo(
           const seq = ++lineHighlightSeqRef.current;
           const end =
             opts.endLine !== undefined && opts.endLine >= opts.line ? opts.endLine : opts.line;
-          setHighlightLines({ start: opts.line, end, seq, ...(opts.preloaded ? { flash: true } : {}) });
+          setHighlightLines({ start: opts.line, end, seq, ...(!opts.fromHistory ? { flash: true } : {}) });
         } else {
           setHighlightLines(null);
         }
         if (opts?.preloaded) {
-          fileSeqRef.current += 1;
+          const preloadedSeq = ++fileSeqRef.current;
           fileLoadingRef.current = false;
           cacheLoadedFile(targetCwd, opts.preloaded);
+          const preloadedStamp = opts.preloaded.stamp ?? null;
           fileStampRef.current = {
             path: opts.preloaded.path,
-            stamp: opts.preloaded.stamp ?? null,
+            stamp: preloadedStamp,
           };
           setFileError(null);
           setFileLoading(false);
-          const forceSource = !defaultPreviewModeForReveal({ line: opts.line });
-          setPreviewMode(resolveInitialPreviewMode(normalized, forceSource));
+          const forceSource = !defaultPreviewModeForReveal({
+            line: opts.line,
+            fromHistory: opts.fromHistory,
+          });
+          setPreviewMode(resolveInitialPreviewMode(normalized, forceSource, opts.fromHistory));
           setFileContent(opts.preloaded);
+          if (!virtual && preloadedStamp !== null && bridge.workspaceFileStamps) {
+            void bridge
+              .workspaceFileStamps(targetCwd, [normalized])
+              .then((stamps) => {
+                if (fileSeqRef.current !== preloadedSeq || activeCwdRef.current !== targetCwd) return;
+                const liveStamp = stamps[0] ?? null;
+                if (liveStamp !== preloadedStamp) {
+                  void loadFile(normalized, { preserveExisting: true, silent: true });
+                }
+              })
+              .catch(() => {
+                // Ignore transient stat failures; polling will catch updates.
+              });
+          }
         } else {
-          const forceSource = !defaultPreviewModeForReveal({ line: opts?.line });
+          const forceSource = !defaultPreviewModeForReveal({
+            line: opts?.line,
+            fromHistory: opts?.fromHistory,
+          });
           void loadFile(normalized, {
             preserveExisting: fileContentRef.current?.path === normalized,
             forceSource,
+            fromHistory: Boolean(opts?.fromHistory),
           });
         }
       }
@@ -5314,6 +5842,7 @@ export const FilesPane = memo(
         line: fileRevealRequest.line,
         endLine: fileRevealRequest.endLine,
         openFile: true,
+        fromHistory: Boolean(fileRevealRequest.fromHistory),
         ...(preloaded ? { preloaded } : {}),
       });
       if (forceSource && !fileRevealRequest.fromHistory) {
@@ -5472,6 +6001,10 @@ export const FilesPane = memo(
   const handleJumpToLine = useCallback((line: number) => {
     const seq = ++lineHighlightSeqRef.current;
     setHighlightLines({ start: line, end: line, seq, flash: true });
+  }, []);
+
+  const handleDismissJumpHighlight = useCallback(() => {
+    setHighlightLines((prev) => (prev?.flash && prev.start === prev.end ? null : prev));
   }, []);
 
   const handleRefresh = useCallback(() => {
@@ -6034,6 +6567,7 @@ export const FilesPane = memo(
       onRevealInFinder={bridge.revealInFinder ? handleViewerRevealInFinder : undefined}
       onSelectLine={handleSelectLine}
       onJumpToLine={handleJumpToLine}
+      onDismissJumpHighlight={handleDismissJumpHighlight}
       onRetry={selectedPath ? handleViewerRetry : undefined}
       blameOpen={activeBlameOpen}
       blameLoading={Boolean(selectedPath && blameLoadingPath === selectedPath)}

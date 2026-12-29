@@ -56,11 +56,22 @@ export interface TaskInfo {
   paused?: boolean;
 }
 
+export function isRestoringSession(tab: TabState): boolean {
+  return Boolean(
+    (tab.restoring || tab.chat.acp?.replay) &&
+    tab.chat.status === "starting" &&
+    !tab.sending &&
+    !tab.startingPrompt &&
+    tab.injectedPrompts.length === 0 &&
+    tab.chat.pending.length === 0,
+  );
+}
+
 export function groupOf(tab: TabState): Group | undefined {
   if (tab.chat.pending.length) return "pending";
   if (
     tab.chat.status === "running" ||
-    tab.chat.status === "starting" ||
+    (tab.chat.status === "starting" && !isRestoringSession(tab)) ||
     tab.startingPrompt ||
     tab.injectedPrompts.length
   )
@@ -291,6 +302,7 @@ interface SavedTask {
   queuedPrompts: string[];
   task: TaskInfo;
   lastActiveAt: number;
+  updatedAt?: number;
   unread: boolean;
 }
 
@@ -371,6 +383,7 @@ export function snapshot(tab: TabState): SavedTask | undefined {
     queuedPrompts: savedPrompts,
     task,
     lastActiveAt,
+    ...(tab.updatedAt !== undefined ? { updatedAt: tab.updatedAt } : {}),
     unread,
   };
 }
@@ -387,6 +400,7 @@ export function readTasks(): SavedTask[] {
           isHarnessId(r.harness) &&
           typeof r.title === "string" &&
           (!r.sessionId || typeof r.sessionId === "string") &&
+          (r.updatedAt === undefined || typeof r.updatedAt === "number") &&
           r.task &&
           Array.isArray(r.queuedPrompts) &&
           r.queuedPrompts.every((q) => typeof q === "string") &&

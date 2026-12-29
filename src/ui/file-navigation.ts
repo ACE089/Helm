@@ -3593,6 +3593,11 @@ export interface FindMatches {
   length: number;
 }
 
+export interface FindMatchesOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+}
+
 function foldCase(text: string): string {
   const lower = text.toLowerCase();
   if (lower.length === text.length) return lower;
@@ -3604,27 +3609,46 @@ function foldCase(text: string): string {
   return out;
 }
 
-const EMPTY_MATCHES: FindMatches = {
+export const EMPTY_FIND_MATCHES: FindMatches = {
   count: 0,
   lines: new Int32Array(0),
   columns: new Int32Array(0),
   length: 0,
 };
 
-export function findMatches(lines: readonly string[], query: string): FindMatches {
-  if (!query) return EMPTY_MATCHES;
-  const needle = foldCase(query);
+export function findMatches(
+  lines: readonly string[],
+  query: string,
+  opts?: FindMatchesOptions,
+): FindMatches {
+  if (!query) return EMPTY_FIND_MATCHES;
+  const caseSensitive = Boolean(opts?.caseSensitive);
+  const wholeWord = Boolean(opts?.wholeWord);
+  const needle = caseSensitive ? query : foldCase(query);
   const lineIndexes: number[] = [];
   const columns: number[] = [];
+  const isWordChar = (ch: string | undefined): boolean =>
+    ch !== undefined && ch.length > 0 && IDENT_CHAR.test(ch);
+
   for (let index = 0; index < lines.length; index += 1) {
-    const haystack = foldCase(lines[index]);
+    const rawLine = lines[index];
+    if (rawLine.length < needle.length) continue;
+    const haystack = caseSensitive ? rawLine : foldCase(rawLine);
     let from = haystack.indexOf(needle);
     while (from !== -1) {
-      lineIndexes.push(index);
-      columns.push(from);
-      from = haystack.indexOf(needle, from + needle.length);
+      if (
+        !wholeWord ||
+        (!isWordChar(rawLine[from - 1]) && !isWordChar(rawLine[from + needle.length]))
+      ) {
+        lineIndexes.push(index);
+        columns.push(from);
+        from = haystack.indexOf(needle, from + needle.length);
+      } else {
+        from = haystack.indexOf(needle, from + 1);
+      }
     }
   }
+  if (lineIndexes.length === 0) return EMPTY_FIND_MATCHES;
   return {
     count: lineIndexes.length,
     lines: Int32Array.from(lineIndexes),

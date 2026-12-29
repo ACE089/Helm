@@ -709,6 +709,181 @@
     background: var(--diff-context-bg);
   }
 
+  .diff-gutter-rail-spacer {
+    display: inline-block;
+    width: 22px;
+  }
+
+  .diff-context-expanded-group {
+    position: relative;
+  }
+
+  .diff-context-collapse-rail {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 6;
+    width: 22px;
+    pointer-events: none;
+  }
+
+  .diff-context-rail-line {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    left: 0;
+    width: 2px;
+    border-radius: 0 2px 2px 0;
+    background: color-mix(in srgb, var(--line-strong) 70%, transparent);
+    transition: background-color 140ms ease, width 140ms ease;
+  }
+
+  .diff-context-expanded-group[data-collapse-hover="true"] .diff-context-rail-line {
+    background: color-mix(in srgb, var(--blue) 75%, transparent);
+    width: 2.5px;
+  }
+
+  .diff-context-expanded-group[data-collapse-hover="true"] .diff-context-expanded {
+    background: color-mix(in srgb, var(--blue) 4.5%, var(--diff-context-bg));
+  }
+
+  .diff-context-expanded-group[data-collapse-hover="true"] .diff-context-gutter {
+    background: color-mix(in srgb, var(--blue) 4.5%, var(--diff-context-bg));
+  }
+
+  .diff-context-collapse-btn {
+    position: sticky;
+    top: var(--diff-sticky-top, 4px);
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: min(20px, calc(var(--code-size) * 1.6));
+    margin: 0 0 0 2px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    opacity: 0.72;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  }
+
+  .diff-context-collapse-btn:hover,
+  .diff-context-collapse-btn:focus-visible {
+    background: var(--hover);
+    color: var(--ink-strong);
+    opacity: 1;
+    outline: none;
+  }
+
+  .diff-context-collapse-btn:focus-visible {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 65%, transparent);
+  }
+
+  .diff-block-rail {
+    position: absolute;
+    z-index: 6;
+    width: 22px;
+    pointer-events: none;
+  }
+
+  .diff-block-revert-btn {
+    position: sticky;
+    top: var(--diff-sticky-top, 4px);
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: min(20px, calc(var(--code-size) * 1.6));
+    margin: 0 auto;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--subtle);
+    opacity: 0.36;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease, transform 120ms ease;
+  }
+
+  .diff-block-revert-btn[data-active="true"] {
+    color: var(--muted);
+    opacity: 1;
+  }
+
+  .diff-block-revert-btn:hover,
+  .diff-block-revert-btn:focus-visible,
+  .diff-block-revert-btn[data-preview="true"] {
+    background: color-mix(in srgb, var(--danger-soft) 82%, transparent);
+    color: var(--danger);
+    opacity: 1;
+    outline: none;
+  }
+
+  .diff-block-revert-btn:focus-visible {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 55%, transparent);
+  }
+
+  .diff-block-revert-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+
+  /* Tactile change-bar emphasis inspired by FileChangeGutter, plus crisp revert-scope feedback */
+  [data-block-hovered="true"] .diff-bar-add {
+    box-shadow: inset 3.5px 0 0 var(--diff-add-bar);
+  }
+
+  [data-block-hovered="true"] .diff-bar-del {
+    box-shadow: inset 3.5px 0 0 var(--diff-del-bar);
+  }
+
+  [data-block-revert-preview="true"].diff-row-add,
+  [data-block-revert-preview="true"] .diff-row-add {
+    background: color-mix(in srgb, var(--diff-add-bar) 16%, transparent);
+  }
+
+  [data-block-revert-preview="true"].diff-row-del,
+  [data-block-revert-preview="true"] .diff-row-del {
+    background: color-mix(in srgb, var(--diff-del-bar) 15%, transparent);
+  }
+
+  [data-block-revert-preview="true"] .diff-bar-add {
+    box-shadow: inset 4px 0 0 var(--diff-add-bar), 2px 0 6px color-mix(in srgb, var(--diff-add-bar) 25%, transparent);
+  }
+
+  [data-block-revert-preview="true"] .diff-bar-del {
+    box-shadow: inset 4px 0 0 var(--diff-del-bar), 2px 0 6px color-mix(in srgb, var(--diff-del-bar) 25%, transparent);
+  }
+
+  [data-block-revert-preview="true"][data-block-first="true"],
+  [data-block-revert-preview="true"][data-block-first="true"] > .helm-diff-sticky-gutter > div {
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--danger) 32%, transparent);
+  }
+
+  [data-block-revert-preview="true"][data-block-last="true"],
+  [data-block-revert-preview="true"][data-block-last="true"] > .helm-diff-sticky-gutter > div {
+    box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--danger) 32%, transparent);
+  }
+
+  [data-block-revert-preview="true"][data-block-first="true"][data-block-last="true"],
+  [data-block-revert-preview="true"][data-block-first="true"][data-block-last="true"] > .helm-diff-sticky-gutter > div {
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--danger) 32%, transparent),
+      inset 0 -1px 0 color-mix(in srgb, var(--danger) 32%, transparent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .diff-context-rail-line,
+    .diff-context-collapse-btn,
+    .diff-block-revert-btn {
+      transition: none;
+    }
+  }
+
   .composer-card {
     background: var(--surface-2);
     border: none;

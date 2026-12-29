@@ -267,5 +267,8 @@
   "放弃": ["Discard","破棄","버리기"],
   "文件已在外部修改，请选择重新加载或覆盖保存。": ["The file changed externally. Reload or overwrite to continue.","ファイルが外部で変更されました。再読み込みか上書き保存を選択してください。","파일이 외부에서 변경되었습니다. 다시 불러오거나 덮어쓰기 저장을 선택하세요."],
   "放弃并重新加载": ["Discard and reload","破棄して再読み込み","버리고 다시 불러오기"],
-  "还原失败：{error}": ["Revert failed: {error}","元に戻せませんでした：{error}","되돌리기 실패: {error}"]
+  "还原失败：{error}": ["Revert failed: {error}","元に戻せませんでした：{error}","되돌리기 실패: {error}"],
+  "还原此新增块（+{count} 行）": ["Revert added block (+{count} lines)","この追加ブロックを元に戻す（+{count} 行）","이 추가 블록 되돌리기 (+{count}줄)"],
+  "还原此删除块（−{count} 行）": ["Revert deleted block (−{count} lines)","この削除ブロックを元に戻す（−{count} 行）","이 삭제 블록 되돌리기 (−{count}줄)"],
+  "还原此修改块（−{del} / +{add} 行）": ["Revert modified block (−{del} / +{add} lines)","この変更ブロックを元に戻す（−{del} / +{add} 行）","이 수정 블록 되돌리기 (−{del} / +{add}줄)"]
 }

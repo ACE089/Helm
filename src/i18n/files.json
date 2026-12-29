@@ -247,5 +247,14 @@
   "在 Diff 中查看": ["View in diff","Diff で表示","Diff에서 보기"],
   "已还原此改动块（按 ⌘S 保存）": ["Reverted hunk (press ⌘S to save)","変更ブロックを元に戻しました（⌘S で保存）","변경 블록을 되돌렸습니다(⌘S로 저장)"],
   "已还原此改动块": ["Reverted hunk","変更ブロックを元に戻しました","변경 블록을 되돌렸습니다"],
-  "文件内容已变化，请刷新 Diff 后重试": ["File content changed; refresh the diff and try again","ファイル内容が変更されています。Diff を更新して再試行してください","파일 내용이 변경되었습니다. Diff를 새로 고친 뒤 다시 시도하세요"]
+  "文件内容已变化，请刷新 Diff 后重试": ["File content changed; refresh the diff and try again","ファイル内容が変更されています。Diff を更新して再試行してください","파일 내용이 변경되었습니다. Diff를 새로 고친 뒤 다시 시도하세요"],
+  "全词匹配": ["Match whole word","単語単位で一致","단어 단위로 일치"],
+  "跳转到行": ["Go to line","行へ移動","줄로 이동"],
+  "跳转到行 (⌃G / ⌘L)": ["Go to line (⌃G / ⌘L)","行へ移動 (⌃G / ⌘L)","줄로 이동 (⌃G / ⌘L)"],
+  "跳转到行 (Ctrl+G)": ["Go to line (Ctrl+G)","行へ移動 (Ctrl+G)","줄로 이동 (Ctrl+G)"],
+  "行号或 行:列 (1–{total})": ["Line or line:col (1–{total})","行番号または 行:列 (1–{total})","줄 번호 또는 줄:열 (1–{total})"],
+  "跳转": ["Go","移動","이동"],
+  "过滤文件、类型或代码片段…": ["Filter by file, type, or snippet…","ファイル・型・コードで絞り込み…","파일, 타입 또는 코드로 필터링…"],
+  "过滤符号匹配结果": ["Filter symbol matches","シンボル一致結果を絞り込み","심볼 일치 결과 필터링"],
+  "无匹配结果": ["No matching items","一致する項目がありません","일치하는 항목이 없습니다"]
 }

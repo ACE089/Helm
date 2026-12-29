@@ -629,12 +629,11 @@ pub async fn router_workspace_setup(
 
 #[tauri::command]
 pub async fn router_workspace_validate(
-    state: State<'_, AppState>, path: String, protected_paths: Vec<PathBuf>,
-) -> Result<String, CommandError> {
+    state: State<'_, AppState>, path: String, protected_paths: Vec<PathBuf>, apply: bool,
+) -> Result<router::workspace::WorkspaceCheck, CommandError> {
     let workspaces = state.router.workspaces.clone();
-    tokio::task::spawn_blocking(move || workspaces.validate(Path::new(&path), &protected_paths))
+    tokio::task::spawn_blocking(move || workspaces.check_config(Path::new(&path), &protected_paths, apply))
         .await.map_err(io_error)?
-        .map(|directory| directory.to_string_lossy().into_owned())
         .map_err(|error| CommandError::new("router_workspace", error))
 }
 

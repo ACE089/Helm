@@ -296,6 +296,51 @@ fn upgrades_the_legacy_router_skill_and_preserves_managed_configuration() {
 }
 
 #[test]
+fn detects_and_upgrades_the_pre_batch_skill_without_touching_user_data() {
+    use super::workspace::SKILL;
+    let fixture = Fixture::new();
+    let cwd = fixture.workspace();
+    let workspaces = &fixture.hub.workspaces;
+    let skill = cwd.join(SKILL);
+    let current = fs::read_to_string(&skill).unwrap();
+    let previous = current.split("\n\n")
+        .filter(|p| !p.starts_with("When the user explicitly requests multiple new sessions"))
+        .collect::<Vec<_>>().join("\n\n");
+    assert_eq!(previous.len(), 4300);
+    fs::write(&skill, &previous).unwrap();
+    let mcp = cwd.join(".mcp.json");
+    let original = fs::read(&mcp).unwrap();
+    let memory = cwd.join(".memory/USER.md");
+    fs::create_dir(memory.parent().unwrap()).unwrap();
+    fs::write(&memory, "keep").unwrap();
+    workspaces.record_session("codex", "native-1", &cwd).unwrap();
+
+    let check = |apply| workspaces.check_config(&cwd, &[], apply);
+    assert_eq!(check(false).unwrap().updates, [SKILL]);
+    assert_eq!(fs::read_to_string(&skill).unwrap(), previous);
+    let edited = previous.replacen("Router", "router", 1);
+    fs::write(&skill, &edited).unwrap();
+    assert!(check(true).is_err());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), edited);
+
+    fs::write(&skill, &previous).unwrap();
+    fs::write(&mcp, "custom").unwrap();
+    assert!(check(true).is_err());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), previous);
+    assert_eq!(fs::read(&mcp).unwrap(), b"custom");
+    fs::write(&mcp, &original).unwrap();
+    assert_eq!(check(true).unwrap().updates, [SKILL]);
+    assert_eq!(fs::read_to_string(&skill).unwrap(), current);
+    assert!(check(true).unwrap().updates.is_empty());
+
+    fs::write(&skill, &previous).unwrap();
+    workspaces.check_router(&cwd, "codex", Some("native-1")).unwrap();
+    assert_eq!(fs::read_to_string(&skill).unwrap(), current);
+    assert_eq!(fs::read(&mcp).unwrap(), original);
+    assert_eq!(fs::read(&memory).unwrap(), b"keep");
+}
+
+#[test]
 fn leaves_the_legacy_router_skill_untouched_in_an_invalid_workspace() {
     use super::workspace::{legacy_skill, SKILL};
 

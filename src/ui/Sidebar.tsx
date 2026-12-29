@@ -77,13 +77,16 @@ import { formatWorkspacePath } from "./WorkspacePicker";
 import { useRouter } from "../router/ledger";
 import { SidebarQuota } from "./SidebarQuota";
 import {
+  canStartInlineRename,
   collectProjectGroupEntries,
   collectVisibleSidebar,
   computeMenuPosition,
   disambiguateProjectParents,
   planProjectArchive,
+  resolveInlineRenameCommit,
   summarizeGroupStatus,
   type GroupStatusSummary,
+  type InlineRenamePointerDown,
   type MenuAnchorRect,
 } from "./sidebar-entries";
 import { msg, useUiLanguage } from "../locale";
@@ -256,12 +259,13 @@ function GroupStatusBadge({ summary }: { summary: GroupStatusSummary }) {
   );
 }
 
-interface SessionRowProps {
+export interface SessionRowProps {
   entry: Entry;
   title?: string;
   projectSubtitle?: string;
   tooltip?: string;
   active: boolean;
+  canClickRename?: boolean;
   editing: boolean;
   editingValue: string;
   menuOpen: boolean;
@@ -269,6 +273,7 @@ interface SessionRowProps {
   now: number;
   outerRef: (el: HTMLElement | null) => void;
   onSelect: () => void;
+  onStartRename?: () => void;
   onToggleArchive: () => void;
   onDismissError?: () => void;
   onRequestDelete?: () => void;
@@ -279,12 +284,13 @@ interface SessionRowProps {
   onPointerDragStart: (event: ReactMouseEvent<HTMLDivElement>, rowEl: HTMLDivElement) => void;
 }
 
-function SessionRow({
+export function SessionRow({
   entry,
   title,
   projectSubtitle,
   tooltip,
   active,
+  canClickRename,
   editing,
   editingValue,
   menuOpen,
@@ -292,6 +298,7 @@ function SessionRow({
   now,
   outerRef,
   onSelect,
+  onStartRename,
   onToggleArchive,
   onDismissError,
   onRequestDelete,
@@ -301,28 +308,127 @@ function SessionRow({
   onCancelRename,
   onPointerDragStart,
 }: SessionRowProps) {
+  const rowRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const cancelledRef = useRef(false);
+  const settledRef = useRef(false);
+  const titleDownRef = useRef<InlineRenamePointerDown | null>(null);
+  const renameable = Boolean((canClickRename ?? active) && active && onStartRename && !editing);
 
   useEffect(() => {
+    titleDownRef.current = null;
     if (editing) {
-      cancelledRef.current = false;
+      settledRef.current = false;
       inputRef.current?.focus();
       inputRef.current?.select();
     }
-  }, [editing]);
+  }, [editing, active]);
 
   const displayTitle = title ?? entry.title;
+
+  const commitInlineRename = (refocusRow = false) => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    onCommitRename();
+    if (refocusRow) rowRef.current?.focus({ preventScroll: true });
+  };
+
+  const cancelInlineRename = (refocusRow = false) => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    onCancelRename();
+    if (refocusRow) rowRef.current?.focus({ preventScroll: true });
+  };
+
+  const titleNode = editing ? (
+    <input
+      autoCorrect="off"
+      autoCapitalize="off"
+      spellCheck={false}
+      ref={inputRef}
+      aria-label={msg("重命名会话")}
+      value={editingValue}
+      onChange={(event) => onEditChange(event.target.value)}
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onBlur={() => commitInlineRename(false)}
+      onKeyDown={(event) => {
+        if (isImeComposing(event)) return;
+        event.stopPropagation();
+        if (event.key === "Enter") {
+          event.preventDefault();
+          commitInlineRename(true);
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          cancelInlineRename(true);
+        }
+      }}
+      className="sidebar-label sidebar-title-input"
+    />
+  ) : (
+    <span
+      data-session-title=""
+      data-renameable={renameable ? "true" : undefined}
+      onMouseDown={(event) => {
+        titleDownRef.current = {
+          x: event.clientX,
+          y: event.clientY,
+          canRename: renameable,
+          menuOpen,
+          button: event.button,
+          modified: event.metaKey || event.ctrlKey || event.altKey || event.shiftKey,
+        };
+      }}
+      onClick={(event) => {
+        const pointerDown = titleDownRef.current;
+        titleDownRef.current = null;
+        const dragging =
+          typeof document !== "undefined" && document.body?.dataset?.helmDragging === "true";
+        const selection = typeof window !== "undefined" ? window.getSelection?.() : null;
+        const hasSelection = Boolean(
+          selection &&
+          selection.toString() &&
+          (event.currentTarget.contains(selection.anchorNode) ||
+            event.currentTarget.contains(selection.focusNode)),
+        );
+        if (
+          canStartInlineRename({
+            canRename: renameable,
+            editing,
+            menuOpen,
+            dragging,
+            button: event.button,
+            detail: event.detail,
+            metaKey: event.metaKey,
+            ctrlKey: event.ctrlKey,
+            altKey: event.altKey,
+            shiftKey: event.shiftKey,
+            clientX: event.clientX,
+            clientY: event.clientY,
+            hasSelection,
+            pointerDown,
+          })
+        ) {
+          event.stopPropagation();
+          onStartRename?.();
+        }
+      }}
+      className="sidebar-label sidebar-title-text block max-w-full min-w-0 truncate"
+    >
+      {displayTitle}
+    </span>
+  );
 
   return (
     <div ref={outerRef} className="w-full">
       <div
+        ref={rowRef}
         role="button"
         tabIndex={0}
         title={editing ? undefined : (tooltip ?? displayTitle)}
         aria-current={active ? "page" : undefined}
         data-session-key={entry.key}
         data-active={active ? "true" : undefined}
+        data-editing={editing ? "true" : undefined}
         data-menu-open={menuOpen ? "true" : undefined}
         onMouseDown={(event) => {
           if (!reorderEnabled || editing || event.button !== 0) return;
@@ -345,7 +451,9 @@ function SessionRow({
             onSelect();
           }
         }}
-        className={`sidebar-row relative flex min-h-[30px] w-full cursor-pointer items-center gap-1.5 rounded-[8px] px-1.5 py-1.5 text-left outline-none transition-colors focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue/60 ${
+        className={`sidebar-row relative flex min-h-[30px] w-full items-center gap-1.5 rounded-[8px] px-1.5 py-1.5 text-left outline-none transition-colors focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue/60 ${
+          editing ? "cursor-default" : "cursor-pointer"
+        } ${
           reorderEnabled && !editing ? "select-none" : ""
         } ${
           active
@@ -359,45 +467,17 @@ function SessionRow({
         <HarnessIcon id={entry.harness} size={14} />
       </span>
 
-      {editing ? (
-        <input
-          autoCorrect="off"
-          autoCapitalize="off"
-          spellCheck={false}
-          ref={inputRef}
-          value={editingValue}
-          onChange={(event) => onEditChange(event.target.value)}
-          onClick={(event) => event.stopPropagation()}
-          onBlur={() => {
-            if (!cancelledRef.current) onCommitRename();
-          }}
-          onKeyDown={(event) => {
-            if (isImeComposing(event)) return;
-            event.stopPropagation();
-            if (event.key === "Enter") {
-              event.preventDefault();
-              onCommitRename();
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              cancelledRef.current = true;
-              onCancelRename();
-            }
-          }}
-          className="min-w-0 flex-1 rounded-md border border-line-strong bg-canvas px-1.5 py-0.5 text-ui text-ink-strong outline-none"
-        />
+      {projectSubtitle ? (
+        <span className="flex min-w-0 flex-1 flex-col items-start">
+          <span className="flex w-full min-w-0 items-center">{titleNode}</span>
+          <span className="sidebar-time max-w-full min-w-0 truncate text-subtle">{projectSubtitle}</span>
+        </span>
       ) : (
-        <>
-          {projectSubtitle ? (
-            <span className="flex min-w-0 flex-1 flex-col">
-              <span className="sidebar-label min-w-0 truncate">{displayTitle}</span>
-              <span className="sidebar-time min-w-0 truncate text-subtle">{projectSubtitle}</span>
-            </span>
-          ) : (
-            <span className="sidebar-label min-w-0 flex-1 truncate">
-              {displayTitle}
-            </span>
-          )}
+        <span className="flex min-w-0 flex-1 items-center">{titleNode}</span>
+      )}
 
+      {!editing && (
+        <>
           <div className="sidebar-row-meta flex shrink-0 items-center gap-1">
             {entry.pinned && <IconPin size={11} className="shrink-0 text-muted/80" />}
             <SidebarStatus entry={entry}>
@@ -597,6 +677,14 @@ export function Sidebar() {
   const welcomeTab = useApp(state => state.welcomeTab);
   const welcome = !tasksOpen && !currentTab;
   const activeTabId = tasksOpen ? null : currentTab;
+  const mainChatHidden = useApp((state) =>
+    Boolean(
+      state.activeTabId &&
+      state.rightPanels[state.activeTabId]?.open &&
+      state.rightPanels[state.activeTabId]?.fullscreen &&
+      !state.rightPanels[state.activeTabId]?.fullscreenMainActive,
+    ),
+  );
   const forkingTabs = useApp((state) => state.forkingTabs);
   const plugins = useApp(state => state.plugins);
   const problems = plugins.filter(pluginProblem);
@@ -1478,6 +1566,7 @@ export function Sidebar() {
               projectSubtitle={subtitle}
               tooltip={tooltip}
               active={active}
+              canClickRename={active && !mainChatHidden}
               editing={editing}
               editingValue={editing ? renamingTitle : ""}
               menuOpen={rowMenu?.entry.key === entry.key}
@@ -1488,6 +1577,11 @@ export function Sidebar() {
                 else sessionRowElsRef.current.delete(entry.key);
               }}
               onSelect={() => handleSelectEntry(entry, scopeKey)}
+              onStartRename={() => {
+                setRowMenu(null);
+                setRenamingKey(entry.key);
+                setRenamingTitle(displayTitle);
+              }}
               onToggleArchive={() => toggleArchive(entry.key)}
               onDismissError={
                 entry.status === "error" && !entry.archived && entry.tabId
@@ -1502,7 +1596,12 @@ export function Sidebar() {
               onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, siblings, entries, rect, alignLeft)}
               onEditChange={setRenamingTitle}
               onCommitRename={() => {
-                renameSession(entry.key, renamingTitle);
+                const { shouldCommit, nextTitle } = resolveInlineRenameCommit(
+                  renamingTitle,
+                  displayTitle,
+                  workspace.sessionAliases[entry.key] !== undefined,
+                );
+                if (shouldCommit) renameSession(entry.key, nextTitle);
                 setRenamingKey(null);
               }}
               onCancelRename={() => setRenamingKey(null)}

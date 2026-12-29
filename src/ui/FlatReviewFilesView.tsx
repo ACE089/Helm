@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
 
@@ -15,7 +15,12 @@ import type {
   TreeFileDiff,
   WorkspaceGitSnapshot,
 } from "../bridge/types";
-import { computeDiffContextGap, type DiffContextGap } from "../git/diff-context";
+import {
+  computeDiffContextGap,
+  extractDiffChangeBlocks,
+  type DiffChangeBlock,
+  type DiffContextGap,
+} from "../git/diff-context";
 import { formatDisplayPath } from "../git/path-format";
 import { computeHunkWordDiffs } from "../git/word-diff";
 import { msg, useUiLanguage } from "../locale";
@@ -48,7 +53,7 @@ import { normalizeToLf } from "./code-editor-engine";
 import { CodeHighlightLayer } from "./CodeHighlightLayer";
 import { DiffContextBlock, useDiffContextExpansion, type GapExpansionState } from "./DiffContextBlock";
 import { DiffCommentProvider } from "./DiffComments";
-import { UnifiedDiffRows } from "./DiffRows";
+import { UnifiedDiffRows, type DiffBlockRevertProps } from "./DiffRows";
 import { FilePicker } from "./FilePicker";
 import { FileTypeBadge } from "./FileTypeBadge";
 import {
@@ -62,7 +67,7 @@ import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
 import { highlightContainerClass, highlightDiffHunkLines, resolveHighlightLanguage } from "./syntax-highlight";
 import { useCodeNavigation } from "./use-code-navigation";
 import { useDiffSymbolHighlights } from "./use-diff-symbol-highlights";
-import { reviewReadProgressKey } from "./GitDiffViewer";
+import { revertWorkspaceDiffBlock, reviewReadProgressKey } from "./GitDiffViewer";
 
 const EMPTY_TURNS: TurnRecord[] = [];
 
@@ -248,6 +253,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   gapState,
   onExpand,
   onCollapse,
+  blockRevert,
 }: {
   hunk: GitDiffHunk;
   prevHunk: GitDiffHunk | null;
@@ -261,6 +267,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   gapState: GapExpansionState;
   onExpand: (gap: DiffContextGap) => void;
   onCollapse: (gapKey: string) => void;
+  blockRevert?: DiffBlockRevertProps | null;
 }) {
   useUiLanguage();
   const hlClassName = useMemo(
@@ -305,6 +312,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
           gutterMode="single"
           hlClassName={hlClassName}
           onJumpToLine={onJumpToLine}
+          blockRevert={blockRevert}
         />
       </div>
     </div>
@@ -317,6 +325,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   entry,
   scrollRootRef,
   onJumpToLine,
+  onAfterMutate,
   sessionKey,
   readOnlySnapshot = false,
   onJumpToTurn,
@@ -326,11 +335,14 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   tabId?: string;
   scrollRootRef: RefObject<HTMLDivElement | null>;
   onJumpToLine: (line?: number) => void;
+  onAfterMutate?: () => void;
   sessionKey?: string;
   readOnlySnapshot?: boolean;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }) {
   useUiLanguage();
+  const { showToast } = useApp.getState();
+  const [revertingBlockKey, setRevertingBlockKey] = useState<string | null>(null);
   const hasBothStages = !readOnlySnapshot && Boolean(entry.stagedFile && entry.unstagedFile);
   const [stageView, setStageView] = useState<"unstaged" | "staged">(
     entry.file.staged ? "staged" : "unstaged",
@@ -663,12 +675,59 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     );
   }
 
+  const canRevertBlocks = Boolean(
+    !readOnlySnapshot &&
+      !entry.loadDiff &&
+      !activeFile.staged &&
+      activeFile.status !== "untracked" &&
+      activeFile.status !== "deleted" &&
+      activeFile.status !== "conflicted" &&
+      !entry.repo.mergeHead &&
+      !diff?.isBinary &&
+      onAfterMutate &&
+      bridge?.writeWorkspaceFile,
+  );
+
+  const handleFlatRevertBlock = useCallback(
+    async (hunkIdx: number, block: DiffChangeBlock) => {
+      if (!canRevertBlocks || revertingBlockKey !== null || block.marker.truncated) return;
+      const hunk = diff?.hunks[hunkIdx];
+      if (!hunk) return;
+      setRevertingBlockKey(block.key);
+      try {
+        const res = await revertWorkspaceDiffBlock({ cwd, wsSourcePath, hunk, block });
+        if (!res.ok) {
+          showToast(res.reason, "warn");
+          if (res.conflict) onAfterMutate?.();
+          return;
+        }
+        showToast(msg("已还原此改动块"), "info");
+        onAfterMutate?.();
+      } catch (err) {
+        const errorText = err instanceof Error ? err.message : String(err);
+        showToast(msg("还原失败：{error}", { error: errorText }), "error");
+      } finally {
+        setRevertingBlockKey(null);
+      }
+    },
+    [canRevertBlocks, cwd, diff?.hunks, onAfterMutate, revertingBlockKey, showToast, wsSourcePath],
+  );
+
+  const hunkBlocksList = useMemo(() => {
+    if (!diff || diff.hunks.length === 0) return [];
+    const lastIdx = diff.hunks.length - 1;
+    return diff.hunks.map((hunk, idx) =>
+      extractDiffChangeBlocks(hunk, idx, Boolean(diff.isTruncated && idx === lastIdx)),
+    );
+  }, [diff]);
+
   return (
     <DiffCommentProvider key={`${cwd}:${entry.repo.relPath}:${activeFile.path}:${activeFile.staged}:${entry.loadDiffKey ?? ""}`}
       cwd={cwd} tabId={tabId} repoRelPath={entry.repo.relPath} filePath={activeFile.path} oldPath={diff.oldPath ?? activeFile.oldPath}
       snapshot={readOnlySnapshot} staged={activeFile.staged}>
     <div
       ref={bodyRef}
+      style={{ "--diff-sticky-top": "38px" } as CSSProperties}
       onMouseMove={codeNav.handleCodeMouseMove}
       onMouseDown={(e) => {
         codeNav.handleCodeMouseDown(e);
@@ -699,6 +758,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
         const fp = hunkFingerprints[idx] ?? `flat-hunk-${idx}`;
         const prevHunk = idx > 0 ? diff.hunks[idx - 1] : null;
         const gap = computeDiffContextGap(hunk, prevHunk, idx);
+        const blocks = hunkBlocksList[idx] ?? [];
         const hunkRead =
           fileReadStatus !== "read" &&
           isHunkRead(readEntry, fp, {
@@ -725,6 +785,15 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
             gapState={diffContext.getGapState(gap?.key ?? "")}
             onExpand={diffContext.expandGap}
             onCollapse={diffContext.collapseGap}
+            blockRevert={
+              canRevertBlocks && blocks.length > 0
+                ? {
+                    blocks,
+                    revertingKey: revertingBlockKey,
+                    onRevertBlock: (block) => void handleFlatRevertBlock(idx, block),
+                  }
+                : null
+            }
           />
         );
       })}
@@ -1155,7 +1224,7 @@ export function FlatReviewFilesView({
                   }}
                   className={`shrink-0 ${
                     isOpen
-                      ? "helm-card my-1.5 overflow-hidden"
+                      ? "helm-card my-1.5 overflow-clip"
                       : "rounded-lg transition-colors"
                   } ${isHighlighted ? "ring-1 ring-inset ring-blue/40 bg-blue-soft/20" : ""}`}
                 >
@@ -1285,6 +1354,7 @@ export function FlatReviewFilesView({
                       entry={entry}
                       scrollRootRef={scrollRootRef}
                       onJumpToLine={(line) => onJumpToFile(wsPath, line)}
+                      onAfterMutate={onRefresh}
                       sessionKey={sessionKey}
                       readOnlySnapshot={readOnlySnapshot}
                       onJumpToTurn={handleTurnJump}

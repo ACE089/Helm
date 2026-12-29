@@ -2,6 +2,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { GitDiffHunk, RepoSummary } from "../bridge/types";
+import { extractDiffChangeBlocks } from "../git/diff-context";
+import { buildSplitDiffRows } from "../git/split-diff";
 import { computeDiffFingerprint, computeHunkFingerprints } from "../review/hunk-ops";
 import { DiffContextBlock } from "./DiffContextBlock";
 import { SplitDiffView, UnifiedDiffRows } from "./DiffRows";
@@ -78,7 +80,7 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
     expect(buttonCloses).toBe(2);
   });
 
-  it("renders expanded syntax-highlighted unchanged lines in both unified and split modes", () => {
+  it("renders expanded unchanged lines cleanly inline with a sticky left-gutter collapse button instead of a heavy banner", () => {
     const unifiedHtml = renderToStaticMarkup(
       createElement(DiffContextBlock, {
         hunk: HUNK_2,
@@ -102,8 +104,14 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
       }),
     );
 
+    expect(unifiedHtml).not.toContain("已展开 1 行未改动代码");
+    expect(unifiedHtml).not.toContain("diff-separator");
+    expect(unifiedHtml).not.toContain("还原此块");
+    expect(unifiedHtml).toContain("diff-context-expanded-group");
+    expect(unifiedHtml).toContain("diff-context-collapse-rail");
+    expect(unifiedHtml).toContain("diff-context-collapse-btn");
     expect(unifiedHtml).toContain('aria-expanded="true"');
-    expect(unifiedHtml).toContain("已展开 1 行未改动代码");
+    expect(unifiedHtml).toContain('aria-label="收起 1 行未改动代码"');
     expect(unifiedHtml).toContain("unchanged");
     expect(unifiedHtml).toContain("hljs-keyword");
     expect(unifiedHtml).toContain("122");
@@ -131,14 +139,18 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
       }),
     );
 
+    expect(splitHtml).not.toContain("已展开 1 行未改动代码");
+    expect(splitHtml).not.toContain("diff-separator");
+    expect(splitHtml).toContain("diff-context-collapse-rail");
+    expect(splitHtml).toContain('aria-label="收起 1 行未改动代码"');
     expect(splitHtml).toContain("grid-cols-2");
     expect(splitHtml).toContain("whitespace-pre-wrap");
     expect(splitHtml).toContain("unchanged");
   });
 
-  it("shows partial remaining controls for large gaps and degrades gracefully when unavailable", () => {
+  it("shows partial remaining controls alongside the sticky gutter collapse button and degrades gracefully when unavailable", () => {
     const bigHeader = { ...HUNK_1, oldStart: 301, newStart: 301 };
-    const partialHtml = renderToStaticMarkup(
+    const partialUpHtml = renderToStaticMarkup(
       createElement(DiffContextBlock, {
         hunk: bigHeader,
         prevHunk: null,
@@ -158,8 +170,36 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
       }),
     );
 
-    expect(partialHtml).toContain("还有 100 行未改动代码，向上展开");
-    expect(partialHtml).toContain("收起");
+    expect(partialUpHtml).toContain("还有 100 行未改动代码，向上展开");
+    expect(partialUpHtml).toContain('aria-label="收起 200 行未改动代码"');
+    expect(partialUpHtml).not.toContain("已展开 200 行未改动代码");
+    expect(partialUpHtml).not.toContain("还原此块");
+
+    const bigMidNext = { ...HUNK_2, oldStart: 422, newStart: 422 };
+    const partialDownHtml = renderToStaticMarkup(
+      createElement(DiffContextBlock, {
+        hunk: bigMidNext,
+        prevHunk: HUNK_1,
+        hunkIdx: 1,
+        filePath: "src/Example.ts",
+        sectionLabel: "same decl",
+        attributions: [],
+        canExpand: true,
+        gapState: {
+          expanded: true,
+          lines: Array.from({ length: 200 }, (_, i) => `const mid${i} = ${i};`),
+          loading: false,
+          error: null,
+        },
+        onExpand: () => {},
+        onCollapse: () => {},
+      }),
+    );
+
+    expect(partialDownHtml).toContain("还有 100 行未改动代码，继续展开");
+    expect(partialDownHtml).toContain('aria-label="收起 200 行未改动代码"');
+    expect(partialDownHtml).not.toContain("已展开 200 行未改动代码");
+    expect(partialDownHtml).toContain("diff-context-collapse-rail");
 
     const unavailableHtml = renderToStaticMarkup(
       createElement(DiffContextBlock, {
@@ -288,5 +328,101 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
     );
     expect(ctxSplit).toContain("data-diff-context-lines");
     expect(ctxSplit).not.toContain("data-diff-code-line");
+  });
+
+  it("renders per-change-block revert controls directly on each green/red block in unified and split views (wrapped and unwrapped)", () => {
+    const multiHunk: GitDiffHunk = {
+      header: "@@ -1,5 +1,6 @@",
+      sectionHeading: "",
+      oldStart: 1,
+      oldCount: 5,
+      newStart: 1,
+      newCount: 6,
+      lines: [
+        { type: "del", oldLine: 1, newLine: null, text: "const removed = 0;" },
+        { type: "context", oldLine: 2, newLine: 1, text: "const keepA = 1;" },
+        { type: "del", oldLine: 3, newLine: null, text: "const oldVal = 2;" },
+        { type: "add", oldLine: null, newLine: 2, text: "const newVal = 20;" },
+        { type: "add", oldLine: null, newLine: 3, text: "const extraVal = 30;" },
+        { type: "context", oldLine: 4, newLine: 4, text: "const keepB = 4;" },
+        { type: "add", oldLine: null, newLine: 5, text: "const added = 5;" },
+        { type: "context", oldLine: 5, newLine: 6, text: "const keepC = 6;" },
+      ],
+    };
+    const blocks = extractDiffChangeBlocks(multiHunk, 0);
+    const splitRows = buildSplitDiffRows(multiHunk);
+    const blockRevert = { blocks, onRevertBlock: () => {} };
+
+    for (const wrap of [false, true]) {
+      const unifiedHtml = renderToStaticMarkup(
+        createElement(UnifiedDiffRows, {
+          lines: multiHunk.lines,
+          highlighted: null,
+          wrap,
+          navHunkIdx: 0,
+          blockRevert,
+        }),
+      );
+      expect(unifiedHtml).toContain('data-diff-block-revert="0:0"');
+      expect(unifiedHtml).toContain('data-diff-block-revert="0:1"');
+      expect(unifiedHtml).toContain('data-diff-block-revert="0:2"');
+      expect(unifiedHtml).toContain('aria-label="还原此删除块（−1 行）"');
+      expect(unifiedHtml).toContain('aria-label="还原此修改块（−1 / +2 行）"');
+      expect(unifiedHtml).toContain('aria-label="还原此新增块（+1 行）"');
+      expect(unifiedHtml).toContain('data-diff-change-block="0:1"');
+
+      const splitHtml = renderToStaticMarkup(
+        createElement(SplitDiffView, {
+          rows: splitRows,
+          highlighted: null,
+          wrap,
+          navHunkIdx: 0,
+          blockRevert,
+        }),
+      );
+      expect(splitHtml).toContain('data-diff-block-revert="0:0"');
+      expect(splitHtml).toContain('data-diff-block-revert="0:1"');
+      expect(splitHtml).toContain('data-diff-block-revert="0:2"');
+      expect(splitHtml).toContain('data-change-kind="delete"');
+      expect(splitHtml).toContain('data-change-kind="modify"');
+      expect(splitHtml).toContain('data-change-kind="add"');
+      if (wrap) {
+        expect(splitHtml).toContain("diff-block-rail inset-y-0 left-0");
+        expect(splitHtml).toContain("diff-block-rail inset-y-0 left-1/2");
+      }
+    }
+
+    // Truncated trailing block omits its revert button while earlier complete blocks stay revertible.
+    const truncatedHunk: GitDiffHunk = {
+      ...multiHunk,
+      lines: multiHunk.lines.slice(0, 7),
+      oldCount: 4,
+      newCount: 5,
+    };
+    const truncatedBlocks = extractDiffChangeBlocks(truncatedHunk, 0, true);
+    const truncatedHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffRows, {
+        lines: truncatedHunk.lines,
+        highlighted: null,
+        wrap: false,
+        navHunkIdx: 0,
+        blockRevert: { blocks: truncatedBlocks, onRevertBlock: () => {} },
+      }),
+    );
+    expect(truncatedHtml).toContain('data-diff-block-revert="0:0"');
+    expect(truncatedHtml).toContain('data-diff-block-revert="0:1"');
+    expect(truncatedHtml).not.toContain('data-diff-block-revert="0:2"');
+
+    // Read-only / staged views pass null blockRevert and render zero revert buttons.
+    const readonlyHtml = renderToStaticMarkup(
+      createElement(UnifiedDiffRows, {
+        lines: multiHunk.lines,
+        highlighted: null,
+        wrap: false,
+        navHunkIdx: 0,
+        blockRevert: null,
+      }),
+    );
+    expect(readonlyHtml).not.toContain("data-diff-block-revert");
   });
 });

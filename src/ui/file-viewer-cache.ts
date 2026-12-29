@@ -306,3 +306,140 @@ export class FileViewerCache {
 }
 
 export const fileViewerCache = new FileViewerCache();
+
+export interface PreparedFileText {
+  normalizedText: string;
+  eol: "\r\n" | "\n";
+  editableLines: string[];
+}
+
+const preparedTextCache = new WeakMap<WorkspaceFileContent, PreparedFileText>();
+const paddedHighlightCache = new WeakMap<readonly string[], string[]>();
+
+/**
+ * Derive and cache LF-normalized text, line ending, and editable split lines per WorkspaceFileContent
+ * instance so switching back to an editable file reuses the exact same `lines` array reference
+ * (preserving `importIndexCache` hits and avoiding `split("\n")` allocations on switch).
+ */
+export function prepareCachedFileText(
+  content: WorkspaceFileContent,
+  cachedDisplayLines?: readonly string[],
+): PreparedFileText {
+  const existing = preparedTextCache.get(content);
+  if (existing) return existing;
+  const raw = content.content ?? "";
+  const crlf = raw.indexOf("\r\n");
+  const lf = raw.indexOf("\n");
+  const eol: "\r\n" | "\n" = crlf >= 0 && lf === crlf + 1 ? "\r\n" : "\n";
+  const normalizedText = raw.includes("\r") ? raw.replace(/\r\n?/g, "\n") : raw;
+  let editableLines: string[];
+  if (normalizedText.length === 0) {
+    editableLines = [""];
+  } else if (cachedDisplayLines && cachedDisplayLines.length > 0) {
+    editableLines = normalizedText.endsWith("\n")
+      ? [...cachedDisplayLines, ""]
+      : (cachedDisplayLines as string[]);
+  } else {
+    editableLines = normalizedText.split("\n");
+  }
+  const prepared: PreparedFileText = { normalizedText, eol, editableLines };
+  preparedTextCache.set(content, prepared);
+  return prepared;
+}
+
+/**
+ * Reuse cached complete syntax-highlighted lines even when switching between read-only/preview
+ * (trailing newline trimmed -> N lines) and editable mode (trailing empty line -> N+1 lines).
+ */
+export function resolveCachedHighlightedLines(
+  cached: CachedFileEntry | undefined,
+  codeLines: readonly string[],
+): string[] | null {
+  if (!cached?.highlightedComplete || !cached.highlightedLines) return null;
+  const hl = cached.highlightedLines;
+  if (hl.length === codeLines.length) return hl;
+  if (hl.length + 1 === codeLines.length && codeLines[codeLines.length - 1] === "") {
+    let padded = paddedHighlightCache.get(hl);
+    if (!padded) {
+      padded = [...hl, ""];
+      paddedHighlightCache.set(hl, padded);
+    }
+    return padded;
+  }
+  if (hl.length === codeLines.length + 1 && hl[hl.length - 1] === "") {
+    return hl.slice(0, codeLines.length);
+  }
+  return null;
+}
+
+export interface FileViewCaret {
+  start: number;
+  end: number;
+  backward?: boolean;
+}
+
+export interface FileViewState {
+  scrollTop: number;
+  scrollLeft: number;
+  caret: FileViewCaret | null;
+}
+
+const DEFAULT_MAX_VIEW_STATES = 64;
+
+/** Bounded LRU store preserving per-file horizontal/vertical scroll and caret position across tab switches. */
+export class FileViewStateStore {
+  private readonly maxEntries: number;
+  private readonly states = new Map<string, FileViewState>();
+
+  constructor(maxEntries = DEFAULT_MAX_VIEW_STATES) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+
+  peek(key: string): FileViewState | undefined {
+    return this.states.get(key);
+  }
+
+  get(key: string): FileViewState | undefined {
+    const existing = this.states.get(key);
+    if (!existing) return undefined;
+    this.states.delete(key);
+    this.states.set(key, existing);
+    return existing;
+  }
+
+  set(key: string, patch: Partial<FileViewState>): void {
+    const prev = this.states.get(key);
+    const next: FileViewState = {
+      scrollTop: patch.scrollTop !== undefined ? Math.max(0, patch.scrollTop) : (prev?.scrollTop ?? 0),
+      scrollLeft: patch.scrollLeft !== undefined ? Math.max(0, patch.scrollLeft) : (prev?.scrollLeft ?? 0),
+      caret: patch.caret !== undefined ? patch.caret : (prev?.caret ?? null),
+    };
+    this.states.delete(key);
+    this.states.set(key, next);
+    while (this.states.size > this.maxEntries) {
+      const oldest = this.states.keys().next().value;
+      if (oldest === undefined) break;
+      this.states.delete(oldest);
+    }
+  }
+
+  delete(key: string): void {
+    this.states.delete(key);
+  }
+
+  clearMatching(predicate: (key: string) => boolean): void {
+    for (const key of Array.from(this.states.keys())) {
+      if (predicate(key)) this.states.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.states.clear();
+  }
+
+  size(): number {
+    return this.states.size;
+  }
+}
+
+export const fileViewStateStore = new FileViewStateStore();

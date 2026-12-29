@@ -1,13 +1,15 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { RepoFileChange, RepoSummary, WorkspaceGitSnapshot } from "../bridge/types";
+import type { Bridge, GitDiffHunk, RepoFileChange, RepoSummary, WorkspaceGitSnapshot } from "../bridge/types";
+import { extractDiffChangeBlocks } from "../git/diff-context";
 import { getFileReadStatus, summarizeReadProgress, useReviewStore } from "../review/store";
 import { FlatReviewFilesView } from "./FlatReviewFilesView";
 import {
   GitDiffViewer,
   InlineGitDiffPreview,
   resolveGitDiffDisplayDirMeta,
+  revertWorkspaceDiffBlock,
   reviewReadProgressKey,
   shouldConsumeDiscardEscape,
 } from "./GitDiffViewer";
@@ -349,5 +351,128 @@ describe("Git review UX regressions", () => {
     expect(html).toContain("README.md");
     expect(html).toContain("repo-a");
     expect(html).not.toContain('title="repo-a/README.md" class="hidden min-w-0 flex-1');
+  });
+
+  it("reverts a single change block cleanly across single-repo and multi-repo workspaces, preserving CRLF and rejecting conflicts", async () => {
+    const hunk: GitDiffHunk = {
+      header: "@@ -1,4 +1,5 @@",
+      sectionHeading: "",
+      oldStart: 1,
+      oldCount: 4,
+      newStart: 1,
+      newCount: 5,
+      lines: [
+        { type: "context", oldLine: 1, newLine: 1, text: "line 1" },
+        { type: "del", oldLine: 2, newLine: null, text: "old line 2" },
+        { type: "add", oldLine: null, newLine: 2, text: "new line 2" },
+        { type: "context", oldLine: 3, newLine: 3, text: "line 3" },
+        { type: "add", oldLine: null, newLine: 4, text: "added line 4" },
+        { type: "context", oldLine: 4, newLine: 5, text: "line 5" },
+      ],
+    };
+    const blocks = extractDiffChangeBlocks(hunk, 0);
+    expect(blocks).toHaveLength(2);
+
+    const diskContentByPath = new Map<string, { content: string; stamp: string }>([
+      [
+        "src/index.ts",
+        {
+          content: "line 1\nnew line 2\nline 3\nadded line 4\nline 5\n",
+          stamp: "stamp-single-v1",
+        },
+      ],
+      [
+        "repo-a/src/index.ts",
+        {
+          content: "line 1\r\nnew line 2\r\nline 3\r\nadded line 4\r\nline 5\r\n",
+          stamp: "stamp-multi-v1",
+        },
+      ],
+    ]);
+
+    const written: Array<{ path: string; content: string; expectedStamp: string | null | undefined }> = [];
+    const io: Pick<Bridge, "readWorkspaceFile" | "writeWorkspaceFile"> = {
+      readWorkspaceFile: async (_cwd, relPath) => {
+        const entry = diskContentByPath.get(relPath);
+        if (!entry) throw new Error(`missing ${relPath}`);
+        return {
+          path: relPath,
+          name: "index.ts",
+          size: entry.content.length,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: entry.content,
+          mediaType: null,
+          imageData: null,
+          language: "typescript",
+          stamp: entry.stamp,
+        };
+      },
+      writeWorkspaceFile: async (_cwd, relPath, content, expectedStamp) => {
+        if (expectedStamp === "stamp-conflict") {
+          throw { code: "file_conflict", message: "conflict" };
+        }
+        written.push({ path: relPath, content, expectedStamp });
+        return { path: relPath, size: content.length, stamp: `${expectedStamp ?? "none"}->v2` };
+      },
+    };
+
+    // Single-repo: revert only the second (added) block, leaving the first (modified) block intact.
+    const singleRes = await revertWorkspaceDiffBlock({
+      cwd: "/path/to/workspace",
+      wsSourcePath: "src/index.ts",
+      hunk,
+      block: blocks[1],
+      io,
+    });
+    expect(singleRes).toEqual({
+      ok: true,
+      text: "line 1\nnew line 2\nline 3\nline 5\n",
+      eol: "\n",
+      stamp: "stamp-single-v1->v2",
+    });
+    expect(written[0]).toEqual({
+      path: "src/index.ts",
+      content: "line 1\nnew line 2\nline 3\nline 5\n",
+      expectedStamp: "stamp-single-v1",
+    });
+
+    // Multi-repo with CRLF: revert only the first (modified) block, preserving CRLF and the second block.
+    const multiRes = await revertWorkspaceDiffBlock({
+      cwd: "/path/to/workspace",
+      wsSourcePath: "repo-a/src/index.ts",
+      hunk,
+      block: blocks[0],
+      io,
+    });
+    expect(multiRes).toEqual({
+      ok: true,
+      text: "line 1\nold line 2\nline 3\nadded line 4\nline 5\n",
+      eol: "\r\n",
+      stamp: "stamp-multi-v1->v2",
+    });
+    expect(written[1]).toEqual({
+      path: "repo-a/src/index.ts",
+      content: "line 1\r\nold line 2\r\nline 3\r\nadded line 4\r\nline 5\r\n",
+      expectedStamp: "stamp-multi-v1",
+    });
+
+    // External conflict returns { ok: false, conflict: true } instead of throwing.
+    diskContentByPath.set("src/index.ts", {
+      content: "line 1\nnew line 2\nline 3\nadded line 4\nline 5\n",
+      stamp: "stamp-conflict",
+    });
+    const conflictRes = await revertWorkspaceDiffBlock({
+      cwd: "/path/to/workspace",
+      wsSourcePath: "src/index.ts",
+      hunk,
+      block: blocks[0],
+      io,
+    });
+    expect(conflictRes.ok).toBe(false);
+    if (!conflictRes.ok) {
+      expect(conflictRes.conflict).toBe(true);
+    }
   });
 });

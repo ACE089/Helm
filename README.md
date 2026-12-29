@@ -91,6 +91,8 @@ Helm 按本机时间在指定项目中新建会话，直接发送给你确认的
 - **本地记忆，越用越顺手**：开启记忆后，Router 会把你明确表达的偏好、别名和项目事实沉淀为独立的明文 Markdown（`USER.md`、`MEMORY.md` 和 `projects/*.md`），后续在相关话题中按需带入上下文，也会按需检索过往 Router 历史，越用越贴合你的习惯和项目背景。可以在设置中随时开关、查看和直接编辑；关闭记忆不会删除已有文件，写入前还会拦截常见凭据格式。
 - **Skills 与 MCP 不侵入 Worker**：调度所需的 Skill（`.agents/skills/helm-router/SKILL.md`）、专属代理定义与策略文件全部放在你指定的独立 Router 目录中，并禁止与业务项目路径重叠。调度 MCP 通过 Helm 的本机临时 Unix socket（校验当前用户与进程祖先链）运行，只对活跃的 Router 会话开放。普通会话和被派发的 Worker 目录不需要安装任何调度脚本或 MCP 配置。
 
+Helm 在使用 Router 前自动升级可识别的旧版配置。打开「设置 → 技能 → Helm Router」可以查看待更新的技能、MCP、钩子和代理文件，点击「更新」即可提前升级。遇到缺失或自行修改的配置时，Helm 会提示文件路径并停止更新。升级保留会话和记忆。
+
 > Router 主会话支持 **Claude Code、Codex 和 Antigravity（≥ 1.5.22）**。即时派发和定时消息可以使用 Helm 中可用的内置智能体及已启用的运行环境插件。检索未加载的原生历史正文目前覆盖 Claude Code 和已关联历史的 Codex。派发后不会主动唤醒 Router 汇报，需要点「帮我总结」或再问一句进展。近期标题整理每次最多处理 8 个会话，仅保存为 Helm 本地别名，不改写 CLI 原生标题。
 
 ![全局任务按运行中和待查看分组，右侧 Router 汇总两个项目的进度](docs/screenshots/03-task-center-router.png)

@@ -17,11 +17,14 @@ vi.mock("../bridge", () => ({
 import {
   computeEditorSelectionSnapshot,
   FileViewerPanel,
+  parseGoToLineInput,
+  resolveEffectiveCodeScrollTop,
+  shouldHandleFileViewerShortcut,
   sortWorkspaceEntries,
   uncachedRevealDirs,
 } from "./FilesPane";
 import { EditorHistory } from "./code-editor-engine";
-import { syncEditorHistoryForFile } from "./CodeEditorSurface";
+import { computeVerticalRevealDelta, syncEditorHistoryForFile } from "./CodeEditorSurface";
 import { alignBlameLineMap, buildBlameLineMap } from "./file-blame";
 import { reloadDiskThenClearDraft } from "./file-draft-reload";
 import {
@@ -590,5 +593,247 @@ describe("stable queue identity for editing targets (B10 pure model)", () => {
     expect(resolveQueuedItemIndex(2, ids, 0, "gone-id")).toBe(-1);
     expect(resolveQueuedItemIndex(2, ids, 1)).toBe(1);
     expect(resolveQueuedItemIndex(2, ids, 5)).toBe(-1);
+  });
+});
+
+describe("smooth file switching, frame-0 scroll computation, and Go to Line", () => {
+  it("parses line and line:col Go-to-Line inputs with clamping", () => {
+    expect(parseGoToLineInput("42", 200)).toEqual({ line: 42 });
+    expect(parseGoToLineInput(":42", 200)).toEqual({ line: 42 });
+    expect(parseGoToLineInput("42:10", 200)).toEqual({ line: 42, col: 9 });
+    expect(parseGoToLineInput("42,1", 200)).toEqual({ line: 42, col: 0 });
+    expect(parseGoToLineInput("9999", 200)).toEqual({ line: 200 });
+    expect(parseGoToLineInput("0", 200)).toBeNull();
+    expect(parseGoToLineInput("abc", 200)).toBeNull();
+    expect(parseGoToLineInput("10", 0)).toBeNull();
+  });
+
+  it("computes effective initial scrollTop on frame 0 for history restore, Cmd+Click jump, and fresh file switch", () => {
+    const base = {
+      filePath: "src/b.ts",
+      selectedPath: "src/b.ts",
+      prevRenderedPath: "src/a.ts",
+      codeScrollTop: 6400,
+      wrapLines: false,
+      totalLines: 1000,
+      rowHeight: 22,
+      viewportHeight: 440,
+      pendingHistoryRestore: null,
+      lastHistoryRestoreSeq: 0,
+      highlightLines: null,
+      lastConsumedHighlight: null,
+    };
+
+    // Fresh unseen file switch resets synchronously to 0 instead of reusing previous file's 6400px scrollTop
+    expect(resolveEffectiveCodeScrollTop(base)).toBe(0);
+
+    // Normal switch back to a previously viewed file restores savedScrollTop fallback on frame 0
+    expect(
+      resolveEffectiveCodeScrollTop({
+        ...base,
+        savedScrollTop: 4820,
+      }),
+    ).toBe(4820);
+
+    // Tab switch / history restore takes precedence over savedScrollTop fallback
+    expect(
+      resolveEffectiveCodeScrollTop({
+        ...base,
+        savedScrollTop: 4820,
+        pendingHistoryRestore: { path: "src/b.ts", scrollTop: 3120, seq: 5 },
+      }),
+    ).toBe(3120);
+
+    // Cross-file Cmd+Click line jump takes precedence over savedScrollTop and centers target line 500 on frame 0
+    const jumpTop = resolveEffectiveCodeScrollTop({
+      ...base,
+      savedScrollTop: 4820,
+      highlightLines: { start: 500, end: 500, seq: 9, flash: true },
+    });
+    expect(jumpTop).toBeGreaterThan(10_500);
+    expect(jumpTop).toBeLessThan(11_100);
+
+    // While previous file stays mounted during an uncached IPC transition, keep previous file's scrollTop steady
+    expect(
+      resolveEffectiveCodeScrollTop({
+        ...base,
+        filePath: "src/a.ts",
+        selectedPath: "src/b.ts",
+        prevRenderedPath: "src/a.ts",
+        highlightLines: { start: 500, end: 500, seq: 9, flash: true },
+      }),
+    ).toBe(6400);
+  });
+
+  it("clears the active sticky scroll overlay height when revealing caret rows near the top edge", () => {
+    // With 3 sticky scope rows (60px) + half-row buffer (11px) = 71px top margin,
+    // a caret at y=40px (underneath sticky headers) must scroll upward by -31px.
+    expect(
+      computeVerticalRevealDelta({ y: 40, rowHeight: 22, clientHeight: 400, stickyCount: 3 }),
+    ).toBe(-31);
+    // Row safely below sticky overlay needs no adjustment.
+    expect(
+      computeVerticalRevealDelta({ y: 90, rowHeight: 22, clientHeight: 400, stickyCount: 3 }),
+    ).toBe(0);
+    // With 0 sticky rows, normal 2-row top margin (44px) applies.
+    expect(
+      computeVerticalRevealDelta({ y: 40, rowHeight: 22, clientHeight: 400, stickyCount: 0 }),
+    ).toBe(-4);
+    // Near bottom edge still scrolls down using base bottom margin (44px).
+    expect(
+      computeVerticalRevealDelta({ y: 360, rowHeight: 22, clientHeight: 400, stickyCount: 3 }),
+    ).toBe(26);
+  });
+
+  it("never hijacks shortcuts from outside textareas/inputs or user-remapped global shortcuts", () => {
+    // Chat Composer or Commit Message textarea outside viewer -> blocked for all shortcut kinds
+    for (const kind of ["nav-history", "find-step", "go-to-line"] as const) {
+      expect(
+        shouldHandleFileViewerShortcut({
+          kind,
+          insideViewer: false,
+          inViewerInput: false,
+          outsideEditable: true,
+          findScopeIsFiles: true,
+          matchesGlobalShortcut: false,
+        }),
+      ).toBe(false);
+    }
+
+    // User-remapped global shortcut always takes precedence
+    expect(
+      shouldHandleFileViewerShortcut({
+        kind: "go-to-line",
+        insideViewer: true,
+        inViewerInput: false,
+        outsideEditable: false,
+        findScopeIsFiles: true,
+        matchesGlobalShortcut: true,
+      }),
+    ).toBe(false);
+
+    // Inside viewer Find/Go-to-Line <input>: block nav-history, allow find-step
+    expect(
+      shouldHandleFileViewerShortcut({
+        kind: "nav-history",
+        insideViewer: true,
+        inViewerInput: true,
+        outsideEditable: false,
+        findScopeIsFiles: true,
+        matchesGlobalShortcut: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHandleFileViewerShortcut({
+        kind: "find-step",
+        insideViewer: true,
+        inViewerInput: true,
+        outsideEditable: false,
+        findScopeIsFiles: true,
+        matchesGlobalShortcut: false,
+      }),
+    ).toBe(true);
+
+    // Focused inside code editor textarea -> nav-history and go-to-line both allowed
+    expect(
+      shouldHandleFileViewerShortcut({
+        kind: "nav-history",
+        insideViewer: true,
+        inViewerInput: false,
+        outsideEditable: false,
+        findScopeIsFiles: true,
+        matchesGlobalShortcut: false,
+      }),
+    ).toBe(true);
+
+    // Focus in another non-editable pane (e.g. Chat list) -> blocked when scope isn't files
+    expect(
+      shouldHandleFileViewerShortcut({
+        kind: "nav-history",
+        insideViewer: false,
+        inViewerInput: false,
+        outsideEditable: false,
+        findScopeIsFiles: false,
+        matchesGlobalShortcut: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps outgoing SVG/CSV/HTML preview isolated from incoming file draftText while transitioning", () => {
+    const csvFile: WorkspaceFileContent = {
+      path: "data/old.csv",
+      name: "old.csv",
+      size: 32,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "col\noutgoing-csv-row\n",
+      mediaType: null,
+      imageData: null,
+      language: "plaintext",
+      stamp: "s-csv",
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "data/new.csv",
+        fileContent: csvFile,
+        draftText: "col\nincoming-unrelated-draft\n",
+        loading: true,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        previewMode: true,
+        copiedPath: false,
+        onToggleWrap: () => {},
+        onToggleMarkdownPreview: () => {},
+        onCopyPath: () => {},
+      }),
+    );
+    expect(html).toContain("outgoing-csv-row");
+    expect(html).not.toContain("incoming-unrelated-draft");
+  });
+
+  it("keeps code surface mounted without blank flash during uncached file transitions and isolates incoming jump highlight", () => {
+    const fileA: WorkspaceFileContent = {
+      path: "src/alpha.ts",
+      name: "alpha.ts",
+      size: 64,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "export const alpha = 1;\nexport const beta = 2;\n",
+      mediaType: null,
+      imageData: null,
+      language: "typescript",
+      stamp: "s-a",
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "src/beta.ts",
+        fileContent: fileA,
+        loading: true,
+        error: null,
+        wrapLines: false,
+        markdownPreview: false,
+        copiedPath: false,
+        highlightLines: { start: 2, end: 2, seq: 7, flash: true },
+        onToggleWrap: () => {},
+        onToggleMarkdownPreview: () => {},
+        onCopyPath: () => {},
+      }),
+    );
+
+    // Header already reflects destination file while keeping the previous code surface steady (no blank spinner)
+    expect(html).toContain("beta.ts");
+    expect(html).not.toContain("正在读取文件…");
+    expect(html).toContain("file-viewer-loading-bar");
+    expect(html).toContain("code-viewer-pre");
+    // Incoming file's jump highlight must not leak onto the outgoing file
+    expect(html).not.toContain("code-jump-target-flash");
+    // Status bar exposes interactive borderless Go to Line trigger
+    expect(html).toContain('aria-label="跳转到行"');
+    expect(html).toContain("code-status-action");
   });
 });

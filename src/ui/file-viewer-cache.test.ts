@@ -3,10 +3,13 @@ import type { WorkspaceFileContent } from "../bridge/types";
 import {
   DEFAULT_MAX_CACHED_BYTES,
   DEFAULT_MAX_CACHED_FILES,
+  FileViewStateStore,
   FileViewerCache,
   MAX_LARGE_HIGHLIGHTED_FILES,
   computeMaxLineChars,
   estimateEntryBytes,
+  prepareCachedFileText,
+  resolveCachedHighlightedLines,
 } from "./file-viewer-cache";
 
 function makeTextFile(path: string, text: string, stamp = "s1"): WorkspaceFileContent {
@@ -494,5 +497,89 @@ describe("file-viewer-cache", () => {
     });
     cache.clear();
     expect(cache.stats()).toEqual({ count: 0, bytes: 0 });
+  });
+
+  it("caches normalized text and stable editableLines references per WorkspaceFileContent", () => {
+    const file = makeTextFile("src/service.ts", "const a = 1;\r\nconst b = 2;\r\n", "v1");
+    const displayLines = ["const a = 1;", "const b = 2;"];
+    const first = prepareCachedFileText(file, displayLines);
+    const second = prepareCachedFileText(file, displayLines);
+
+    expect(first).toBe(second);
+    expect(first.eol).toBe("\r\n");
+    expect(first.normalizedText).toBe("const a = 1;\nconst b = 2;\n");
+    expect(first.editableLines).toEqual(["const a = 1;", "const b = 2;", ""]);
+    expect(first.editableLines).toBe(second.editableLines);
+
+    const noTrailing = makeTextFile("src/no-nl.ts", "const x = 1;\nconst y = 2;", "v1");
+    const noTrailingDisplay = ["const x = 1;", "const y = 2;"];
+    const prepNoTrailing = prepareCachedFileText(noTrailing, noTrailingDisplay);
+    expect(prepNoTrailing.eol).toBe("\n");
+    expect(prepNoTrailing.editableLines).toBe(noTrailingDisplay);
+  });
+
+  it("reuses complete cached highlights across read-only and editable trailing-newline line counts", () => {
+    const cache = new FileViewerCache();
+    const file = makeTextFile("src/demo.ts", "const a = 1;\nconst b = 2;\n", "v1");
+    const displayLines = ["const a = 1;", "const b = 2;"];
+    const hlDisplay = ['<span class="hljs-keyword">const</span> a = 1;', '<span class="hljs-keyword">const</span> b = 2;'];
+
+    cache.set("/path/to/workspace", file.path, {
+      stamp: "v1",
+      content: file,
+      lines: displayLines,
+      maxLineChars: 12,
+      highlightedLines: hlDisplay,
+      highlightedComplete: true,
+    });
+    const entry = cache.get("/path/to/workspace", file.path);
+
+    // Exact match
+    expect(resolveCachedHighlightedLines(entry, displayLines)).toBe(hlDisplay);
+
+    // Editable mode adds trailing empty line -> reuses cached highlights with padded "" (and memoizes result)
+    const editableLines = [...displayLines, ""];
+    const padded1 = resolveCachedHighlightedLines(entry, editableLines);
+    const padded2 = resolveCachedHighlightedLines(entry, editableLines);
+    expect(padded1).toEqual([...hlDisplay, ""]);
+    expect(padded1).toBe(padded2);
+
+    // Switching back from editable-cached highlights (N+1) to read-only (N) also reuses without re-highlighting
+    cache.updateHighlightedLines("/path/to/workspace", file.path, "v1", [...hlDisplay, ""], true);
+    expect(resolveCachedHighlightedLines(cache.get("/path/to/workspace", file.path), displayLines)).toEqual(hlDisplay);
+  });
+
+  it("preserves per-file scrollLeft, scrollTop, and caret in bounded LRU FileViewStateStore", () => {
+    const store = new FileViewStateStore(2);
+    store.set("tab1:/path/to/a:src/a.ts", {
+      scrollTop: 420,
+      scrollLeft: 80,
+      caret: { start: 12, end: 18 },
+    });
+    store.set("tab1:/path/to/a:src/b.ts", {
+      scrollTop: 100,
+      scrollLeft: 0,
+      caret: { start: 5, end: 5 },
+    });
+
+    // peek() reads without altering LRU recency
+    expect(store.peek("tab1:/path/to/a:src/a.ts")?.scrollTop).toBe(420);
+
+    // Touch a.ts so b.ts evicts first
+    expect(store.get("tab1:/path/to/a:src/a.ts")).toEqual({
+      scrollTop: 420,
+      scrollLeft: 80,
+      caret: { start: 12, end: 18 },
+    });
+
+    store.set("tab1:/path/to/b:src/c.ts", { scrollTop: 30, scrollLeft: 16, caret: null });
+    expect(store.size()).toBe(2);
+    expect(store.get("tab1:/path/to/a:src/b.ts")).toBeUndefined();
+    expect(store.get("tab1:/path/to/a:src/a.ts")?.scrollLeft).toBe(80);
+
+    // Clear by workspace predicate
+    store.clearMatching((key) => key.includes(":/path/to/a:"));
+    expect(store.get("tab1:/path/to/a:src/a.ts")).toBeUndefined();
+    expect(store.get("tab1:/path/to/b:src/c.ts")?.scrollLeft).toBe(16);
   });
 });

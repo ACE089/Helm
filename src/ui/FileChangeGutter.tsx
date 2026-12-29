@@ -69,7 +69,7 @@ export const FileChangeGutter = memo(function FileChangeGutter({
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("focusin", outside);
     window.addEventListener("keydown", escape, true);
-    container?.addEventListener("scroll", close);
+    container?.addEventListener("scroll", close, { passive: true });
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside);

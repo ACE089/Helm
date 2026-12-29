@@ -4,6 +4,7 @@ import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
+  Bridge,
   GitDiffContextSource,
   GitDiffHunk,
   GitFileDiff,
@@ -51,7 +52,13 @@ import {
   IconWrapText,
   IconX,
 } from "./Icons";
-import { computeDiffContextGap, resolveDiffContextSource } from "../git/diff-context";
+import {
+  applyRevertBlockToHunks,
+  computeDiffContextGap,
+  extractDiffChangeBlocks,
+  resolveDiffContextSource,
+  type DiffChangeBlock,
+} from "../git/diff-context";
 import {
   buildLineStarts,
   computeStickyScopes,
@@ -220,6 +227,58 @@ export interface InlineGitDiffPreviewProps {
   onOpenFullDiff?: () => void;
   onJumpToFile?: (line?: number, newTab?: boolean) => void;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
+  onAfterMutate?: () => void;
+}
+
+export async function revertWorkspaceDiffBlock({
+  cwd,
+  wsSourcePath,
+  hunk,
+  block,
+  io = bridge,
+}: {
+  cwd: string;
+  wsSourcePath: string;
+  hunk: GitDiffHunk;
+  block: DiffChangeBlock;
+  io?: Pick<Bridge, "readWorkspaceFile" | "writeWorkspaceFile"> | null;
+}): Promise<
+  | { ok: true; text: string; eol: "\r\n" | "\n"; stamp: string | null }
+  | { ok: false; reason: string; conflict?: boolean }
+> {
+  if (typeof io?.readWorkspaceFile !== "function" || !io?.writeWorkspaceFile) {
+    return { ok: false, reason: msg("文件内容已变化，请刷新 Diff 后重试") };
+  }
+  const fresh = await io.readWorkspaceFile(cwd, wsSourcePath);
+  if (fresh.content == null || fresh.isBinary) {
+    return { ok: false, reason: msg("文件内容已变化，请刷新 Diff 后重试") };
+  }
+  const eol = detectLineEnding(fresh.content);
+  const baseText = normalizeToLf(fresh.content);
+  const applied = applyRevertHunk(baseText, hunk, block.marker);
+  if (!applied.ok) {
+    return { ok: false, reason: applied.reason };
+  }
+  const diskContent = applyLineEnding(applied.text, eol);
+  try {
+    const result = await io.writeWorkspaceFile(
+      cwd,
+      wsSourcePath,
+      diskContent,
+      fresh.stamp ?? null,
+    );
+    return {
+      ok: true,
+      text: applied.text,
+      eol,
+      stamp: result.stamp ?? null,
+    };
+  } catch (err) {
+    if (isFileConflictError(err)) {
+      return { ok: false, reason: msg("文件内容已变化，请刷新 Diff 后重试"), conflict: true };
+    }
+    throw err;
+  }
 }
 
 function formatError(err: unknown): string {
@@ -277,8 +336,10 @@ export function InlineGitDiffPreview({
   onOpenFullDiff,
   onJumpToFile,
   onJumpToTurn,
+  onAfterMutate,
 }: InlineGitDiffPreviewProps) {
-  const { jumpToChatTurn } = useApp.getState();
+  const { jumpToChatTurn, showToast } = useApp.getState();
+  const [revertingBlockKey, setRevertingBlockKey] = useState<string | null>(null);
   const hasBothStages = !readOnlySnapshot && Boolean(stagedFile && unstagedFile);
   const [stageView, setStageView] = useState<"unstaged" | "staged">(
     file.staged ? "staged" : "unstaged",
@@ -369,8 +430,10 @@ export function InlineGitDiffPreview({
 
   const hunksRender = useMemo(() => {
     if (!diffData || diffData.hunks.length === 0) return [];
-    return diffData.hunks.map((hunk) => ({
+    const lastIdx = diffData.hunks.length - 1;
+    return diffData.hunks.map((hunk, idx) => ({
       hunk,
+      blocks: extractDiffChangeBlocks(hunk, idx, Boolean(diffData.isTruncated && idx === lastIdx)),
       attributions:
         !readOnlySnapshot && sessionTurns.length > 0
           ? attributeHunkToTurns(normWsPath, hunk, sessionTurns)
@@ -379,6 +442,43 @@ export function InlineGitDiffPreview({
       wordDiffs: computeHunkWordDiffs(hunk.lines),
     }));
   }, [diffData, activeFile.path, readOnlySnapshot, sessionTurns, normWsPath]);
+
+  const canRevertBlocks = Boolean(
+    !readOnlySnapshot &&
+      !loadDiff &&
+      !activeFile.staged &&
+      !isUntracked &&
+      !isDeleted &&
+      activeFile.status !== "conflicted" &&
+      !repo.mergeHead &&
+      !diffData?.isBinary &&
+      onAfterMutate &&
+      bridge?.writeWorkspaceFile,
+  );
+
+  const handleInlineRevertBlock = useCallback(
+    async (hunkIdx: number, block: DiffChangeBlock) => {
+      if (!canRevertBlocks || revertingBlockKey !== null || block.marker.truncated) return;
+      const hunk = diffData?.hunks[hunkIdx];
+      if (!hunk) return;
+      setRevertingBlockKey(block.key);
+      try {
+        const res = await revertWorkspaceDiffBlock({ cwd, wsSourcePath, hunk, block });
+        if (!res.ok) {
+          showToast(res.reason, "warn");
+          if (res.conflict) onAfterMutate?.();
+          return;
+        }
+        showToast(msg("已还原此改动块"), "info");
+        onAfterMutate?.();
+      } catch (err) {
+        showToast(msg("还原失败：{error}", { error: formatError(err) }), "error");
+      } finally {
+        setRevertingBlockKey(null);
+      }
+    },
+    [canRevertBlocks, cwd, diffData?.hunks, onAfterMutate, revertingBlockKey, showToast, wsSourcePath],
+  );
 
   const contextSessionKey = `${cwd}::${repo.relPath}::${activeFile.path}::${activeFile.staged}::${activeFile.worktreeHash ?? ""}::${loadDiffKey ?? ""}::${(diffData as TreeFileDiff | null)?.baseTree ?? ""}::${diffData?.oldBlobOid ?? ""}`;
   const diffContext = useDiffContextExpansion({
@@ -621,7 +721,7 @@ export function InlineGitDiffPreview({
           >
             <div ref={stageRef} className="relative">
               <CodeHighlightLayer rects={symbolHl.overlayRects} zIndexClass="z-[1]" />
-              {hunksRender.map(({ hunk, attributions, highlighted, wordDiffs }, idx) => {
+              {hunksRender.map(({ hunk, blocks, attributions, highlighted, wordDiffs }, idx) => {
                 const prevHunk = idx > 0 ? hunksRender[idx - 1].hunk : null;
                 const gap = computeDiffContextGap(hunk, prevHunk, idx);
                 return (
@@ -651,6 +751,15 @@ export function InlineGitDiffPreview({
                       wrap={false}
                       hlClassName={hlClassName}
                       onJumpToLine={onJumpToFile}
+                      blockRevert={
+                        canRevertBlocks && blocks.length > 0
+                          ? {
+                              blocks,
+                              revertingKey: revertingBlockKey,
+                              onRevertBlock: (block) => void handleInlineRevertBlock(idx, block),
+                            }
+                          : null
+                      }
                     />
                   </div>
                 );
@@ -755,7 +864,7 @@ export function GitDiffViewer({
   const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [mutating, setMutating] = useState(false);
-  const [revertingHunkIdx, setRevertingHunkIdx] = useState<number | null>(null);
+  const [revertingBlockKey, setRevertingBlockKey] = useState<string | null>(null);
   const { key: diffKey, loading, error, diffData, retry } = useFileDiff(
     cwd,
     repo,
@@ -830,6 +939,8 @@ export function GitDiffViewer({
   const isUntracked = activeFile.status === "untracked";
   const isDeleted = activeFile.status === "deleted";
   const fullFileKey = `${cwd}::${wsSourcePath}::${activeFile.worktreeHash ?? ""}::${activeFile.additions ?? ""}::${activeFile.deletions ?? ""}`;
+  const fullFileKeyRef = useRef(fullFileKey);
+  fullFileKeyRef.current = fullFileKey;
   const fullFileLoadedKeyRef = useRef<string | null>(null);
 
   const canInlineEdit = Boolean(
@@ -1066,73 +1177,81 @@ export function GitDiffViewer({
     [diffData?.hunks, draftState?.hunks],
   );
 
-  // Revert a single hunk cleanly (IDEA `>>` style)
-  const handleRevertHunk = useCallback(
-    async (hunkIdx: number) => {
-      if (readOnlySnapshot || activeFile.staged || isUntracked || isDeleted || revertingHunkIdx !== null) return;
+  // Revert a single contiguous green/red change block cleanly
+  const handleRevertBlock = useCallback(
+    async (hunkIdx: number, block: DiffChangeBlock) => {
+      if (
+        readOnlySnapshot ||
+        loadDiff ||
+        activeFile.staged ||
+        isUntracked ||
+        isDeleted ||
+        activeFile.status === "conflicted" ||
+        repo.mergeHead ||
+        block.marker.truncated ||
+        revertingBlockKey !== null
+      ) {
+        return;
+      }
       const hunk = effectiveHunks[hunkIdx];
       if (!hunk || !bridge.writeWorkspaceFile) return;
-      setRevertingHunkIdx(hunkIdx);
+      setRevertingBlockKey(block.key);
       try {
-        let baseText = activeFullText;
-        let eol = workingFile?.eol ?? "\n";
-        let stamp = workingFile?.stamp ?? null;
-        if (baseText === null) {
-          const fresh = await bridge.readWorkspaceFile(cwd, wsSourcePath);
-          if (fresh.content == null || fresh.isBinary) return;
-          eol = detectLineEnding(fresh.content);
-          baseText = normalizeToLf(fresh.content);
-          stamp = fresh.stamp ?? null;
-          setWorkingFile({ key: fullFileKey, baseText, eol, stamp });
-        }
-        const applied = applyRevertHunk(baseText, hunk);
-        if (!applied.ok) {
-          showToast(applied.reason, "warn");
-          return;
-        }
-
         // If user already has unsaved inline edits, apply into draft so Cmd+Z can undo the revert too!
-        if (isDirty && draftState) {
-          const remainingHunks = effectiveHunks.filter((_, i) => i !== hunkIdx);
+        if (isDirty && draftState && activeFullText !== null) {
+          const applied = applyRevertHunk(activeFullText, hunk, block.marker);
+          if (!applied.ok) {
+            showToast(applied.reason, "warn");
+            return;
+          }
+          const nextHunks = applyRevertBlockToHunks(effectiveHunks, hunkIdx, block);
           const hist = editHistoryRef.current;
           if (hist.index < hist.entries.length - 1) hist.entries.splice(hist.index + 1);
           hist.entries.push({
             fullText: applied.text,
-            hunks: remainingHunks,
+            hunks: nextHunks,
             runId: null,
             selStart: 0,
             selEnd: 0,
             timestamp: Date.now(),
           });
           hist.index = hist.entries.length - 1;
-          setDraftState({ fullText: applied.text, hunks: remainingHunks });
+          setDraftState({ fullText: applied.text, hunks: nextHunks });
           setActiveRunId(null);
           setActiveEditCaret(null);
           showToast(msg("已还原此改动块（按 ⌘S 保存）"), "info");
           return;
         }
 
-        const diskContent = applyLineEnding(applied.text, eol);
-        const result = await bridge.writeWorkspaceFile(cwd, wsSourcePath, diskContent, stamp);
-        setWorkingFile({
-          key: fullFileKey,
-          baseText: applied.text,
-          eol,
-          stamp: result.stamp ?? null,
-        });
-        setDraftState(null);
-        setActiveRunId(null);
-        setActiveEditCaret(null);
+        const targetKey = fullFileKey;
+        const res = await revertWorkspaceDiffBlock({ cwd, wsSourcePath, hunk, block });
+        if (!res.ok) {
+          showToast(res.reason, "warn");
+          if (res.conflict) onAfterMutate();
+          return;
+        }
+        if (fullFileKeyRef.current === targetKey) {
+          setWorkingFile({
+            key: targetKey,
+            baseText: res.text,
+            eol: res.eol,
+            stamp: res.stamp,
+          });
+          setDraftState(null);
+          setActiveRunId(null);
+          setActiveEditCaret(null);
+        }
         showToast(msg("已还原此改动块"), "info");
         onAfterMutate();
       } catch (err) {
         showToast(msg("还原失败：{error}", { error: formatError(err) }), "error");
       } finally {
-        setRevertingHunkIdx(null);
+        setRevertingBlockKey(null);
       }
     },
     [
       activeFile.staged,
+      activeFile.status,
       activeFullText,
       cwd,
       draftState,
@@ -1141,12 +1260,12 @@ export function GitDiffViewer({
       isDeleted,
       isDirty,
       isUntracked,
+      loadDiff,
       onAfterMutate,
       readOnlySnapshot,
-      revertingHunkIdx,
+      repo.mergeHead,
+      revertingBlockKey,
       showToast,
-      workingFile?.eol,
-      workingFile?.stamp,
       wsSourcePath,
     ],
   );
@@ -1242,8 +1361,14 @@ export function GitDiffViewer({
 
   const hunkRenderData = useMemo(() => {
     if (effectiveHunks.length === 0) return [];
+    const lastIdx = effectiveHunks.length - 1;
     return effectiveHunks.map((hunk, idx) => {
       const fp = hunkFingerprints[idx] ?? `hunk-${idx}`;
+      const blocks = extractDiffChangeBlocks(
+        hunk,
+        idx,
+        Boolean(diffData?.isTruncated && idx === lastIdx),
+      );
       const attributions =
         !readOnlySnapshot && sessionTurns.length > 0
           ? attributeHunkToTurns(normWsPath, hunk, sessionTurns)
@@ -1255,6 +1380,7 @@ export function GitDiffViewer({
         return {
           hunk,
           fp,
+          blocks,
           attributions,
           splitRows,
           splitHighlight,
@@ -1268,6 +1394,7 @@ export function GitDiffViewer({
       return {
         hunk,
         fp,
+        blocks,
         attributions,
         splitRows: null,
         splitHighlight: null,
@@ -1278,6 +1405,7 @@ export function GitDiffViewer({
     });
   }, [
     effectiveHunks,
+    diffData?.isTruncated,
     showSplit,
     activeFile.path,
     hunkFingerprints,
@@ -1867,8 +1995,16 @@ export function GitDiffViewer({
       ? symbolHl.findMatches[clampedFindIndex]?.lineIndex ?? null
       : null;
 
-  const canRevertHunks = Boolean(
-    !readOnlySnapshot && !activeFile.staged && !isUntracked && !isDeleted && bridge?.writeWorkspaceFile,
+  const canRevertBlocks = Boolean(
+    !readOnlySnapshot &&
+      !loadDiff &&
+      !activeFile.staged &&
+      !isUntracked &&
+      !isDeleted &&
+      activeFile.status !== "conflicted" &&
+      !repo.mergeHead &&
+      !diffData?.isBinary &&
+      bridge?.writeWorkspaceFile,
   );
   const renameValid = renameState ? isValidIdentifierName(renameState.value.trim()) : false;
 
@@ -2468,6 +2604,7 @@ export function GitDiffViewer({
                       {
                         hunk,
                         fp,
+                        blocks,
                         attributions,
                         splitRows,
                         splitHighlight,
@@ -2487,6 +2624,15 @@ export function GitDiffViewer({
                           worktreeHash: activeFile.worktreeHash,
                           diffFingerprint,
                         });
+                      const blockRevert =
+                        canRevertBlocks && blocks.length > 0
+                          ? {
+                              blocks,
+                              revertingKey: revertingBlockKey,
+                              onRevertBlock: (block: DiffChangeBlock) =>
+                                void handleRevertBlock(hunkIdx, block),
+                            }
+                          : null;
 
                       return (
                         <div key={`${hunk.header}-${hunkIdx}`}>
@@ -2506,8 +2652,6 @@ export function GitDiffViewer({
                             gapState={diffContext.getGapState(gap?.key ?? "")}
                             onExpand={diffContext.expandGap}
                             onCollapse={diffContext.collapseGap}
-                            onRevertHunk={canRevertHunks ? () => void handleRevertHunk(hunkIdx) : undefined}
-                            revertingHunk={revertingHunkIdx === hunkIdx}
                           />
 
                           <div
@@ -2528,6 +2672,7 @@ export function GitDiffViewer({
                                 hlClassName={hlClassName}
                                 onJumpToLine={onJumpToFile}
                                 inlineEdit={inlineEditProps}
+                                blockRevert={blockRevert}
                               />
                             ) : (
                               <UnifiedDiffRows
@@ -2539,6 +2684,7 @@ export function GitDiffViewer({
                                 hlClassName={hlClassName}
                                 onJumpToLine={onJumpToFile}
                                 inlineEdit={inlineEditProps}
+                                blockRevert={blockRevert}
                               />
                             )}
                           </div>

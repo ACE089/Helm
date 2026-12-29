@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::atomic_file::write_file_atomic;
 
@@ -15,6 +17,9 @@ use super::INSTRUCTIONS;
 const MARKER: &str = ".helm-router.json";
 const MARKER_BYTES: &[u8] = b"{\"owner\":\"Helm\",\"version\":1}\n";
 const LEGACY_AGY_MCP: &str = ".agents/mcp_config.json";
+const MCP: &str = ".mcp.json";
+const HOOKS: &str = ".agents/hooks.json";
+const AGENT_FILE: &str = ".agents/agents/helm-router.md";
 pub(super) const SKILL: &str = ".agents/skills/helm-router/SKILL.md";
 
 pub(crate) const AGENT: &str = "helm-router";
@@ -24,6 +29,12 @@ struct Registry {
     selected: Option<PathBuf>,
     roots: Vec<PathBuf>,
     sessions: HashMap<String, PathBuf>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WorkspaceCheck {
+    pub path: PathBuf,
+    pub updates: Vec<&'static str>,
 }
 
 pub(crate) struct Workspaces {
@@ -97,7 +108,7 @@ impl Workspaces {
             if empty {
                 initialize(&folder, &config, &mut created)?;
             }
-            validate_contents(&folder, &config)?;
+            validate_contents(&folder, &config, true)?;
             if !registry.roots.contains(&folder) {
                 registry.roots.push(folder.clone());
             }
@@ -121,7 +132,17 @@ impl Workspaces {
     }
 
     pub fn validate(&self, directory: &Path, protected: &[PathBuf]) -> Result<PathBuf, String> {
-        self.validate_selected(directory, protected, None)
+        self.check_config(directory, protected, true)
+            .map(|check| check.path)
+    }
+
+    pub fn check_config(
+        &self,
+        directory: &Path,
+        protected: &[PathBuf],
+        apply: bool,
+    ) -> Result<WorkspaceCheck, String> {
+        self.validate_selected(directory, protected, None, apply)
     }
 
     fn validate_selected(
@@ -129,7 +150,8 @@ impl Workspaces {
         directory: &Path,
         protected: &[PathBuf],
         resume: Option<(&str, &str)>,
-    ) -> Result<PathBuf, String> {
+        apply: bool,
+    ) -> Result<WorkspaceCheck, String> {
         let _lock = self.lock.lock().unwrap();
         let directory = canonical_dir(directory)?;
         check_location(&directory, protected)?;
@@ -143,8 +165,11 @@ impl Workspaces {
                 return Err("该原生会话未绑定到当前 Router 工作区".into());
             }
         }
-        validate_contents(&directory, &config_files()?)?;
-        Ok(directory)
+        let updates = validate_contents(&directory, &config_files()?, apply)?;
+        Ok(WorkspaceCheck {
+            path: directory,
+            updates,
+        })
     }
 
     pub fn check_router(
@@ -153,7 +178,7 @@ impl Workspaces {
         harness: &str,
         resume: Option<&str>,
     ) -> Result<(), String> {
-        self.validate_selected(cwd, &[], resume.map(|id| (harness, id)))
+        self.validate_selected(cwd, &[], resume.map(|id| (harness, id)), true)
             .map(|_| ())
     }
 
@@ -310,7 +335,12 @@ pub(crate) fn helper_exe() -> Result<PathBuf, String> {
 pub(super) fn legacy_agy_mcp() -> Result<Vec<u8>, String> {
     let exe = helper_exe()?;
     let names = [
-        "list_workspaces", "search_sessions", "get_task", "create_worker", "send_message", "open_session",
+        "list_workspaces",
+        "search_sessions",
+        "get_task",
+        "create_worker",
+        "send_message",
+        "open_session",
     ];
     let tool_options: serde_json::Map<String, serde_json::Value> = names
         .iter()
@@ -322,12 +352,14 @@ pub(super) fn legacy_agy_mcp() -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub(super) fn legacy_skill() -> String {
     format!("---\nname: helm-router\ndescription: Search Helm sessions and dispatch authorized work.\n---\n\n{INSTRUCTIONS}\n")
 }
 
-fn config_files() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
-    let exe = helper_exe()?;
+// Keep previous runtime templates bound to the running executable. Never
+// extract a command from an untrusted workspace to recognize an old version.
+fn runtime_files_v1(exe: &Path) -> Result<[(&'static str, Vec<u8>); 2], String> {
     let mcp = serde_json::to_vec_pretty(&json!({"mcpServers":{AGENT:{
         "command":exe,"args":["--helm-router-mcp"],"alwaysLoad":true
     }}}))
@@ -340,6 +372,11 @@ fn config_files() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
         "matcher":".*","hooks":[{"type":"command","command":policy,"timeout":3}]
     }]}}))
     .map_err(|e| e.to_string())?;
+    Ok([(MCP, mcp), (HOOKS, hooks)])
+}
+
+fn config_files() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let [mcp, hooks] = runtime_files_v1(&helper_exe()?)?;
     let description = serde_json::to_string(super::SKILL_DESCRIPTION).map_err(|e| e.to_string())?;
     let skill = format!(
         "---\nname: helm-router\ndescription: {description}\n---\n\n{}\n",
@@ -347,9 +384,9 @@ fn config_files() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
     );
     let agent = format!("---\nname: helm-router\ndescription: Helm task dispatch conversation\nmainAgent: true\nsubagent: false\nmodel: inherit\ntools: []\ninheritMcp: true\ninheritCustomizations: true\ncommandExecutionPolicy: off\n---\n\n{INSTRUCTIONS}\n");
     Ok(vec![
-        (".mcp.json", mcp),
-        (".agents/hooks.json", hooks),
-        (".agents/agents/helm-router.md", agent.into_bytes()),
+        mcp,
+        hooks,
+        (AGENT_FILE, agent.into_bytes()),
         (SKILL, skill.into_bytes()),
         (MARKER, MARKER_BYTES.to_vec()),
     ])
@@ -387,7 +424,55 @@ fn initialize(
     Ok(())
 }
 
-fn validate_contents(root: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
+// Append released templates, including the current version, so skipping
+// releases is safe even if the shared instructions change again.
+const DOCUMENTS: &[(&str, u64, &str)] = &[
+    (SKILL, 1356, "jzHmlLhD85VznbSzOBd/c4NoILWLt1O60UH8PlAXiPU="),
+    (SKILL, 4300, "Eo299C5kRDG/tW2Kik5yQFPUmvc5mPp6/8lE+Bu1YTA="),
+    (SKILL, 4711, "+swGgjPPkd8+r0IfO192oBXVHxIIZb6kts51nZi41+g="),
+    (
+        AGENT_FILE,
+        1467,
+        "HR1fUq7i9HRMwI575EZwr/L1ivlJDxW2Iwi38YJWT1A=",
+    ),
+];
+
+fn known_template(name: &str, bytes: &[u8]) -> Result<bool, String> {
+    if matches!(name, MCP | HOOKS) {
+        return Ok(runtime_files_v1(&helper_exe()?)?
+            .iter()
+            .any(|(file, template)| *file == name && template == bytes));
+    }
+    let digest = STANDARD.encode(Sha256::digest(bytes));
+    Ok(DOCUMENTS.contains(&(name, bytes.len() as u64, &digest)))
+}
+
+fn read_config(path: &Path) -> Result<Vec<u8>, String> {
+    let invalid = || format!("Router 配置缺失或已变更：{}", path.display());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() > 64 * 1024 {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+fn validate_contents(
+    root: &Path,
+    files: &[(&'static str, Vec<u8>)],
+    apply: bool,
+) -> Result<Vec<&'static str>, String> {
     fn walk(root: &Path, relative: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
         for entry in fs::read_dir(root.join(relative)).map_err(err)? {
             let entry = entry.map_err(err)?;
@@ -395,9 +480,7 @@ fn validate_contents(root: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), Strin
             let kind = entry.file_type().map_err(err)?;
             if kind.is_file() && path == Path::new(LEGACY_AGY_MCP) {
                 let expected = legacy_agy_mcp()?;
-                if entry.metadata().map_err(err)?.len() != expected.len() as u64
-                    || fs::read(entry.path()).map_err(err)? != expected
-                {
+                if read_config(&entry.path())? != expected {
                     return Err(format!("Router 配置已变更：{}", path.display()));
                 }
                 continue;
@@ -423,25 +506,15 @@ fn validate_contents(root: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), Strin
     }
 
     walk(root, Path::new(""), files)?;
-    let legacy_skill = legacy_skill();
-    let mut upgrade = None;
+    let mut upgrades = Vec::new();
     for (name, expected) in files {
         let path = root.join(name);
-        let legacy = (*name == SKILL).then_some(legacy_skill.as_bytes());
-        let invalid = || format!("Router 配置缺失或已变更：{}", path.display());
-        if !path.symlink_metadata().is_ok_and(|meta| {
-            meta.is_file()
-                && (meta.len() == expected.len() as u64
-                    || legacy.is_some_and(|bytes| meta.len() == bytes.len() as u64))
-        }) {
-            return Err(invalid());
-        }
-        let actual = fs::read(&path).map_err(err)?;
+        let actual = read_config(&path)?;
         if actual != *expected {
-            if legacy != Some(actual.as_slice()) {
-                return Err(invalid());
+            if !known_template(name, &actual)? {
+                return Err(format!("Router 配置已变更：{}", path.display()));
             }
-            upgrade = Some((path, expected));
+            upgrades.push((*name, actual, expected));
         }
     }
     #[cfg(unix)]
@@ -452,16 +525,60 @@ fn validate_contents(root: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), Strin
             return Err("Router 工作区不可写".into());
         }
     }
-    if let Some((path, expected)) = upgrade {
-        // Upgrade only after the entire workspace passes validation.
-        if !path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() == legacy_skill.len() as u64)
-            || fs::read(&path).map_err(err)? != legacy_skill.as_bytes()
-        {
-            return Err(format!("Router 配置缺失或已变更：{}", path.display()));
+    // Recheck the original bytes after validating the entire workspace. Each
+    // replacement is atomic and a retry can finish a partially applied batch.
+    if apply {
+        for (name, original, expected) in &upgrades {
+            let path = root.join(name);
+            if read_config(&path)? != *original {
+                return Err(format!("Router 配置缺失或已变更：{}", path.display()));
+            }
+            write_file_atomic(&path, expected, None).map_err(err)?;
         }
-        write_file_atomic(&path, expected, None).map_err(err)?;
     }
-    Ok(())
+    Ok(upgrades.into_iter().map(|(name, _, _)| name).collect())
+}
+
+#[test]
+fn released_router_templates_are_pinned_for_the_next_upgrade() {
+    for (name, bytes) in config_files().unwrap() {
+        if name != MARKER {
+            assert!(
+                known_template(name, &bytes).unwrap(),
+                "Register the new {name} template without removing previous versions"
+            );
+        }
+    }
+    let runtime = runtime_files_v1(Path::new("/path/to/Helm")).unwrap();
+    assert_eq!(
+        runtime.map(|(_, bytes)| STANDARD.encode(Sha256::digest(bytes))),
+        [
+            "url9IPMnefB1et5i48G1Qmd4UyVFaiMaAfE76xpKakU=",
+            "bXfHnKfpzSizAfnocig2Hku7g2xSawfA7mNIscxemR8="
+        ],
+        "Keep the v1 MCP and hook templates intact when adding a new version"
+    );
+}
+
+#[test]
+fn validates_the_whole_batch_before_updating_runtime_files_and_documents() {
+    let temp = crate::git_ops::tests::TempDir::new("router-upgrade");
+    let root = &temp.path;
+    let mut next = config_files().unwrap();
+    initialize(root, &next, &mut Vec::new()).unwrap();
+    // Simulate a later release changing all four templates together.
+    for (name, bytes) in &mut next {
+        if *name != MARKER {
+            bytes.push(b'\n');
+        }
+    }
+    let expected = [MCP, HOOKS, AGENT_FILE, SKILL];
+    assert_eq!(validate_contents(root, &next, false).unwrap(), expected);
+    let original = fs::read(root.join(MCP)).unwrap();
+    fs::remove_file(root.join(MARKER)).unwrap();
+    assert!(validate_contents(root, &next, true).is_err());
+    assert_eq!(fs::read(root.join(MCP)).unwrap(), original);
+    fs::write(root.join(MARKER), MARKER_BYTES).unwrap();
+    assert_eq!(validate_contents(root, &next, true).unwrap(), expected);
+    assert!(validate_contents(root, &next, false).unwrap().is_empty());
 }

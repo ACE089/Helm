@@ -67,6 +67,8 @@ vi.mock("./TerminalPane", () => ({
   default: () => null,
 }));
 
+const mockOpenFileInWorkbench = vi.fn();
+
 vi.mock("../app-store", () => {
   const useApp = Object.assign(
     (selector: (state: Record<string, unknown>) => unknown) => selector(mockState),
@@ -75,6 +77,7 @@ vi.mock("../app-store", () => {
         toggleRightPanel: vi.fn(),
         openRightLauncher: vi.fn(),
         chooseLauncherEntry: vi.fn(),
+        openFileInWorkbench: mockOpenFileInWorkbench,
         selectRightTab: vi.fn(),
         closeRightTab: vi.fn(),
         setRightPanelFullscreen: vi.fn(),
@@ -93,7 +96,12 @@ import { Activity } from "react";
 import { BackgroundTasksPane } from "./BackgroundTasksPane";
 import { FilesPane } from "./FilesPane";
 import { ReviewPane } from "./ReviewPane";
-import { getWorkbenchQuickMenuEntries, RightWorkbenchPane } from "./RightWorkbenchPane";
+import {
+  getWorkbenchQuickMenuEntries,
+  parseLauncherFileQuery,
+  RightWorkbenchPane,
+  shouldIncludeHiddenFiles,
+} from "./RightWorkbenchPane";
 import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
 import { SwarmPanel } from "./SwarmPanel";
@@ -181,6 +189,7 @@ function findActivities(elements: ReactElement[]) {
 describe("RightWorkbenchPane Activity preservation", () => {
   beforeEach(() => {
     mockState = {};
+    mockOpenFileInWorkbench.mockReset();
   });
 
   it("pins the fullscreen main chat ahead of the workbench tabs despite a previous main chat position", () => {
@@ -368,5 +377,60 @@ describe("RightWorkbenchPane Activity preservation", () => {
     expect(
       getWorkbenchQuickMenuEntries({ allowSideChat: false, allowSubagents: false }).map((entry) => entry.kind),
     ).toEqual(["terminal", "review", "files"]);
+  });
+
+  it("parses launcher file queries with optional line ranges and normalizes slashes", () => {
+    expect(parseLauncherFileQuery("   ")).toEqual({ query: "" });
+    expect(parseLauncherFileQuery("src\\ui\\App.tsx")).toEqual({ query: "src/ui/App.tsx" });
+    expect(parseLauncherFileQuery("src/App.tsx:42")).toEqual({ query: "src/App.tsx", line: 42 });
+    expect(parseLauncherFileQuery("src/App.tsx:42:8")).toEqual({ query: "src/App.tsx", line: 42 });
+    expect(parseLauncherFileQuery("src/App.tsx:10-20")).toEqual({
+      query: "src/App.tsx",
+      line: 10,
+      endLine: 20,
+    });
+    expect(parseLauncherFileQuery("src/App.tsx#L12-L18")).toEqual({
+      query: "src/App.tsx",
+      line: 12,
+      endLine: 18,
+    });
+    expect(parseLauncherFileQuery("src/App.tsx#l9")).toEqual({ query: "src/App.tsx", line: 9 });
+    expect(parseLauncherFileQuery(":42")).toEqual({ query: ":42" });
+    expect(parseLauncherFileQuery("src/App.tsx:0")).toEqual({ query: "src/App.tsx:0" });
+    expect(parseLauncherFileQuery("src/App.tsx:20-10")).toEqual({ query: "src/App.tsx", line: 20 });
+  });
+
+  it("enables hidden file matching only when the query targets a dot-prefixed segment", () => {
+    expect(shouldIncludeHiddenFiles("App.tsx")).toBe(false);
+    expect(shouldIncludeHiddenFiles("src/ui/App.tsx")).toBe(false);
+    expect(shouldIncludeHiddenFiles(".gitignore")).toBe(true);
+    expect(shouldIncludeHiddenFiles(".github/workflows")).toBe(true);
+    expect(shouldIncludeHiddenFiles("packages/.env")).toBe(true);
+  });
+
+  it("wires launcher file selection to openFileInWorkbench with launcherTabId and line targets", () => {
+    const tab = makeTab("main-launcher", "claude", "/path/to/workspace");
+    const launcherTab: RightWorkbenchTab = { id: "launch-9", kind: "launcher", title: "新建标签" };
+    const elements = renderWorkbenchTree(tab, {
+      tabs: [launcherTab],
+      activeId: launcherTab.id,
+    });
+    const launcher = elements.find(
+      (el) => (el.props as { launcherTabId?: string }).launcherTabId === launcherTab.id,
+    );
+    expect(launcher).toBeDefined();
+    const props = launcher!.props as {
+      cwd: string;
+      onOpenFile: (path: string, line?: number, endLine?: number) => void;
+    };
+    expect(props.cwd).toBe("/path/to/workspace");
+    props.onOpenFile("repo-a/src/App.tsx", 12, 18);
+    expect(mockOpenFileInWorkbench).toHaveBeenCalledWith("repo-a/src/App.tsx", {
+      tabId: "main-launcher",
+      knownRelative: true,
+      launcherTabId: "launch-9",
+      line: 12,
+      endLine: 18,
+    });
   });
 });

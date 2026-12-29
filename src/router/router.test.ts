@@ -9,7 +9,7 @@ vi.mock("../bridge",()=>({bridge:new Proxy({} as Bridge,{
 
 import { useApp } from "../app-store";
 import { resolveWorkerSelection, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
-import { installRouter, sendRouter, setupWorkspace, setRouterEffort, setRouterModel, stopRouter } from "./controller";
+import { checkRouterConfig, installRouter, sendRouter, setupWorkspace, setRouterEffort, setRouterModel, stopRouter } from "./controller";
 import { addRequest, configure, forgetSession, useRouter } from "./ledger";
 import { decideProposal, runTool } from "./tools";
 import { loadSettings } from "../settings";
@@ -51,9 +51,38 @@ describe("Router in Task Center",()=>{
     expect(starts).not.toHaveBeenCalled();
   });
 
+  it("checks Router upgrades without prompting and rechecks on explicit update", async () => {
+    const { prefs: previous, entries } = useRouter.getState();
+    const prefs = { ...previous, path: "/path/to/router" };
+    useRouter.setState({ prefs });
+    const preview = createMockBridge("router-update");
+    const validate = vi.spyOn(mock, "routerWorkspaceValidate").mockImplementation(preview.routerWorkspaceValidate);
+    try {
+      const expected = { path: prefs.path, updates: [".agents/skills/helm-router/SKILL.md"] };
+      expect(await checkRouterConfig(false)).toEqual(expected);
+      expect(validate).toHaveBeenCalledWith(prefs.path, expect.arrayContaining([path]), false);
+      useRouter.setState({ busy: "turn" });
+      await expect(checkRouterConfig(true)).rejects.toThrow();
+      expect(validate).toHaveBeenCalledTimes(1);
+      useRouter.setState({ busy: undefined });
+      expect(await checkRouterConfig(true)).toEqual(expected);
+      expect((await checkRouterConfig(false)).updates).toEqual([]);
+      expect(useRouter.getState().prefs).toBe(prefs);
+      expect(useRouter.getState().entries).toBe(entries);
+      expect(cli).not.toHaveBeenCalled();
+      expect(workerCalls).not.toHaveBeenCalled();
+    } finally {
+      useRouter.setState({ busy: undefined, prefs: previous });
+      validate.mockRestore();
+    }
+  });
+
   it("sends one ordinary prompt, keeps the task page open, and summarizes only on click",async()=>{
     const prompt="请在 app 新建会话检查登录";
+    const validate = vi.spyOn(mock, "routerWorkspaceValidate");
     await sendRouter(prompt);
+    expect(validate).toHaveBeenCalledWith(useRouter.getState().prefs.path, expect.any(Array), true);
+    validate.mockRestore();
     expect(sessionStarts.mock.calls.some(([args])=>args.router && args.model==="sonnet" && args.effort==="high" && args.pinEffort===true)).toBe(true);
     expect(last().answer).toContain("[[session:");
     expect(last().jobs).toHaveLength(1);

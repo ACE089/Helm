@@ -21,7 +21,7 @@ import {
   readRelativeFileReference,
   referenceAt,
 } from "./file-navigation";
-import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
+import { filterSymbolMatches, SymbolMatchesPicker } from "./SymbolMatchesPicker";
 
 function file(path: string): WorkspaceFileEntry {
   return { name: path.split("/").pop()!, path, isDir: false, size: 1, isHidden: false };
@@ -301,6 +301,18 @@ describe("findMatches", () => {
     expect(findMatches(["a+b [x] (y) $1 \\d"], "[x] (y)").count).toBe(1);
     expect(findMatches(["abc"], "").count).toBe(0);
     expect(findMatches(["İstanbul"], "stan").count).toBe(1);
+  });
+
+  it("supports optional caseSensitive and wholeWord matching modes", () => {
+    const lines = ["const Foo = foo + foobar + myFoo;"];
+    const cs = findMatches(lines, "foo", { caseSensitive: true });
+    expect(Array.from(cs.columns)).toEqual([12, 18]);
+
+    const ww = findMatches(lines, "foo", { wholeWord: true });
+    expect(Array.from(ww.columns)).toEqual([6, 12]);
+
+    const both = findMatches(lines, "foo", { caseSensitive: true, wholeWord: true });
+    expect(Array.from(both.columns)).toEqual([12]);
   });
 });
 
@@ -1704,6 +1716,69 @@ describe("SymbolMatchesPicker ownerType and confidence rendering", () => {
     expect(html).toContain("NestedRunner");
     expect(html.match(/ImportExecutor/g)).toHaveLength(2); // row filename + active path footer only
     expect(html.match(/opacity-75/g)).toHaveLength(1);
+    // Compact 2-match dialog omits the filter input bar
+    expect(html).not.toContain('aria-label="过滤符号匹配结果"');
+  });
+
+  it("renders a quick-filter input for 4+ symbol matches and filters by filename, ownerType, snippet, or line", () => {
+    const matches = [
+      {
+        path: "src/service/OrderService.java",
+        name: "OrderService.java",
+        line: 24,
+        lineText: "order.process(ctx);",
+        matchStart: 6,
+        matchEnd: 13,
+        isDeclaration: false,
+        ownerType: "OrderService",
+      },
+      {
+        path: "src/service/BillingService.java",
+        name: "BillingService.java",
+        line: 88,
+        lineText: "billing.process(invoice);",
+        matchStart: 8,
+        matchEnd: 15,
+        isDeclaration: false,
+        ownerType: "BillingService",
+      },
+      {
+        path: "src/worker/RetryWorker.java",
+        name: "RetryWorker.java",
+        line: 102,
+        lineText: "runner.process(job);",
+        matchStart: 7,
+        matchEnd: 14,
+        isDeclaration: false,
+        ownerType: "RetryWorker",
+      },
+      {
+        path: "src/test/OrderServiceTest.java",
+        name: "OrderServiceTest.java",
+        line: 15,
+        lineText: "svc.process(mockReq);",
+        matchStart: 4,
+        matchEnd: 11,
+        isDeclaration: false,
+        ownerType: "OrderServiceTest",
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      createElement(SymbolMatchesPicker, {
+        symbol: "process",
+        mode: "usages",
+        matches,
+        onChoose: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(html).toContain('aria-label="过滤符号匹配结果"');
+
+    expect(filterSymbolMatches(matches, "billing").map((m) => m.name)).toEqual(["BillingService.java"]);
+    expect(filterSymbolMatches(matches, "order :15").map((m) => m.name)).toEqual(["OrderServiceTest.java"]);
+    expect(filterSymbolMatches(matches, "mockReq").map((m) => m.line)).toEqual([15]);
+    expect(filterSymbolMatches(matches, "nonexistent")).toEqual([]);
   });
 });
 

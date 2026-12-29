@@ -251,6 +251,8 @@ export interface TabState {
   injectedAttachments?: AttachmentItem[][];
   startingPrompt: string | null;
   sending?: "waiting" | "reconnecting";
+  /** True while loading/restoring an existing session or reconnecting an idle session without a prompt turn. */
+  restoring?: boolean;
   live: boolean;
   lastActiveAt: number;
   /** Timestamp of creation or last real conversation activity (not changed by clicking/selecting the tab). */
@@ -805,6 +807,7 @@ export interface AppState {
       fromHistory?: boolean;
       sourceLocation?: FileNavLocation;
       rightTabId?: string;
+      launcherTabId?: string;
       preloaded?: WorkspaceFileContent;
     },
   ) => Promise<boolean>;
@@ -2074,6 +2077,7 @@ function flushEvents() {
         injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
         live: event.kind === "exit" || startFailed || recycleStaleTab ? false : tab.live,
         ...(ended || startFailed || event.kind === "exit" ? { sending: undefined } : {}),
+        ...(event.kind === "acp_ready" || startFailed || event.kind === "exit" ? { restoring: false } : {}),
         ...(startFailed ? { startingPrompt: null } : {}),
         ...(event.kind === "exit" ? { startingPrompt: null, authStale: false } : {}),
         ...(recycleStaleTab ? { authStale: false, lastQuotaOrAuthError: false } : {}),
@@ -2339,6 +2343,7 @@ function makeTab(
   const mode = overrides.mode ?? settings.defaultMode;
   const harness = overrides.harness ?? (settings.defaultHarness === "recent" ? recentHarness : settings.defaultHarness);
   const now = Date.now();
+  const resolvedUpdatedAt = overrides.updatedAt ?? overrides.lastActiveAt ?? now;
   return normalizeTabQueuedIds({
     harness,
     acpConfig: freshAcpConfig(loadAcpDefaults(), harness),
@@ -2354,7 +2359,6 @@ function makeTab(
     startingPrompt: null,
     live: false,
     lastActiveAt: now,
-    updatedAt: overrides.updatedAt ?? overrides.lastActiveAt ?? now,
     draft: "",
     segments: [],
     attachments: [],
@@ -2367,6 +2371,7 @@ function makeTab(
       cliMode: mode === "bypass" ? "default" : mode,
     }),
     ...overrides,
+    updatedAt: resolvedUpdatedAt,
   });
 }
 
@@ -4703,7 +4708,7 @@ export const useApp = create<AppState>((set, get) => {
           const resumeSessionId = latestTab.chat.sessionId ? nativeSessionId(harness, latestTab.chat.sessionId) : null;
 
           set(s => withTab(s, tabId, t => ({
-            ...t, live: true, acpConfig: liveMergedConfig, acpSkipPermissions: targetTurbo,
+            ...t, live: true, restoring: true, acpConfig: liveMergedConfig, acpSkipPermissions: targetTurbo,
             chat: reduceChat(t.chat, { kind: "local_status", status: "starting" }, Date.now()),
           })));
           await bridge.acpStart({
@@ -4721,6 +4726,7 @@ export const useApp = create<AppState>((set, get) => {
             withTab(s, tabId, (t) => ({
               ...t,
               live: false,
+              restoring: false,
               acpConfig: previousConfig,
               acpSkipPermissions: previousSkip,
             })),
@@ -5504,7 +5510,8 @@ export const useApp = create<AppState>((set, get) => {
 
     openSession: async (summary, initialAcpConfig) => {
       if (routerPath(summary.cwd)) return get().showToast(msg("请从全局任务进入 Router"), "warn");
-      const { cwd, title, modifiedAtMs: updatedAt, harness = "claude" } = summary;
+      const { cwd, title, harness = "claude" } = summary;
+      const updatedAt = summary.modifiedAtMs ?? 0;
       const state = get();
       const existing = Object.values(state.tabs).find(tab =>
         tab.chat.sessionId === summary.id && tab.harness === harness &&
@@ -5523,7 +5530,7 @@ export const useApp = create<AppState>((set, get) => {
       const id = newTabId();
       const acp = isAcp(harness);
       const tab = makeTab({
-        id, cwd, title, harness, updatedAt,
+        id, cwd, title, harness, updatedAt, restoring: true,
         ...(acp ? { acpConfig: initialAcpConfig ? { ...initialAcpConfig }
           : resumedAcpConfig(state.acpDefaults, harness) }
           : { task: { restored: true } }),
@@ -5542,7 +5549,10 @@ export const useApp = create<AppState>((set, get) => {
       hydrateTabDraftIfEmpty(id, sKey);
       restoreSessionWorkbenchAndSideDrafts(id, sKey, harness, cwd);
       if (acp) {
-        await startLiveProcess(id);
+        const started = await startLiveProcess(id);
+        if (!started) {
+          set((s) => withTab(s, id, (t) => (t.restoring ? { ...t, restoring: false } : t)));
+        }
         return;
       }
       const loading = restoreHistory(id, summary);
@@ -6317,7 +6327,7 @@ export const useApp = create<AppState>((set, get) => {
         return get().showToast(msg("此运行环境不支持文件引用，消息仍在队列中"), "warn");
       }
       const operation = tab.task?.routerQueue?.[currentIndex];
-      if (operation && ["pending","running"].includes(groupOf(tab) ?? "")) {
+      if (operation && (["pending","running"].includes(groupOf(tab) ?? "") || tab.chat.status === "starting")) {
         return get().showToast(msg("Router 派发的消息将在独立轮次执行，请等待当前轮结束"), "info");
       }
       if (operation && !canReserve(get(),targetId)) return get().showToast(msg("运行名额已满，消息仍在队列中"),"info");
@@ -6698,6 +6708,7 @@ export const useApp = create<AppState>((set, get) => {
             images: [],
             composerHistory: null,
             lastError: false,
+            restoring: false,
             task:startTask(t,Date.now()),
             startingPrompt: optimisticPrompt,
             sending: "waiting",
@@ -6788,7 +6799,7 @@ export const useApp = create<AppState>((set, get) => {
             preparation.provisionalItems.add(end);
           }
           return {
-            ...restoreInjectedFields(t), live: false, startingPrompt: null, sending: undefined, lastError: false,
+            ...restoreInjectedFields(t), live: false, restoring: false, startingPrompt: null, sending: undefined, lastError: false,
             task: { ...t.task, paused: true }, chat,
           };
         }));
@@ -6844,7 +6855,7 @@ export const useApp = create<AppState>((set, get) => {
       } catch (error) {
         if ((error as { code?: string })?.code === "not_running") {
           set(state => withTab(state, tabId, t => ({
-            ...t, live: false, startingPrompt: null,
+            ...t, live: false, restoring: false, startingPrompt: null,
             chat: reduceChat(t.chat, { kind: "local_cancel" }, Date.now()),
           })));
           return;
@@ -7099,6 +7110,7 @@ export const useApp = create<AppState>((set, get) => {
         withTab(state, tabId, (tab) => ({
           ...restoreInjectedFields(tab),
           live: false,
+          restoring: false,
           startingPrompt: null,
         })),
       );
@@ -8497,7 +8509,10 @@ export const useApp = create<AppState>((set, get) => {
             rightPanel,
             opts?.sourceLocation?.rightTabId ?? opts?.rightTabId,
           );
-          const opened = openWorkbenchTab(sidePanel, rightPanel, "files");
+          const targetLauncher = opts?.launcherTabId
+            ? rightPanel.tabs.find((t) => t.id === opts.launcherTabId && t.kind === "launcher")
+            : undefined;
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "files", targetLauncher);
           const targetId = opened.rightPanel.activeId;
 
           if (!opts?.fromHistory) {
@@ -10018,7 +10033,7 @@ export async function sendScheduledMessage(
         acpConfig: { ...runtime.acpConfig },
         modelTouched: runtime.model !== null,
         effortTouched: !!runtime.effort,
-        updatedAt: matchedSummary.modifiedAtMs || Date.now(),
+        updatedAt: matchedSummary.modifiedAtMs ?? 0,
         task: { restored: true, paused: true },
         chat: createChatState({
           cwd,
@@ -10260,10 +10275,14 @@ async function startLiveProcess(
       if (launch.cancelled || !useApp.getState().tabs[tabId]) return false;
       cancelledMainProcesses.delete(tabId);
       const started = await launchLiveProcess(tabId, launch, onBeforeStart, options);
-      if (!started && !launch.cancelled) dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+      if (!started && !launch.cancelled) {
+        useApp.setState((s) => withTab(s, tabId, (t) => (t.restoring ? { ...t, restoring: false } : t)));
+        dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+      }
       return started;
     } catch (error) {
       if (!launch.cancelled) {
+        useApp.setState((s) => withTab(s, tabId, (t) => (t.restoring ? { ...t, restoring: false } : t)));
         dispatchLocal(tabId, { kind: "local_status", status: "idle" });
         failTask(tabId, errorText(error));
         notice(tabId, msg("消息未发出：{error}", { error: errorText(error) }));
@@ -10399,9 +10418,9 @@ async function launchLiveProcess(
     mainStarting.delete(tabId);
     restoreInjectedPromptsToQueue(tabId);
     useApp.setState((s) => withTab(s, tabId, (t) => {
-      if (!isAcp(t.harness) || !t.chat.acp?.replay) return { ...t, live: false };
+      if (!isAcp(t.harness) || !t.chat.acp?.replay) return { ...t, live: false, restoring: false };
       const { replay: _replay, ...acp } = t.chat.acp;
-      return { ...t, live: false, chat: { ...t.chat, acp } };
+      return { ...t, live: false, restoring: false, chat: { ...t.chat, acp } };
     }));
     dispatchLocal(tabId, { kind: "local_interrupt", active: false });
     dispatchLocal(tabId, { kind: "local_status", status: "idle" });
@@ -10541,7 +10560,7 @@ async function sendQueuedPrompt(
     if (restoreOnFailure) restorePrompt();
   });
   try {
-    useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,sending:"waiting",task:{...startTask(t,Date.now()),routerJob:operation ?? undefined, scheduleRunId: options?.scheduleRunId},
+    useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,restoring:false,sending:"waiting",task:{...startTask(t,Date.now()),routerJob:operation ?? undefined, scheduleRunId: options?.scheduleRunId},
       chat: { ...t.chat, status: "starting" },
     })));
     let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
@@ -10629,6 +10648,7 @@ function restoreHistory(id:string, source?: SessionSummary): Promise<boolean> {
   const pending = loadingHistory.get(id);
   if (pending) return pending;
   const load = async () => {
+    useApp.setState((s) => withTab(s, id, (t) => (t.restoring ? t : { ...t, restoring: true })));
     if (isAcp(tab.harness)) {
       if (!await startLiveProcess(id)) return false;
       if (useApp.getState().tabs[id]?.chat.status==="starting") {
@@ -10659,13 +10679,14 @@ function restoreHistory(id:string, source?: SessionSummary): Promise<boolean> {
       if (!current.cwd && cwd && useApp.getState().activeTabId === id) void useApp.getState().refreshExtensions(cwd);
       void useApp.getState().syncTabSubagents(id);
     }
-    useApp.setState(s=>withTab(s,id,t=>({...t,task:{...t.task,restored:false}})));
+    useApp.setState(s=>withTab(s,id,t=>({...t,restoring:false,task:{...t.task,restored:false}})));
     return true;
   };
   const promise = load().catch(error=>{
     useApp.getState().showToast(errorText(error),"error");
     return false;
   }).finally(() => {
+    useApp.setState((s) => withTab(s, id, (t) => (t.restoring ? { ...t, restoring: false } : t)));
     loadingHistory.delete(id);
     notifyScheduleWake();
   });
@@ -11333,10 +11354,20 @@ export function prepareWorker(ref:Reference, model?:string, effort?:string): Tab
     return existing;
   }
   if (nativeId && !hasCapability(harness, "session.resume")) throw new Error(msg("此运行环境不支持恢复会话"));
-  if (nativeId && !state.sessions.some(s=>s.harness===harness && s.id===nativeId && s.cwd===cwd))
+  const matchedSummary = nativeId
+    ? state.sessions.find(s=>s.harness===harness && s.id===nativeId && s.cwd===cwd)
+    : undefined;
+  if (nativeId && !matchedSummary)
     throw new Error(msg("目标会话已不存在"));
   if (!nativeId && ref.tabId) throw new Error(msg("原会话已关闭"));
-  const tab = makeTab({ id:newTabId(), cwd, harness, title:ref.title },state.settings,defaultNewChatModelAndEffort(state));
+  const tab = makeTab(
+    {
+      id:newTabId(), cwd, harness, title:ref.title,
+      ...(matchedSummary ? { updatedAt: matchedSummary.modifiedAtMs ?? 0 } : {}),
+    },
+    state.settings,
+    defaultNewChatModelAndEffort(state),
+  );
   if (nativeId) {
     tab.chat = createChatState({harness,cwd,sessionId:nativeId});
     tab.task = {restored:true,paused:true};
@@ -11392,7 +11423,7 @@ export function dispatchWorker(id:string, message:string, operation:string) {
   const state = useApp.getState();
   const tab = state.tabs[id];
   if (!tab || !message.trim()) throw new Error(msg("目标会话或消息无效"));
-  const inQueue = !!(tab.queuedPrompts.length || groupOf(tab)==="pending" || groupOf(tab)==="running");
+  const inQueue = !!(tab.queuedPrompts.length || groupOf(tab)==="pending" || groupOf(tab)==="running" || tab.chat.status === "starting");
   const ready = canLaunchTab(state,tab);
   const wait = !inQueue && ready && !canReserve(state,id);
   const status = wait ? "waiting" : "queued";

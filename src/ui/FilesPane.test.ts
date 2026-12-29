@@ -890,6 +890,7 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     const tab = useApp.getState().tabs[tabId];
 
     const launcherHtml = renderToStaticMarkup(createElement(RightWorkbenchPane, { tab }));
+    expect(launcherHtml).toContain("搜索工作区文件…");
     expect(launcherHtml).toContain("Git");
     expect(launcherHtml).toContain("查看文件");
     expect(launcherHtml).toContain("浏览工作区目录树、搜索并预览文件内容");
@@ -947,6 +948,51 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     expect(activeFilesTab?.fileRevealRequest?.path).toBe("src/App.tsx");
     expect(activeFilesTab?.fileRevealRequest?.line).toBe(12);
     expect(activeFilesTab?.fileRevealRequest?.endLine).toBe(15);
+  });
+
+  it("replaces or closes the launcher tab when opening a file from launcher search", async () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
+    useApp.getState().newChat("/Users/demo/workspace");
+    const tabId = useApp.getState().activeTabId!;
+
+    // Case 1: review + launcher -> opening a file replaces launcher in-place with files
+    useApp.getState().openReviewTab(tabId);
+    useApp.getState().openRightLauncher(tabId);
+    let panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs.map((t) => t.kind)).toEqual(["review", "launcher"]);
+    const firstLauncherId = panel.activeId;
+
+    const openedFromSecond = await useApp.getState().openFileInWorkbench("src/App.tsx", {
+      tabId,
+      knownRelative: true,
+      launcherTabId: firstLauncherId,
+      line: 25,
+    });
+    expect(openedFromSecond).toBe(true);
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs.map((t) => t.kind)).toEqual(["review", "files"]);
+    const filesTab = panel.tabs[1];
+    expect(panel.activeId).toBe(filesTab.id);
+    expect(filesTab.fileRevealRequest?.path).toBe("src/App.tsx");
+    expect(filesTab.fileRevealRequest?.line).toBe(25);
+
+    // Case 2: review + files + launcher -> opening another file reuses files and removes launcher
+    useApp.getState().openRightLauncher(tabId);
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs.map((t) => t.kind)).toEqual(["review", "files", "launcher"]);
+    const secondLauncherId = panel.activeId;
+
+    const openedExisting = await useApp.getState().openFileInWorkbench("package.json", {
+      tabId,
+      knownRelative: true,
+      launcherTabId: secondLauncherId,
+    });
+    expect(openedExisting).toBe(true);
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs.map((t) => t.kind)).toEqual(["review", "files"]);
+    expect(panel.activeId).toBe(filesTab.id);
+    expect(panel.tabs[1].fileRevealRequest?.path).toBe("package.json");
+    expect(panel.tabs[1].fileTabs?.map((f) => f.path)).toEqual(["src/App.tsx", "package.json"]);
   });
 
   it("manages parallel secondary file tabs (open, switch with scroll restore, reorder, close) under one files tab", async () => {

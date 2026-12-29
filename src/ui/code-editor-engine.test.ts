@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   EditorHistory,
   applyAutoPairInput,
+  applyCutCurrentLine,
   applyDeleteLines,
   applyDuplicateLines,
   applyLineEnding,
@@ -15,6 +16,7 @@ import {
   applyToggleLineComment,
   detectIndentStyle,
   detectLineEnding,
+  extractCurrentLineForCopy,
   isValidIdentifierName,
   lineCommentPrefix,
   normalizeToLf,
@@ -198,6 +200,32 @@ describe("code-editor-engine", () => {
       text: "Foo bar baz FOO",
       count: 1,
     });
+    expect(applyReplaceAll("foo foobar barfoo foo", "foo", "baz", false, true)).toEqual({
+      text: "baz foobar barfoo baz",
+      count: 2,
+    });
+    expect(applyReplaceAll("Foo foo foobar", "foo", "baz", true, true)).toEqual({
+      text: "Foo baz foobar",
+      count: 1,
+    });
+  });
+
+  it("copies and cuts the full current line when selection is collapsed (VS Code / IDEA ergonomics)", () => {
+    const code = "first line\nsecond line\nthird line";
+    expect(extractCurrentLineForCopy(code, 14)).toBe("second line\n");
+    expect(extractCurrentLineForCopy(code, code.length)).toBe("third line\n");
+    expect(extractCurrentLineForCopy("", 0)).toBe("");
+
+    const cutMiddle = applyCutCurrentLine(code, 14);
+    expect(cutMiddle).toEqual({
+      clipboardText: "second line\n",
+      edit: {
+        text: "first line\nthird line",
+        selectionStart: 11,
+        selectionEnd: 11,
+      },
+    });
+    expect(applyCutCurrentLine("", 0)).toBeNull();
   });
 
   it("coalesces rapid typing into undo steps and separates structural edits", () => {

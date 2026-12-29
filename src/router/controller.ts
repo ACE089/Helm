@@ -116,6 +116,13 @@ export function setRouterEffort(harness:HarnessId, effort:string) {
   configure({efforts});
 }
 
+export async function checkRouterConfig(apply: boolean) {
+  const { prefs, busy } = useRouter.getState();
+  if (!prefs.path) throw new Error(msg("请先选择工作区文件夹"));
+  if (apply && busy) throw new Error(msg("请先结束当前 Router 对话轮次"));
+  return bridge.routerWorkspaceValidate(prefs.path, protectedPaths(), apply);
+}
+
 export async function setupWorkspace(parent:string,name?:string) {
   const {prefs,busy}=useRouter.getState();
   if(busy) throw new Error(msg("请先结束当前 Router 对话轮次"));
@@ -308,7 +315,7 @@ export async function previewTitles() {
   try {
     await close();
     if (stale()) return;
-    const cwd = await bridge.routerWorkspaceValidate(prefs.path, protectedPaths());
+    const { path: cwd } = await bridge.routerWorkspaceValidate(prefs.path, protectedPaths(), true);
     if (stale()) return;
     const { candidates, prompt } = await prepareTitles();
     if (stale()) return;
@@ -344,7 +351,7 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
   useRouter.setState({titlePreview:undefined,activity:msg("正在连接 {agent}", { agent: harness==="claude"?"Claude":harness==="codex"?"Codex":"Antigravity" }),
     ...(summary?{}:{draft:"",draftAttachments:[],turnAttachments})});
   try {
-    const cwd=await bridge.routerWorkspaceValidate(prefs.path,protectedPaths());
+    const { path: cwd } = await bridge.routerWorkspaceValidate(prefs.path, protectedPaths(), true);
     await shuttingDown;
     if (stale()) return;
     const thread=useRouter.getState().prefs.threads[harness];

@@ -492,4 +492,83 @@ describe("code navigation lifecycle", () => {
       expect.objectContaining({ line: 1 }),
     );
   });
+
+  it("reuses fileViewerCache on Cmd+Click without redundant readWorkspaceFile IPC", async () => {
+    const { fileViewerCache } = await import("./file-viewer-cache");
+    fileViewerCache.clear();
+    const cachedDoc: WorkspaceFileContent = {
+      path: "src/TargetService.java",
+      name: "TargetService.java",
+      size: 64,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "public class TargetService {\n    public void run() {}\n}\n",
+      mediaType: null,
+      imageData: null,
+      language: "java",
+      stamp: "stamp-hot-1",
+    };
+    fileViewerCache.set("/workspace", cachedDoc.path, {
+      stamp: "stamp-hot-1",
+      content: cachedDoc,
+      lines: cachedDoc.content!.split("\n"),
+      maxLineChars: 30,
+      highlightedLines: null,
+      highlightedComplete: false,
+    });
+
+    harness.referenceAt.mockReturnValue({
+      start: 0,
+      end: 13,
+      query: "TargetService",
+      typeName: "TargetService",
+    });
+    harness.search.mockResolvedValue([
+      { path: "src/TargetService.java", name: "TargetService.java", isDir: false, isHidden: false, size: 64 },
+    ]);
+    harness.javaDeclarationLine.mockReturnValue(1);
+
+    const render = await mount();
+    const nav = render();
+    nav.handleCodeClick(pointer(20, true));
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+    expect(harness.readFile).not.toHaveBeenCalled();
+    expect(harness.open).toHaveBeenCalledWith(
+      "src/TargetService.java",
+      expect.objectContaining({ preloaded: cachedDoc, line: 1 }),
+    );
+    fileViewerCache.clear();
+  });
+
+  it("suppresses Cmd+hover DOM lookups during rapid scroll bursts and resumes cleanly once scroll settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const render = await mount();
+      const nav = render();
+
+      // Establish pointer inside with Cmd held
+      nav.handleCodeMouseMove(pointer(20, true));
+      expect(harness.referenceAt).toHaveBeenCalledTimes(1);
+      for (const cb of Array.from(frames.values())) cb(0);
+      frames.clear();
+
+      // Rapid scroll burst (2 events within 80ms) activates scroll-burst hover suppression
+      container.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(16);
+      container.dispatchEvent(new Event("scroll"));
+
+      // Mousemove during active burst does NOT invoke expensive referenceAt lookups
+      nav.handleCodeMouseMove(pointer(40, true));
+      nav.handleCodeMouseMove(pointer(60, true));
+      expect(harness.referenceAt).toHaveBeenCalledTimes(1);
+
+      // Once scroll settles (>90ms), hover re-evaluates cleanly once
+      vi.advanceTimersByTime(100);
+      expect(harness.referenceAt).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

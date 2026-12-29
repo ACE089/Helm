@@ -4028,6 +4028,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   handleJumpToWorkspaceFile(wsPath, line, true, newTab)
                 }
                 onJumpToTurn={handleJumpToTurn}
+                onAfterMutate={refreshGit}
               />
             )}
           </FileChangeRow>

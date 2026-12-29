@@ -131,6 +131,7 @@ import {
   runDetectHarness,
   runDetectLocalClaude,
   runRefreshGuard,
+  searchSettingsSectionIds,
   SettingsPage,
 } from "./SettingsPage";
 
@@ -162,16 +163,52 @@ describe("Settings UX & accessibility regressions", () => {
     expect(html).toContain('aria-label="平铺列表" aria-pressed="false"');
   });
 
-  it("offers separate activity and count limits with an off switch in Appearance", () => {
-    const html = renderSection("appearance");
-    expect(html).toContain('role="group" aria-label="自动收起较早的会话"');
-    expect(html).toContain("按天数");
-    expect(html).toContain("按数量");
-    expect(html).not.toContain('aria-label="最近活动天数"');
-    expect(renderSection("appearance", { sessionFold: { mode: "days", days: 14, count: 12 } }))
-      .toContain("收起超过 14 天没有活动的会话");
-    expect(renderSection("appearance", { sessionFold: { mode: "count", days: 14, count: 12 } }))
-      .toContain("按最近活动时间保留前 12 个会话");
+  it("renders auto-collapse older sessions with dependent limits in General and not Appearance", () => {
+    const generalOff = renderSection("general");
+    expect(generalOff).toContain('role="group" aria-label="自动收起较早的会话"');
+    expect(generalOff).toContain("关闭");
+    expect(generalOff).toContain("按天数");
+    expect(generalOff).toContain("按数量");
+    expect(generalOff).not.toContain('aria-label="最近活动天数"');
+    expect(generalOff).not.toContain('aria-label="每个项目显示的会话数"');
+
+    const generalDays = renderSection("general", { sessionFold: { mode: "days", days: 14, count: 12 } });
+    expect(generalDays).toContain('aria-label="最近活动天数"');
+    expect(generalDays).toContain("收起超过 14 天没有活动的会话");
+
+    const generalCount = renderSection("general", { sessionFold: { mode: "count", days: 14, count: 12 } });
+    expect(generalCount).toContain('aria-label="每个项目显示的会话数"');
+    expect(generalCount).toContain("按最近活动时间保留前 12 个会话");
+
+    for (const mode of ["off", "days", "count"] as const) {
+      const appearanceHtml = renderSection("appearance", { sessionFold: { mode, days: 14, count: 12 } });
+      expect(appearanceHtml).not.toContain('role="group" aria-label="自动收起较早的会话"');
+      expect(appearanceHtml).not.toContain("自动收起较早的会话");
+      expect(appearanceHtml).not.toContain('aria-label="最近活动天数"');
+      expect(appearanceHtml).not.toContain('aria-label="每个项目显示的会话数"');
+    }
+  });
+
+  it("routes auto-collapse older sessions search keywords to General instead of Appearance", () => {
+    for (const query of [
+      "自动收起较早的会话",
+      "自动收起",
+      "较早的会话",
+      "最近活动天数",
+      "每个项目显示的会话数",
+      "按天数",
+      "按数量",
+      "older sessions",
+      "days",
+      "count",
+    ]) {
+      const matched = searchSettingsSectionIds(query);
+      expect(matched, query).toContain("general");
+      expect(matched, query).not.toContain("appearance");
+    }
+
+    expect(searchSettingsSectionIds("侧边栏布局")).toContain("appearance");
+    expect(searchSettingsSectionIds("项目卡片")).toContain("appearance");
   });
 
   it("keeps glass separate from the three appearance modes", () => {

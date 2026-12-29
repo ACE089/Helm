@@ -12,6 +12,8 @@ import {
   clearStaleCodeRefHovers,
   type CodeRefHoverHandle,
 } from "./code-hover-highlight";
+import { isVirtualDependencyPath } from "./file-path-resolver";
+import { fileViewerCache } from "./file-viewer-cache";
 import {
   caretOffsetAt,
   declarationLineForLanguage,
@@ -29,6 +31,8 @@ import {
 import { msg } from "../locale";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+const SCROLL_BURST_WINDOW_MS = 80;
+const SCROLL_HOVER_RESUME_MS = 90;
 
 function dirnameOf(path: string): string {
   const idx = path.lastIndexOf("/");
@@ -122,6 +126,9 @@ export function useCodeNavigation({
   const pointerRef = useRef<{ x: number; y: number; inside: boolean }>({ x: 0, y: 0, inside: false });
   const hoverRafRef = useRef<number | null>(null);
   const pendingHoverRef = useRef<{ x: number; y: number; target: Element | null } | null>(null);
+  const lastScrollAtRef = useRef(0);
+  const scrollBurstActiveRef = useRef(false);
+  const scrollResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const setCursorMode = useCallback(
     (mode: "" | "pointer" | "progress") => {
@@ -159,6 +166,14 @@ export function useCodeNavigation({
       hoverRafRef.current = null;
     }
     pendingHoverRef.current = null;
+  }, []);
+
+  const clearScrollBurstTimer = useCallback(() => {
+    if (scrollResumeTimerRef.current !== null) {
+      clearTimeout(scrollResumeTimerRef.current);
+      scrollResumeTimerRef.current = null;
+    }
+    scrollBurstActiveRef.current = false;
   }, []);
 
   const clearHoverVisual = useCallback(() => {
@@ -298,29 +313,32 @@ export function useCodeNavigation({
     pickerSourceLineRef.current = undefined;
     navSeqRef.current += 1;
     setNavMod(false);
+    clearScrollBurstTimer();
     clearReferenceHover();
     setCursorMode("");
     clearStaleCodeRefHovers(containerRef.current);
-  }, [cwd, tabId, rightTabId, sourcePath, clearReferenceHover, containerRef, setCursorMode, setNavMod]);
+  }, [cwd, tabId, rightTabId, sourcePath, clearReferenceHover, clearScrollBurstTimer, containerRef, setCursorMode, setNavMod]);
 
   useEffect(() => {
     if (!active) {
       pointerRef.current.inside = false;
       setNavMod(false);
+      clearScrollBurstTimer();
       clearReferenceHover();
       setCursorMode("");
       clearStaleCodeRefHovers(containerRef.current);
     }
-  }, [active, clearReferenceHover, containerRef, setCursorMode, setNavMod]);
+  }, [active, clearReferenceHover, clearScrollBurstTimer, containerRef, setCursorMode, setNavMod]);
 
   useEffect(
     () => () => {
       setNavMod(false);
+      clearScrollBurstTimer();
       clearReferenceHover();
       setCursorMode("");
       clearStaleCodeRefHovers(containerRef.current);
     },
-    [clearReferenceHover, containerRef, setCursorMode, setNavMod],
+    [clearReferenceHover, clearScrollBurstTimer, containerRef, setCursorMode, setNavMod],
   );
 
   useEffect(
@@ -374,6 +392,26 @@ export function useCodeNavigation({
     };
     const onScroll = () => {
       clearReferenceHover();
+      const now = Date.now();
+      const isBurst = now - lastScrollAtRef.current <= SCROLL_BURST_WINDOW_MS;
+      lastScrollAtRef.current = now;
+      if (!isBurst) return;
+      scrollBurstActiveRef.current = true;
+      if (scrollResumeTimerRef.current !== null) {
+        clearTimeout(scrollResumeTimerRef.current);
+      }
+      scrollResumeTimerRef.current = setTimeout(() => {
+        scrollResumeTimerRef.current = null;
+        scrollBurstActiveRef.current = false;
+        if (!active || !navModActiveRef.current || !pointerRef.current.inside) return;
+        const containerEl = containerRef.current;
+        if (!containerEl) return;
+        const { x, y } = pointerRef.current;
+        const target = document.elementFromPoint(x, y);
+        if (target && containerEl.contains(target)) {
+          evaluateHoverAt(x, y, target);
+        }
+      }, SCROLL_HOVER_RESUME_MS);
     };
     const onMouseLeave = () => {
       pointerRef.current.inside = false;
@@ -421,6 +459,9 @@ export function useCodeNavigation({
         if (refHoverRef.current || hoverRafRef.current !== null || lastMissRef.current !== null) {
           clearReferenceHover();
         }
+        return;
+      }
+      if (scrollBurstActiveRef.current) {
         return;
       }
       const cached = refHoverRef.current;
@@ -477,6 +518,17 @@ export function useCodeNavigation({
     [cwd, tabId],
   );
 
+  const readTargetFile = useCallback(
+    async (targetCwd: string, path: string): Promise<WorkspaceFileContent> => {
+      const cached = fileViewerCache.get(targetCwd, path);
+      if (cached && (isVirtualDependencyPath(path) || cached.stamp !== null)) {
+        return cached.content;
+      }
+      return bridge.readWorkspaceFile(targetCwd, path);
+    },
+    [],
+  );
+
   const openFileAtLine = useCallback(
     async (
       path: string,
@@ -496,7 +548,7 @@ export function useCodeNavigation({
         return;
       }
       try {
-        const data = await bridge.readWorkspaceFile(cwd, path);
+        const data = await readTargetFile(cwd, path);
         if (!isNavigationCurrent(seq, expectedSourcePath)) return;
         void useApp.getState().openFileInWorkbench(path, {
           tabId,
@@ -516,7 +568,7 @@ export function useCodeNavigation({
         }
       }
     },
-    [cwd, isNavigationCurrent, onJumpSameFileLine, rightTabId, tabId],
+    [cwd, isNavigationCurrent, onJumpSameFileLine, readTargetFile, rightTabId, tabId],
   );
 
   const openTarget = useCallback(
@@ -530,7 +582,7 @@ export function useCodeNavigation({
     ) => {
       if (!cwd || !tabId) return;
       try {
-        const data = preloaded ?? await bridge.readWorkspaceFile(cwd, path);
+        const data = preloaded ?? await readTargetFile(cwd, path);
         if (!isNavigationCurrent(seq, expectedSourcePath)) return;
         let line: number | undefined;
         if (data.content != null) {
@@ -605,7 +657,7 @@ export function useCodeNavigation({
         }
       }
     },
-    [cwd, isNavigationCurrent, openFileAtLine, rightTabId, tabId],
+    [cwd, isNavigationCurrent, openFileAtLine, readTargetFile, rightTabId, tabId],
   );
 
   const tryResolveExternalDep = useCallback(

@@ -1,16 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
 import type { TabState } from "../app-store";
 import { createMockBridge } from "../bridge/mock";
 import { formatSessionIdForCopy } from "../harness";
-import { nextMenuItemIndex, shouldHandleSidebarMenuEscape } from "./Sidebar";
+import { nextMenuItemIndex, SessionRow, shouldHandleSidebarMenuEscape, type SessionRowProps } from "./Sidebar";
 import {
+  canStartInlineRename,
   collectProjectGroupEntries,
   computeMenuPosition,
   disambiguateProjectParents,
+  INLINE_RENAME_DRAG_THRESHOLD_PX,
   planProjectArchive,
+  resolveInlineRenameCommit,
   summarizeGroupStatus,
 } from "./sidebar-entries";
-import type { EntryStatus } from "../sidebar-order";
+import type { Entry, EntryStatus } from "../sidebar-order";
 
 const withStatus = (...statuses: EntryStatus[]) => statuses.map((status) => ({ status }));
 
@@ -246,5 +251,339 @@ describe("mock resolveSessionPath", () => {
       "/Users/demo/.pi/agent/sessions/demo/pi-1.jsonl",
     );
     expect(await mock.resolveSessionPath!("plugin.acme", "native-1", null)).toBeNull();
+  });
+});
+
+function findElements(node: ReactNode, predicate: (el: ReactElement<Record<string, unknown>>) => boolean): ReactElement<Record<string, unknown>>[] {
+  const results: ReactElement<Record<string, unknown>>[] = [];
+  const visit = (current: ReactNode) => {
+    if (Array.isArray(current)) {
+      current.forEach(visit);
+      return;
+    }
+    if (!isValidElement<Record<string, unknown>>(current)) return;
+    if (predicate(current)) results.push(current);
+    visit(current.props.children as ReactNode);
+  };
+  visit(node);
+  return results;
+}
+
+function renderSessionRowTree(props: SessionRowProps) {
+  let tree!: ReactElement<Record<string, unknown>>;
+  function Harness() {
+    tree = SessionRow(props) as ReactElement<Record<string, unknown>>;
+    return tree;
+  }
+  const html = renderToStaticMarkup(createElement(Harness));
+  return { tree, html };
+}
+
+const sampleEntry: Entry = {
+  harness: "antigravity",
+  key: "session-demo-1",
+  sessionId: "session-demo-1",
+  title: "Inspect auth flow",
+  cwd: "/path/to/workspace",
+  projectName: "workspace",
+  time: 1_700_000_000_000,
+  tabId: "tab-1",
+  summary: null,
+  status: "live",
+  live: true,
+  pinned: false,
+  archived: false,
+};
+
+function makeSessionRowProps(patch: Partial<SessionRowProps> = {}): SessionRowProps {
+  return {
+    entry: sampleEntry,
+    title: sampleEntry.title,
+    projectSubtitle: "workspace",
+    tooltip: `${sampleEntry.title}\nworkspace · /path/to/workspace`,
+    active: true,
+    canClickRename: true,
+    editing: false,
+    editingValue: "",
+    menuOpen: false,
+    reorderEnabled: true,
+    now: 1_700_000_060_000,
+    outerRef: () => {},
+    onSelect: vi.fn(),
+    onStartRename: vi.fn(),
+    onToggleArchive: vi.fn(),
+    onOpenMenu: vi.fn(),
+    onEditChange: vi.fn(),
+    onCommitRename: vi.fn(),
+    onCancelRename: vi.fn(),
+    onPointerDragStart: vi.fn(),
+    ...patch,
+  };
+}
+
+describe("inline session title rename guards", () => {
+  const baseClick = {
+    canRename: true,
+    editing: false,
+    menuOpen: false,
+    dragging: false,
+    button: 0,
+    detail: 1,
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    clientX: 120,
+    clientY: 40,
+    hasSelection: false,
+    pointerDown: {
+      x: 120,
+      y: 40,
+      canRename: true,
+      menuOpen: false,
+      button: 0,
+      modified: false,
+    },
+  };
+
+  it("allows only a clean primary single-click on an already-active title", () => {
+    expect(canStartInlineRename(baseClick)).toBe(true);
+    expect(canStartInlineRename({ ...baseClick, detail: 0, pointerDown: null })).toBe(true);
+    expect(
+      canStartInlineRename({
+        ...baseClick,
+        clientX: 120 + INLINE_RENAME_DRAG_THRESHOLD_PX - 2,
+        clientY: 40,
+      }),
+    ).toBe(true);
+  });
+
+  it("blocks accidental rename on inactive cards, drags, modifiers, multi-clicks, open menus, and selections", () => {
+    expect(canStartInlineRename({ ...baseClick, canRename: false })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, editing: true })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, menuOpen: true })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, dragging: true })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, button: 1 })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, button: 2 })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, detail: 2 })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, metaKey: true })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, ctrlKey: true })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, altKey: true })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, shiftKey: true })).toBe(false);
+    expect(canStartInlineRename({ ...baseClick, hasSelection: true })).toBe(false);
+    expect(
+      canStartInlineRename({
+        ...baseClick,
+        clientX: 120 + INLINE_RENAME_DRAG_THRESHOLD_PX,
+        clientY: 40,
+      }),
+    ).toBe(false);
+    expect(
+      canStartInlineRename({
+        ...baseClick,
+        pointerDown: { ...baseClick.pointerDown, canRename: false },
+      }),
+    ).toBe(false);
+    expect(
+      canStartInlineRename({
+        ...baseClick,
+        pointerDown: { ...baseClick.pointerDown, menuOpen: true },
+      }),
+    ).toBe(false);
+    expect(
+      canStartInlineRename({
+        ...baseClick,
+        pointerDown: { ...baseClick.pointerDown, modified: true },
+      }),
+    ).toBe(false);
+  });
+
+  it("skips no-op commits and guards clearing titles without a custom alias", () => {
+    expect(resolveInlineRenameCommit("Inspect auth flow", "Inspect auth flow", false)).toEqual({
+      shouldCommit: false,
+      nextTitle: "Inspect auth flow",
+    });
+    expect(resolveInlineRenameCommit("  Inspect auth flow  ", "Inspect auth flow", true)).toEqual({
+      shouldCommit: false,
+      nextTitle: "Inspect auth flow",
+    });
+    expect(resolveInlineRenameCommit("   ", "Inspect auth flow", false)).toEqual({
+      shouldCommit: false,
+      nextTitle: "",
+    });
+    expect(resolveInlineRenameCommit("   ", "Custom alias", true)).toEqual({
+      shouldCommit: true,
+      nextTitle: "",
+    });
+    expect(resolveInlineRenameCommit("  Updated title  ", "Inspect auth flow", false)).toEqual({
+      shouldCommit: true,
+      nextTitle: "Updated title",
+    });
+  });
+});
+
+describe("SessionRow single-click inline rename behavior", () => {
+  it("shrink-wraps the click-to-rename target to the title text only and marks renameable only when active", () => {
+    const activeRow = renderSessionRowTree(makeSessionRowProps({ active: true, canClickRename: true }));
+    const activeTitle = findElements(activeRow.tree, (el) => "data-session-title" in el.props)[0];
+    expect(activeTitle).toBeDefined();
+    expect(activeTitle.props["data-renameable"]).toBe("true");
+    const titleClasses = String(activeTitle.props.className).split(/\s+/);
+    expect(titleClasses).toContain("sidebar-label");
+    expect(titleClasses).toContain("max-w-full");
+    expect(titleClasses).toContain("truncate");
+    expect(titleClasses).not.toContain("flex-1");
+    expect(titleClasses).not.toContain("w-full");
+
+    const inactiveRow = renderSessionRowTree(makeSessionRowProps({ active: false, canClickRename: false }));
+    const inactiveTitle = findElements(inactiveRow.tree, (el) => "data-session-title" in el.props)[0];
+    expect(inactiveTitle.props["data-renameable"]).toBeUndefined();
+
+    const hiddenMainRow = renderSessionRowTree(makeSessionRowProps({ active: true, canClickRename: false }));
+    const hiddenMainTitle = findElements(hiddenMainRow.tree, (el) => "data-session-title" in el.props)[0];
+    expect(hiddenMainTitle.props["data-renameable"]).toBeUndefined();
+  });
+
+  it("triggers rename on clean active title click without hijacking inactive card selection or drags", () => {
+    const onSelectActive = vi.fn();
+    const onStartRenameActive = vi.fn();
+    const activeRow = renderSessionRowTree(
+      makeSessionRowProps({ active: true, onSelect: onSelectActive, onStartRename: onStartRenameActive }),
+    );
+    const activeTitle = findElements(activeRow.tree, (el) => "data-session-title" in el.props)[0];
+    const onMouseDown = activeTitle.props.onMouseDown as (e: Record<string, unknown>) => void;
+    const onClick = activeTitle.props.onClick as (e: Record<string, unknown>) => void;
+
+    const stopPropagation = vi.fn();
+    const fakeTarget = { contains: () => false };
+    onMouseDown({ clientX: 80, clientY: 20, button: 0, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false });
+    onClick({
+      clientX: 81,
+      clientY: 20,
+      button: 0,
+      detail: 1,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      currentTarget: fakeTarget,
+      stopPropagation,
+    });
+    expect(onStartRenameActive).toHaveBeenCalledTimes(1);
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+
+    // Dragged pointer release must NOT enter rename mode.
+    const dragStopProp = vi.fn();
+    onMouseDown({ clientX: 80, clientY: 20, button: 0, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false });
+    onClick({
+      clientX: 90,
+      clientY: 20,
+      button: 0,
+      detail: 1,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      currentTarget: fakeTarget,
+      stopPropagation: dragStopProp,
+    });
+    expect(onStartRenameActive).toHaveBeenCalledTimes(1);
+    expect(dragStopProp).not.toHaveBeenCalled();
+
+    // Clicking an unselected card's title must let the click bubble to select the card, never rename.
+    const onSelectInactive = vi.fn();
+    const onStartRenameInactive = vi.fn();
+    const inactiveRow = renderSessionRowTree(
+      makeSessionRowProps({
+        active: false,
+        canClickRename: false,
+        onSelect: onSelectInactive,
+        onStartRename: onStartRenameInactive,
+      }),
+    );
+    const inactiveTitle = findElements(inactiveRow.tree, (el) => "data-session-title" in el.props)[0];
+    const inactiveStopProp = vi.fn();
+    (inactiveTitle.props.onMouseDown as (e: Record<string, unknown>) => void)({
+      clientX: 80, clientY: 20, button: 0, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
+    });
+    (inactiveTitle.props.onClick as (e: Record<string, unknown>) => void)({
+      clientX: 80,
+      clientY: 20,
+      button: 0,
+      detail: 1,
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      currentTarget: fakeTarget,
+      stopPropagation: inactiveStopProp,
+    });
+    expect(onStartRenameInactive).not.toHaveBeenCalled();
+    expect(inactiveStopProp).not.toHaveBeenCalled();
+  });
+
+  it("keeps the inline input aligned with the title typography, preserves project subtitle, and settles Enter/Escape/blur cleanly", () => {
+    const onCommitEnter = vi.fn();
+    const onCancelEnter = vi.fn();
+    const editingRow = renderSessionRowTree(
+      makeSessionRowProps({
+        editing: true,
+        editingValue: "Renamed session",
+        projectSubtitle: "workspace",
+        onCommitRename: onCommitEnter,
+        onCancelRename: onCancelEnter,
+      }),
+    );
+    expect(editingRow.html).toContain("sidebar-label sidebar-title-input");
+    expect(editingRow.html).toContain("workspace");
+
+    const input = findElements(editingRow.tree, (el) => el.type === "input")[0];
+    expect(input).toBeDefined();
+    expect(input.props["aria-label"]).toBe("重命名会话");
+
+    // IME composing Enter is ignored.
+    (input.props.onKeyDown as (e: Record<string, unknown>) => void)({
+      key: "Enter",
+      keyCode: 229,
+      nativeEvent: { isComposing: true, keyCode: 229 },
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    expect(onCommitEnter).not.toHaveBeenCalled();
+
+    // Real Enter commits once and prevents a duplicate commit on subsequent blur.
+    (input.props.onKeyDown as (e: Record<string, unknown>) => void)({
+      key: "Enter",
+      keyCode: 13,
+      nativeEvent: { isComposing: false, keyCode: 13 },
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    (input.props.onBlur as () => void)();
+    expect(onCommitEnter).toHaveBeenCalledTimes(1);
+    expect(onCancelEnter).not.toHaveBeenCalled();
+
+    // Escape cancels once and suppresses commit on subsequent blur.
+    const onCommitEsc = vi.fn();
+    const onCancelEsc = vi.fn();
+    const escRow = renderSessionRowTree(
+      makeSessionRowProps({
+        editing: true,
+        editingValue: "Draft",
+        onCommitRename: onCommitEsc,
+        onCancelRename: onCancelEsc,
+      }),
+    );
+    const escInput = findElements(escRow.tree, (el) => el.type === "input")[0];
+    (escInput.props.onKeyDown as (e: Record<string, unknown>) => void)({
+      key: "Escape",
+      keyCode: 27,
+      nativeEvent: { isComposing: false, keyCode: 27 },
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    });
+    (escInput.props.onBlur as () => void)();
+    expect(onCancelEsc).toHaveBeenCalledTimes(1);
+    expect(onCommitEsc).not.toHaveBeenCalled();
   });
 });

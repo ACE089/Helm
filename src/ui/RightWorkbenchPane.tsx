@@ -4,9 +4,13 @@ import { createPortal } from "react-dom";
 import { TabStrip, type StripTab } from "./TabStrip";
 import { HoverHighlight } from "./SelectionMotion";
 import { MAIN_CHAT_TAB, useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
+import { bridge } from "../bridge";
+import type { WorkspaceFileEntry } from "../bridge/types";
+import { formatDisplayPath } from "../git/path-format";
 import { harnessLabel, isAcp } from "../harness";
+import { FileTypeBadge } from "./FileTypeBadge";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
-import { isImeComposing } from "./ime";
+import { isImeComposing, useImeGuard } from "./ime";
 import {
   IconChevronRight,
   IconFile,
@@ -21,6 +25,7 @@ import {
   IconSparkles,
   IconSubagent,
   IconTerminal,
+  IconX,
 } from "./Icons";
 import { BackgroundTasksPane } from "./BackgroundTasksPane";
 import { FilesPane } from "./FilesPane";
@@ -56,7 +61,45 @@ interface LauncherEntry {
   kind: LauncherKind;
   title: string;
   subtitle: string;
-  keywords: string;
+}
+
+const LAUNCHER_SEARCH_DEBOUNCE_MS = 160;
+const LAUNCHER_LINE_SUFFIX_RE =
+  /^(.*?)(?::(\d+)(?::\d+|[-–](\d+))?|#L(\d+)(?:-L?(\d+))?)$/i;
+
+export interface ParsedLauncherFileQuery {
+  query: string;
+  line?: number;
+  endLine?: number;
+}
+
+export function parseLauncherFileQuery(raw: string): ParsedLauncherFileQuery {
+  const trimmed = raw.trim().replaceAll("\\", "/");
+  if (!trimmed) return { query: "" };
+  const match = LAUNCHER_LINE_SUFFIX_RE.exec(trimmed);
+  if (match) {
+    const base = match[1].trim();
+    const rawStart = match[2] ?? match[4];
+    const rawEnd = match[3] ?? match[5];
+    const start = Number.parseInt(rawStart, 10);
+    if (base && Number.isFinite(start) && start > 0) {
+      const parsedEnd = rawEnd ? Number.parseInt(rawEnd, 10) : undefined;
+      const endLine =
+        parsedEnd !== undefined && Number.isFinite(parsedEnd) && parsedEnd >= start
+          ? parsedEnd
+          : undefined;
+      return {
+        query: base,
+        line: start,
+        ...(endLine !== undefined ? { endLine } : {}),
+      };
+    }
+  }
+  return { query: trimmed };
+}
+
+export function shouldIncludeHiddenFiles(query: string): boolean {
+  return query.startsWith(".") || query.includes("/.");
 }
 
 function getLauncherEntries(): LauncherEntry[] {
@@ -65,31 +108,26 @@ function getLauncherEntries(): LauncherEntry[] {
       kind: "review",
       title: "Git",
       subtitle: msg("管理分支、提交与推送，查看工作区和会话改动"),
-      keywords: "改动 review git diff changes 代码 审查 多仓库",
     },
     {
       kind: "files",
       title: msg("查看文件"),
       subtitle: msg("浏览工作区目录树、搜索并预览文件内容"),
-      keywords: "查看文件 files explorer tree 目录 文件 浏览 搜索 预览",
     },
     {
       kind: "side_chat",
       title: msg("侧边聊天"),
       subtitle: msg("在不打断主对话的情况下开启独立 /btw 对话"),
-      keywords: "侧边聊天 side chat btw 提问 副对话",
     },
     {
       kind: "subagents",
       title: msg("子智能体"),
       subtitle: msg("查看当前会话中活跃与已结束的子智能体及完整对话"),
-      keywords: "子智能体 子代理 subagent agent 协作 后台任务",
     },
     {
       kind: "terminal",
       title: msg("终端"),
       subtitle: msg("在当前工作区运行命令和交互式程序"),
-      keywords: "终端 terminal shell zsh bash 命令行 控制台",
     },
   ];
 }
@@ -550,11 +588,21 @@ export function RightWorkbenchPane({
       ) : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
+          cwd={tab.cwd}
           allowSideChat={allowSideChat}
           allowSubagents={allowSubagents}
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
+          onOpenFile={(path, line, endLine) => {
+            void useApp.getState().openFileInWorkbench(path, {
+              tabId: tab.id,
+              knownRelative: true,
+              launcherTabId: activeTab.id,
+              ...(line !== undefined ? { line } : {}),
+              ...(endLine !== undefined ? { endLine } : {}),
+            });
+          }}
           onCancel={() => closeRightTab(activeTab.id, tab.id)}
           onToggleFullscreen={() => {
             if (!autoFullscreen) toggleRightPanelFullscreen(tab.id);
@@ -655,55 +703,121 @@ export function RightWorkbenchPane({
 
 function LauncherView({
   tabId,
+  cwd,
   allowSideChat,
   allowSubagents,
   launcherTabId,
   fullscreen,
   onChoose,
+  onOpenFile,
   onCancel,
   onToggleFullscreen,
 }: {
   tabId: string;
+  cwd: string;
   allowSideChat: boolean;
   allowSubagents: boolean;
   launcherTabId: string;
   fullscreen: boolean;
   onChoose: (kind: LauncherKind) => void;
+  onOpenFile: (path: string, line?: number, endLine?: number) => void;
   onCancel: () => void;
   onToggleFullscreen: () => void;
 }) {
   const lang = useUiLanguage();
   const [query, setQuery] = useState("");
+  const [results, setResults] = useState<WorkspaceFileEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [composing, setComposing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const searchSeqRef = useRef(0);
+  const imeGuard = useImeGuard();
+
+  const hasWorkspace = cwd.trim().length > 0;
+  const parsedQuery = useMemo(() => parseLauncherFileQuery(query), [query]);
+  const searchTerm = parsedQuery.query;
+  const isSearching = hasWorkspace && searchTerm.length > 0;
+
+  const entries = useMemo(
+    () =>
+      getLauncherEntries().filter((entry) => {
+        if (entry.kind === "side_chat" && !allowSideChat) return false;
+        if (entry.kind === "subagents" && !allowSubagents) return false;
+        return true;
+      }),
+    [allowSideChat, allowSubagents, lang],
+  );
+
+  const itemCount = isSearching ? results.length : entries.length;
 
   useEffect(() => {
+    searchSeqRef.current += 1;
     setQuery("");
+    setResults([]);
+    setLoading(false);
+    setError(null);
     setSelectedIndex(0);
+    setComposing(false);
     inputRef.current?.focus();
-  }, [tabId, launcherTabId]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const entries = getLauncherEntries().filter((entry) => {
-      if (entry.kind === "side_chat" && !allowSideChat) return false;
-      if (entry.kind === "subagents" && !allowSubagents) return false;
-      return true;
-    });
-    if (!q) return entries;
-    return entries.filter(
-      (entry) =>
-        entry.title.toLowerCase().includes(q) ||
-        entry.subtitle.toLowerCase().includes(q) ||
-        entry.keywords.toLowerCase().includes(q),
-    );
-  }, [query, allowSideChat, allowSubagents, lang]);
+  }, [tabId, launcherTabId, cwd]);
 
   useEffect(() => {
-    if (selectedIndex >= filtered.length) {
-      setSelectedIndex(Math.max(0, filtered.length - 1));
+    const seq = ++searchSeqRef.current;
+    setResults([]);
+    setSelectedIndex(0);
+    setError(null);
+    if (!hasWorkspace || !searchTerm) {
+      setLoading(false);
+      return;
     }
-  }, [filtered.length, selectedIndex]);
+    if (composing) {
+      setLoading(true);
+      return;
+    }
+    if (!bridge?.searchWorkspaceFiles) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    const timer = setTimeout(() => {
+      bridge
+        .searchWorkspaceFiles(cwd, searchTerm, shouldIncludeHiddenFiles(searchTerm))
+        .then((found) => {
+          if (searchSeqRef.current !== seq) return;
+          setResults(found.filter((entry) => !entry.isDir));
+          setLoading(false);
+        })
+        .catch((err: unknown) => {
+          if (searchSeqRef.current !== seq) return;
+          setError(err instanceof Error ? err.message : String(err));
+          setLoading(false);
+        });
+    }, LAUNCHER_SEARCH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [cwd, hasWorkspace, searchTerm, composing]);
+
+  useEffect(() => {
+    if (selectedIndex >= itemCount) {
+      setSelectedIndex(Math.max(0, itemCount - 1));
+    }
+  }, [itemCount, selectedIndex]);
+
+  useEffect(() => {
+    if (!isSearching) return;
+    listRef.current
+      ?.querySelector<HTMLElement>(`[data-index="${selectedIndex}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [isSearching, selectedIndex, results]);
+
+  const openResult = (entry: WorkspaceFileEntry | undefined) => {
+    if (!entry) return;
+    onOpenFile(entry.path, parsedQuery.line, parsedQuery.endLine);
+  };
 
   const handleBlankDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
@@ -714,57 +828,152 @@ function LauncherView({
   return (
     <div
       onDoubleClick={handleBlankDoubleClick}
-      className="workbench-launcher flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 py-6"
+      className="workbench-launcher flex min-h-0 flex-1 flex-col items-center overflow-hidden px-6 py-6"
     >
-      <div className={`my-auto w-full ${fullscreen ? "max-w-[540px]" : "max-w-[460px]"}`}>
-        <div className="flex h-11 items-center gap-2.5 rounded-[10px] border border-line bg-surface px-3.5 transition-colors focus-within:border-line-strong">
-          <IconSearch size={16} className="shrink-0 text-muted" />
-          <input
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            ref={inputRef}
-            type="text"
-            autoFocus
-            value={query}
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setSelectedIndex(0);
-            }}
-            onKeyDown={(event) => {
-              if (isImeComposing(event)) return;
-              if (event.key === "ArrowDown") {
-                event.preventDefault();
-                if (filtered.length > 0) {
-                  setSelectedIndex((prev) => (prev + 1) % filtered.length);
+      <div
+        className={`my-auto flex w-full flex-col ${
+          fullscreen
+            ? "h-[min(520px,100%)] max-w-[540px]"
+            : "h-[min(420px,100%)] max-w-[460px]"
+        }`}
+      >
+        {hasWorkspace && (
+          <div className="flex h-11 shrink-0 items-center gap-2.5 rounded-[10px] border border-line bg-surface px-3.5 transition-colors focus-within:border-line-strong">
+            <IconSearch size={16} className="shrink-0 text-muted" />
+            <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              autoComplete="off"
+              ref={inputRef}
+              type="text"
+              autoFocus
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setSelectedIndex(0);
+              }}
+              onCompositionStart={() => {
+                imeGuard.onCompositionStart();
+                setComposing(true);
+              }}
+              onCompositionEnd={() => {
+                imeGuard.onCompositionEnd();
+                setComposing(false);
+              }}
+              onKeyDown={(event) => {
+                if (imeGuard.isImeEvent(event)) return;
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  if (itemCount > 0) {
+                    setSelectedIndex((prev) => (prev + 1) % itemCount);
+                  }
+                } else if (event.key === "ArrowUp") {
+                  event.preventDefault();
+                  if (itemCount > 0) {
+                    setSelectedIndex((prev) => (prev - 1 + itemCount) % itemCount);
+                  }
+                } else if (event.key === "Enter") {
+                  event.preventDefault();
+                  if (isSearching) {
+                    if (!loading && !composing) {
+                      openResult(results[selectedIndex] ?? results[0]);
+                    }
+                  } else {
+                    const target = entries[selectedIndex] ?? entries[0];
+                    if (target) onChoose(target.kind);
+                  }
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  if (query) {
+                    setQuery("");
+                    setSelectedIndex(0);
+                  } else {
+                    onCancel();
+                  }
                 }
-              } else if (event.key === "ArrowUp") {
-                event.preventDefault();
-                if (filtered.length > 0) {
-                  setSelectedIndex((prev) => (prev - 1 + filtered.length) % filtered.length);
-                }
-              } else if (event.key === "Enter") {
-                event.preventDefault();
-                const target = filtered[selectedIndex] ?? filtered[0];
-                if (target) onChoose(target.kind);
-              } else if (event.key === "Escape") {
-                event.preventDefault();
-                onCancel();
-              }
-            }}
-            placeholder={msg("搜索功能或打开新标签…")}
-            className="surface-label w-full bg-transparent text-ink outline-none placeholder:text-subtle"
-          />
-        </div>
+              }}
+              placeholder={msg("搜索工作区文件…")}
+              aria-label={msg("搜索文件")}
+              className="surface-label min-w-0 flex-1 bg-transparent text-ink outline-none placeholder:text-subtle"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery("");
+                  setSelectedIndex(0);
+                  inputRef.current?.focus();
+                }}
+                title={msg("清空搜索")}
+                aria-label={msg("清空搜索")}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <IconX size={13} />
+              </button>
+            )}
+          </div>
+        )}
 
-        <div className="relative isolate mt-3 flex flex-col gap-0.5" role="listbox" aria-label={msg("新建工作台标签选项")}>
+        <div
+          ref={listRef}
+          className={`relative isolate flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto ${hasWorkspace ? "mt-3" : ""}`}
+          role="listbox"
+          aria-label={isSearching ? msg("文件搜索结果") : msg("新建工作台标签选项")}
+        >
           <HoverHighlight />
-          {filtered.length === 0 ? (
-            <div className="surface-meta px-3 py-4 text-center text-muted">
-              {msg("未找到匹配的工作台功能")}
-            </div>
+          {isSearching ? (
+            loading || composing ? (
+              <div className="surface-meta flex items-center justify-center gap-2 px-3 py-8 text-muted">
+                <span className="spinner !h-3.5 !w-3.5" />
+                <span>{msg("正在搜索文件…")}</span>
+              </div>
+            ) : error ? (
+              <div className="surface-meta px-3 py-6 text-center text-danger">
+                {msg("搜索失败：{error}", { error })}
+              </div>
+            ) : results.length === 0 ? (
+              <div className="surface-meta px-3 py-8 text-center text-muted">
+                {msg("未找到匹配的文件")}
+              </div>
+            ) : (
+              results.map((entry, idx) => {
+                const active = idx === selectedIndex;
+                const formatted = formatDisplayPath(entry.path);
+                return (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    data-index={idx}
+                    title={entry.path}
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => openResult(entry)}
+                    className={`menu-option flex w-full shrink-0 items-center gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-colors ${
+                      active ? "bg-hover/65 text-ink" : "text-ink"
+                    } ${entry.isHidden ? "opacity-80" : ""}`}
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center">
+                      <FileTypeBadge fileName={entry.name} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="surface-label block truncate text-ink">
+                        {formatted.fileName}
+                      </span>
+                      {formatted.compactDir && (
+                        <span className="surface-meta mt-0.5 block truncate font-mono text-subtle">
+                          {formatted.compactDir}
+                        </span>
+                      )}
+                    </span>
+                    {active && <IconChevronRight size={15} className="shrink-0 text-muted" />}
+                  </button>
+                );
+              })
+            )
           ) : (
-            filtered.map((entry, idx) => {
+            entries.map((entry, idx) => {
               const active = idx === selectedIndex;
               return (
                 <button
@@ -774,7 +983,7 @@ function LauncherView({
                   aria-selected={active}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => onChoose(entry.kind)}
-                  className={`menu-option flex w-full items-center gap-3.5 rounded-[10px] px-3.5 py-3 text-left transition-colors ${
+                  className={`menu-option flex w-full shrink-0 items-center gap-3.5 rounded-[10px] px-3.5 py-3 text-left transition-colors ${
                     active ? "bg-hover/65 text-ink" : "text-ink"
                   }`}
                 >

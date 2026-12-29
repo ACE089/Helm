@@ -210,6 +210,34 @@ body[data-helm-dragging="true"] .project-avatar-edit {
   .project-total { display: none; }
   .project-total-short { display: flex; }
 }
+.sidebar-row[data-active="true"] .sidebar-title-text[data-renameable="true"] {
+  cursor: text;
+  transition: text-decoration-color 120ms var(--ease-out);
+}
+.sidebar-row[data-active="true"] .sidebar-title-text[data-renameable="true"]:hover {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--ink) 32%, transparent);
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+body[data-helm-dragging="true"] .sidebar-row[data-active="true"] .sidebar-title-text[data-renameable="true"] {
+  cursor: grabbing;
+  text-decoration: none;
+}
+.sidebar-title-input {
+  display: block;
+  flex-shrink: 0;
+  width: calc(100% + 6px);
+  min-width: 0;
+  margin: -1px -3px;
+  padding: 1px 3px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--canvas);
+  color: var(--ink-strong);
+  outline: none;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 55%, var(--line-strong));
+}
 .sidebar-row:not([data-active]):is(:focus-visible, :has(:focus-visible), [data-menu-open="true"]) {
   background-color: var(--nav-hover);
 }

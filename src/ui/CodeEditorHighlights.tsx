@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BracketMatch, DocumentSymbolAnalysis } from "./code-editor-decorations";
 import {
   CodeHighlightLayer,
@@ -41,14 +41,18 @@ interface Props extends Pick<CodeEditorSurfaceProps,
   hasSelection: boolean;
 }
 
-/** Keep layout reads and scroll updates local to the decoration layer. */
+/** Keep layout reads and scroll updates local to the decoration layer without tearing down observers on virtual scroll. */
 export const CodeEditorHighlights = memo(function CodeEditorHighlights(props: Props) {
   const [rects, setRects] = useState<OverlayHighlightRect[]>([]);
-  useLayoutEffect(() => {
+  const propsRef = useRef(props);
+  propsRef.current = props;
+  const windowRef = useRef({ first: -1, last: -1 });
+
+  const measure = useCallback((force: boolean) => {
     const {
       codeSelectionRef, startIndex, endIndex, wrapLines, offsets, chunkSize, rowHeight,
       findHighlights: find, analysis, bracket, hasSelection,
-    } = props;
+    } = propsRef.current;
     const root = codeSelectionRef.current;
     const stage = root?.parentElement;
     const container = stage?.closest<HTMLElement>(".code-viewer");
@@ -58,84 +62,123 @@ export const CodeEditorHighlights = memo(function CodeEditorHighlights(props: Pr
     const lineAt = (y: number) => offsets
       ? Math.max(0, lowerBound(offsets.length, y + 1, (i) => offsets[i]) - 1)
       : Math.max(0, Math.floor(y / rowHeight));
-    let first = -1;
-    let last = -1;
-    const measure = (force: boolean) => {
-      const y = container.scrollTop - 8;
-      const top = lineAt(y);
-      const bottom = lineAt(y + container.clientHeight);
-      if (!force && (first === startIndex || top >= first + 4) && (last === endIndex || bottom < last - 4)) return;
-      first = Math.max(startIndex, top - 16);
-      last = Math.min(endIndex, bottom + 17);
+    const y = container.scrollTop - 8;
+    const top = lineAt(y);
+    const bottom = lineAt(y + container.clientHeight);
+    const { first: prevFirst, last: prevLast } = windowRef.current;
+    if (
+      !force &&
+      prevFirst >= startIndex &&
+      prevLast <= endIndex &&
+      (prevFirst === startIndex || top >= prevFirst + 4) &&
+      (prevLast === endIndex || bottom < prevLast - 4)
+    ) {
+      return;
+    }
+    const first = Math.max(startIndex, top - 16);
+    const last = Math.min(endIndex, bottom + 17);
+    windowRef.current = { first, last };
 
-      const lineElement = (index: number) => index >= first && index < last
-        ? editorLineElement(root, index - startIndex, chunkSize, wrapLines)
-        : null;
-      const specs: LineRangeHighlightSpec[] = [];
-      if (find && find.length > 0) {
-        const add = (i: number) => {
-          const el = lineElement(find.lines[i]);
-          if (!el) return;
-          const start = find.columns[i];
-          specs.push({ lineEl: el, start, end: start + find.length, kind: i === find.activeIndex ? "find-active" : "find" });
-        };
-        const start = lowerBound(find.lines.length, first, (i) => find.lines[i]);
-        for (let i = start; i < find.lines.length && find.lines[i] < last && specs.length < 1500; i++) {
-          if (i !== find.activeIndex) add(i);
-        }
-        if (find.activeIndex >= 0 && find.activeIndex < find.lines.length) add(find.activeIndex);
+    const lineElement = (index: number) => index >= first && index < last
+      ? editorLineElement(root, index - startIndex, chunkSize, wrapLines)
+      : null;
+    const specs: LineRangeHighlightSpec[] = [];
+    if (find && find.length > 0) {
+      const add = (i: number) => {
+        const el = lineElement(find.lines[i]);
+        if (!el) return;
+        const start = find.columns[i];
+        specs.push({ lineEl: el, start, end: start + find.length, kind: i === find.activeIndex ? "find-active" : "find" });
+      };
+      const start = lowerBound(find.lines.length, first, (i) => find.lines[i]);
+      for (let i = start; i < find.lines.length && find.lines[i] < last && specs.length < 1500; i++) {
+        if (i !== find.activeIndex) add(i);
       }
-      if (occurrences && occurrences.length > 1) {
-        const start = lowerBound(occurrences.length, first + 1, (i) => occurrences[i].line);
-        for (let i = start; i < occurrences.length && occurrences[i].line <= last; i++) {
-          const occ = occurrences[i];
-          // A native selection already paints the active range.
-          if (occ.isActive ? hasSelection : specs.length >= 2500) continue;
-          const lineEl = lineElement(occ.line - 1);
-          if (!lineEl) continue;
-          const kind = occ.isActive
-            ? (occ.kind === "write" ? "word-active-write" : "word-active-read")
-            : (occ.kind === "write" ? "word-write" : "word-read");
-          specs.push({ lineEl, start: occ.start, end: occ.end, kind });
-        }
+      if (find.activeIndex >= 0 && find.activeIndex < find.lines.length) add(find.activeIndex);
+    }
+    if (occurrences && occurrences.length > 1) {
+      const start = lowerBound(occurrences.length, first + 1, (i) => occurrences[i].line);
+      for (let i = start; i < occurrences.length && occurrences[i].line <= last; i++) {
+        const occ = occurrences[i];
+        // A native selection already paints the active range.
+        if (occ.isActive ? hasSelection : specs.length >= 2500) continue;
+        const lineEl = lineElement(occ.line - 1);
+        if (!lineEl) continue;
+        const kind = occ.isActive
+          ? (occ.kind === "write" ? "word-active-write" : "word-active-read")
+          : (occ.kind === "write" ? "word-write" : "word-read");
+        specs.push({ lineEl, start: occ.start, end: occ.end, kind });
       }
-      if (bracket) {
-        const positions = bracket.matched && bracket.close ? [bracket.open, bracket.close] : [bracket.cursorBracket];
-        for (const { line, col } of positions) {
-          const lineEl = lineElement(line - 1);
-          if (lineEl) specs.push({
-            lineEl, start: col, end: col + 1, kind: bracket.matched ? "bracket-match" : "bracket-mismatch",
-          });
-        }
+    }
+    if (bracket) {
+      const positions = bracket.matched && bracket.close ? [bracket.open, bracket.close] : [bracket.cursorBracket];
+      for (const { line, col } of positions) {
+        const lineEl = lineElement(line - 1);
+        if (lineEl) specs.push({
+          lineEl, start: col, end: col + 1, kind: bracket.matched ? "bracket-match" : "bracket-mismatch",
+        });
       }
-      const next = measureHighlightRects(stage, specs);
-      setRects((prev) => highlightRectsEqual(prev, next) ? prev : next);
-    };
+    }
+    const next = measureHighlightRects(stage, specs);
+    setRects((prev) => highlightRectsEqual(prev, next) ? prev : next);
+  }, []);
 
+  // Re-measure synchronously when highlight inputs or visible virtual bounds change.
+  useLayoutEffect(() => {
     measure(true);
+  }, [
+    measure,
+    props.analysis,
+    props.bracket,
+    props.chunkSize,
+    props.codeLines,
+    props.endIndex,
+    props.findHighlights,
+    props.fullHighlightedLines,
+    props.hasSelection,
+    props.offsets,
+    props.rowHeight,
+    props.startIndex,
+    props.viewportHighlightSlice,
+    props.wrapLines,
+  ]);
+
+  // Keep passive scroll / ResizeObserver / font listeners stable across virtual scroll chunks.
+  useEffect(() => {
+    const root = propsRef.current.codeSelectionRef.current;
+    const stage = root?.parentElement;
+    const container = stage?.closest<HTMLElement>(".code-viewer");
+    if (!root || !stage || !container) return;
+
     let frame = 0;
     const scroll = () => {
-      if (!frame) frame = requestAnimationFrame(() => {
-        frame = 0;
-        measure(false);
-      });
+      if (!frame) {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          measure(false);
+        });
+      }
     };
     const resize = () => measure(true);
     let initial = true;
-    const observer = new ResizeObserver(() => {
-      if (!initial) resize();
-      initial = false;
-    });
-    observer.observe(container);
-    observer.observe(root);
-    container.addEventListener("scroll", scroll);
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (!initial) resize();
+            initial = false;
+          })
+        : null;
+    observer?.observe(container);
+    observer?.observe(root);
+    container.addEventListener("scroll", scroll, { passive: true });
     document.fonts?.addEventListener("loadingdone", resize);
     return () => {
       cancelAnimationFrame(frame);
-      observer.disconnect();
+      observer?.disconnect();
       container.removeEventListener("scroll", scroll);
       document.fonts?.removeEventListener("loadingdone", resize);
     };
-  }, [props]);
+  }, [measure, props.codeSelectionRef]);
+
   return <CodeHighlightLayer rects={rects} zIndexClass="z-[1]" />;
 });
