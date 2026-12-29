@@ -599,7 +599,7 @@ function buildSettingsSections(): {
       label: msg("通用"),
       subtitle: msg("配置运行环境、改动审查视图与快捷键"),
       keywords:
-        "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 自动收起 较早的会话 归档 按天数 按数量 最近活动天数 每个项目显示的会话数 process collapse older sessions days count start end general harness keyboard shortcut",
+        "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 自动收起 较早的会话 归档 按天数 按数量 最近活动天数 每个项目显示的会话数 防休眠 休眠 唤醒 保持唤醒 运行任务 定时任务 定时消息 sleep wake awake caffeinate schedule process collapse older sessions days count start end general harness keyboard shortcut",
       icon: <IconSettings size={15} />,
     },
     {
@@ -710,7 +710,7 @@ function filterSettingsSections<
       item.subtitle.toLowerCase().includes(q) ||
       item.keywords.toLowerCase().includes(q) ||
       (item.id === "general" &&
-        `${msg("界面语言")} ${msg("自动收起较早的会话")} ${msg("最近活动天数")} ${msg("每个项目显示的会话数")} ${msg("按天数")} ${msg("按数量")}`
+        `${msg("界面语言")} ${msg("自动收起较早的会话")} ${msg("最近活动天数")} ${msg("每个项目显示的会话数")} ${msg("按天数")} ${msg("按数量")} ${msg("运行任务时防止系统休眠")} ${msg("有定时任务时防止系统休眠")}`
           .toLowerCase()
           .includes(q)) ||
       (item.id === "claude" &&
@@ -1364,6 +1364,38 @@ export function SettingsPage() {
                       }
                     />
                   )}
+                </SettingCard>
+                <SettingCard>
+                  <SettingRow
+                    title={msg("运行任务时防止系统休眠")}
+                    description={msg("在 Helm 运行会话、自动化或后台任务时，让电脑保持唤醒状态（屏幕仍可正常熄屏）。")}
+                    control={
+                      <SettingSwitch
+                        ariaLabel={msg("运行任务时防止系统休眠")}
+                        checked={settings.preventSleepWhileRunning}
+                        onToggle={() =>
+                          updateSettings({
+                            preventSleepWhileRunning: !settings.preventSleepWhileRunning,
+                          })
+                        }
+                      />
+                    }
+                  />
+                  <SettingRow
+                    title={msg("有定时任务时防止系统休眠")}
+                    description={msg("存在已开启的定时消息或正在执行定时发送时，让电脑保持唤醒状态，以确保按时触发。")}
+                    control={
+                      <SettingSwitch
+                        ariaLabel={msg("有定时任务时防止系统休眠")}
+                        checked={settings.preventSleepForSchedules}
+                        onToggle={() =>
+                          updateSettings({
+                            preventSleepForSchedules: !settings.preventSleepForSchedules,
+                          })
+                        }
+                      />
+                    }
+                  />
                 </SettingCard>
                 <h3 className="flex items-center justify-between text-ink">
                   <span className="inline-flex items-center gap-2"><IconKeyboard size={15} className="text-muted" />{msg("快捷键")}</span>

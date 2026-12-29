@@ -16,7 +16,7 @@ import {
 } from "../scheduled-messages";
 import {
   HarnessIcon, IconArrowLeft, IconArrowRight, IconClock, IconFileDiff,
-  IconGitBranch, IconGitCommit, IconHistory, IconPaperclip, IconPause, IconPlay, IconPlus, IconSearch, IconTrash, IconX,
+  IconGitBranch, IconGitCommit, IconHistory, IconPaperclip, IconPause, IconPlay, IconPlus, IconSearch, IconSideChat, IconTrash, IconX,
 } from "./Icons";
 import { ScheduleEditor, ruleLabel, scheduleDate, type ScheduleSeed } from "./ScheduleEditor";
 import { SelectionThumb } from "./SelectionMotion";
@@ -138,7 +138,7 @@ function ScheduleRow({ plan, now, edit }: { plan: ScheduledMessage; now: number;
         </button>
         {sessionTargeted && targetAvailable && (
           <Action label={msg("打开原会话")} onClick={() => void openScheduledTarget(plan)}>
-            <IconArrowRight size={15} />
+            <IconSideChat size={15} />
           </Action>
         )}
         {plan.status !== "completed" && (

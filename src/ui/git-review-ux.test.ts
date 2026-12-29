@@ -418,6 +418,20 @@ describe("Git review UX regressions", () => {
       },
     };
 
+    for (const wsSourcePath of diskContentByPath.keys()) {
+      for (const partial of [{ truncated: true, size: 2 * 1024 * 1024 + 1 }, { stamp: null }]) {
+        const result = await revertWorkspaceDiffBlock({
+          cwd: "/path/to/workspace", wsSourcePath, hunk, block: blocks[0],
+          io: {
+            ...io,
+            readWorkspaceFile: async (cwd, path) => ({ ...await io.readWorkspaceFile(cwd, path), ...partial }),
+          },
+        });
+        expect(result.ok).toBe(false);
+      }
+    }
+    expect(written).toEqual([]);
+
     // Single-repo: revert only the second (added) block, leaving the first (modified) block intact.
     const singleRes = await revertWorkspaceDiffBlock({
       cwd: "/path/to/workspace",

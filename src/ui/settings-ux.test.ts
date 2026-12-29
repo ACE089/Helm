@@ -211,6 +211,23 @@ describe("Settings UX & accessibility regressions", () => {
     expect(searchSettingsSectionIds("项目卡片")).toContain("appearance");
   });
 
+  it("renders both sleep-prevention switches in General and routes search keywords to General", () => {
+    const htmlOff = renderSection("general");
+    expect(htmlOff).toContain('role="switch" aria-label="运行任务时防止系统休眠" aria-checked="false"');
+    expect(htmlOff).toContain('role="switch" aria-label="有定时任务时防止系统休眠" aria-checked="false"');
+
+    const htmlOn = renderSection("general", {
+      preventSleepWhileRunning: true,
+      preventSleepForSchedules: true,
+    });
+    expect(htmlOn).toContain('role="switch" aria-label="运行任务时防止系统休眠" aria-checked="true"');
+    expect(htmlOn).toContain('role="switch" aria-label="有定时任务时防止系统休眠" aria-checked="true"');
+
+    for (const query of ["防止系统休眠", "保持唤醒", "休眠", "定时任务", "sleep", "awake"]) {
+      expect(searchSettingsSectionIds(query), query).toContain("general");
+    }
+  });
+
   it("keeps glass separate from the three appearance modes", () => {
     const html = renderSection("appearance", { theme: "dark", liquidGlass: true });
     expect(html.match(/data-preview="(system|light|dark)"/g)).toHaveLength(3);

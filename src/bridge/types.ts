@@ -635,7 +635,7 @@ export interface WorkspaceFileContent {
   isBinary: boolean;
   isImage: boolean;
   truncated: boolean;
-  content: string | null;     // UTF-8 text when !isBinary (max 512 KB, UTF-8 char-boundary safe)
+  content: string | null;     // UTF-8 text when !isBinary (max 2 MB, UTF-8 char-boundary safe)
   mediaType: string | null;   // MIME for raster images and svg
   imageData: string | null;   // base64 for inline raster images <= 5 MB
   language: string | null;    // hint e.g. "typescript", "tsx", "rust", "json", "markdown", etc.
@@ -1431,4 +1431,5 @@ export interface Bridge {
   onFileDrop(handler: (paths: string[], position?: { x: number; y: number }) => void): Promise<() => void>;
   onFileDragState(handler: (dragging: boolean, position?: { x: number; y: number }) => void): Promise<() => void>;
   setWindowMaterial?(glass: boolean, dark: boolean): Promise<boolean>;
+  setSleepPrevention?(runningTasks: boolean, scheduledMessages: boolean): Promise<void>;
 }

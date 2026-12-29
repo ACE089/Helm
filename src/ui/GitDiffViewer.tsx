@@ -18,7 +18,10 @@ import {
   extractUnifiedEditableRuns,
   type EditableDiffRun,
 } from "../git/diff-inline-edit";
-import { applyRevertHunk } from "../git/hunk-revert";
+import {
+  beginDiffSave, diffDraftKey, discardDiffDraft, editDiffDraft, useDiffDrafts, type DiffBase,
+} from "../git/diff-drafts";
+import { applyRevertHunk, matchesWorkingHunks } from "../git/hunk-revert";
 import { formatDisplayPath } from "../git/path-format";
 import { buildSplitDiffRows } from "../git/split-diff";
 import { computeHunkWordDiffs, computeSplitWordDiffs } from "../git/word-diff";
@@ -82,7 +85,6 @@ import { DiffContextBlock, useDiffContextExpansion } from "./DiffContextBlock";
 import { SplitDiffView, UnifiedDiffRows, type DiffInlineEditProps } from "./DiffRows";
 import { formatDiffSplitLeftCss } from "./diff-split-resize";
 import { FilePicker } from "./FilePicker";
-import { confirmDiscardFileDrafts } from "./file-draft-registry";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { OverviewRuler } from "./OverviewRuler";
 import { gitStatusFileNameClass, gitStatusLabel, LineCounts } from "./ReviewVisuals";
@@ -207,6 +209,8 @@ export interface GitDiffViewerProps {
   loadDiffKey?: string;
   /** True when viewing a historical turn snapshot (disables working-tree mutations). */
   readOnlySnapshot?: boolean;
+  /** An unsaved buffer whose unstaged change has disappeared from Git. */
+  draftOnly?: boolean;
   /** Optional fallback source for expanding unchanged lines in cached historical diffs. */
   fallbackContextSource?: GitDiffContextSource | null;
   /** Callback when user clicks a provenance pill to jump back to originating chat turn. */
@@ -251,7 +255,8 @@ export async function revertWorkspaceDiffBlock({
     return { ok: false, reason: msg("文件内容已变化，请刷新 Diff 后重试") };
   }
   const fresh = await io.readWorkspaceFile(cwd, wsSourcePath);
-  if (fresh.content == null || fresh.isBinary) {
+  if (fresh.truncated) return { ok: false, reason: msg("文件超过 2 MB，仅支持预览") };
+  if (fresh.content == null || fresh.isBinary || !fresh.stamp) {
     return { ok: false, reason: msg("文件内容已变化，请刷新 Diff 后重试") };
   }
   const eol = detectLineEnding(fresh.content);
@@ -266,7 +271,7 @@ export async function revertWorkspaceDiffBlock({
       cwd,
       wsSourcePath,
       diskContent,
-      fresh.stamp ?? null,
+      fresh.stamp,
     );
     return {
       ok: true,
@@ -399,7 +404,7 @@ export function InlineGitDiffPreview({
     void bridge
       .readWorkspaceFile(cwd, wsSourcePath)
       .then((res) => {
-        if (fullFileLoadedKeyRef.current !== targetKey || res.content == null || res.isBinary) return;
+        if (fullFileLoadedKeyRef.current !== targetKey || res.truncated || res.content == null || res.isBinary || !res.stamp) return;
         setFullFileLines(splitFullFileLines(normalizeToLf(res.content)));
       })
       .catch(() => {});
@@ -453,6 +458,8 @@ export function InlineGitDiffPreview({
       activeFile.status !== "conflicted" &&
       !repo.mergeHead &&
       !diffData?.isBinary &&
+      !diffData?.isTruncated &&
+      fullFileLines !== null &&
       onAfterMutate &&
       bridge?.writeWorkspaceFile,
   );
@@ -829,6 +836,7 @@ export function GitDiffViewer({
   readOnlySnapshot = false,
   fallbackContextSource = null,
   onJumpToTurn,
+  draftOnly = false,
 }: GitDiffViewerProps) {
   const {
     showToast,
@@ -883,7 +891,8 @@ export function GitDiffViewer({
   const [activeHunkIdx, setActiveHunkIdx] = useState(0);
   const [topVisibleNewLine, setTopVisibleNewLine] = useState<number>(1);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const previousDiffKey = useRef(diffKey);
+  const viewKey = JSON.stringify([tabId, diffKey]);
+  const previousDiffKey = useRef(viewKey);
   const rootRef = useRef<HTMLDivElement>(null);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const diffStageRef = useRef<HTMLDivElement>(null);
@@ -897,22 +906,13 @@ export function GitDiffViewer({
   const findInputRef = useRef<HTMLInputElement>(null);
 
   // Working-tree full file & Option A in-place editing state
-  const [workingFile, setWorkingFile] = useState<{
-    key: string;
-    baseText: string;
-    eol: "\r\n" | "\n";
-    stamp: string | null;
-  } | null>(null);
-  const [draftState, setDraftState] = useState<{
-    fullText: string;
-    hunks: GitDiffHunk[];
-  } | null>(null);
+  const [workingFile, setWorkingFile] = useState<(DiffBase & { key: string }) | null>(null);
+  const readSeq = useRef(0);
+  const [truncatedKey, setTruncatedKey] = useState<string | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRunSelection, setActiveRunSelection] = useState<{ start: number; end: number } | null>(null);
   const [activeRunSelectionSeq, setActiveRunSelectionSeq] = useState(0);
   const [activeEditCaret, setActiveEditCaret] = useState<DiffActiveEditCaret | null>(null);
-  const [savingDraft, setSavingDraft] = useState(false);
-  const [externalConflict, setExternalConflict] = useState(false);
   const editHistoryRef = useRef<{ entries: DiffEditSnapshot[]; index: number }>({
     entries: [],
     index: -1,
@@ -946,25 +946,35 @@ export function GitDiffViewer({
 
   const isUntracked = activeFile.status === "untracked";
   const isDeleted = activeFile.status === "deleted";
-  const fullFileKey = `${cwd}::${wsSourcePath}::${activeFile.worktreeHash ?? ""}::${activeFile.additions ?? ""}::${activeFile.deletions ?? ""}`;
+  const fullFileKey = JSON.stringify([
+    viewKey, draftOnly, wsSourcePath, activeFile.worktreeHash, activeFile.additions, activeFile.deletions,
+  ]);
   const fullFileKeyRef = useRef(fullFileKey);
   fullFileKeyRef.current = fullFileKey;
   const fullFileLoadedKeyRef = useRef<string | null>(null);
 
+  const draftKey = readOnlySnapshot || activeFile.staged ? "" : diffDraftKey(tabId, cwd, wsSourcePath);
+  const draftState = useDiffDrafts((state) => state[draftKey]);
+  const savingDraft = Boolean(draftState?.saving);
+  const isDirty = Boolean(draftState);
+  const currentFile = workingFile?.key === fullFileKey ? workingFile : null;
+  const externalConflict = Boolean(draftState && (
+    draftState.conflict || (currentFile && draftState.stamp !== currentFile.stamp)
+  ));
+  const matchesFile = useMemo(
+    () => Boolean(currentFile && diffData && matchesWorkingHunks(currentFile.baseText, diffData.hunks)),
+    [currentFile, diffData],
+  );
   const canInlineEdit = Boolean(
-    !readOnlySnapshot &&
-      !isDeleted &&
-      !activeFile.staged &&
-      !diffData?.isBinary &&
-      !diffData?.isTruncated &&
-      bridge?.writeWorkspaceFile &&
-      workingFile &&
-      workingFile.key === fullFileKey,
+    draftKey && !isDeleted && !diffData?.isBinary && !diffData?.isTruncated &&
+    bridge?.writeWorkspaceFile && currentFile && (isDirty || matchesFile) &&
+    !mutating && !revertingBlockKey,
   );
-  const isDirty = Boolean(
-    draftState && workingFile && draftState.fullText !== workingFile.baseText,
-  );
-  const activeFullText = draftState?.fullText ?? workingFile?.baseText ?? null;
+  const setDraftState = useCallback((edit: { fullText: string; hunks: GitDiffHunk[] }) => {
+    if (!draftKey || !currentFile) return;
+    editDiffDraft({ tabId, cwd, repoRelPath: repo.relPath, file: activeFile }, currentFile, edit);
+  }, [draftKey, tabId, cwd, repo.relPath, activeFile, currentFile]);
+  const activeFullText = draftState?.fullText ?? currentFile?.baseText ?? null;
   const fullFileLines = useMemo(
     () => (activeFullText !== null ? splitFullFileLines(activeFullText) : null),
     [activeFullText],
@@ -987,51 +997,56 @@ export function GitDiffViewer({
     setFindQuery("");
     setFindIndex(0);
     setRenameState(null);
-    if (previousDiffKey.current !== diffKey) {
-      previousDiffKey.current = diffKey;
+    if (previousDiffKey.current !== viewKey) {
+      previousDiffKey.current = viewKey;
       setActiveHunkIdx(0);
       setTopVisibleNewLine(1);
-      setDraftState(null);
       setActiveRunId(null);
       setActiveRunSelection(null);
       setActiveEditCaret(null);
-      setExternalConflict(false);
       editHistoryRef.current = { entries: [], index: -1 };
     }
-  }, [diffKey]);
+  }, [viewKey]);
 
   // Eagerly load full working-tree file so both logical symbol highlights and Option A inline editing work instantly.
+  const binaryDiff = Boolean(diffData?.isBinary);
   const loadWorkingFile = useCallback(
     async (force = false) => {
-      if (!cwd || !wsSourcePath || isDeleted || readOnlySnapshot || diffData?.isBinary || !bridge?.readWorkspaceFile) return;
+      if (!cwd || !wsSourcePath || isDeleted || readOnlySnapshot || binaryDiff || !bridge?.readWorkspaceFile) return;
       if (!force && fullFileLoadedKeyRef.current === fullFileKey) return;
       fullFileLoadedKeyRef.current = fullFileKey;
-      const targetKey = fullFileKey;
+      const seq = ++readSeq.current;
       try {
         const res = await bridge.readWorkspaceFile(cwd, wsSourcePath);
-        if (fullFileLoadedKeyRef.current !== targetKey || res.content == null || res.isBinary) return;
-        const eol = detectLineEnding(res.content);
-        const baseText = normalizeToLf(res.content);
+        if (seq !== readSeq.current || fullFileKeyRef.current !== fullFileKey) return;
+        setTruncatedKey(res.truncated ? fullFileKey : null);
+        if (res.truncated || res.content == null || res.isBinary || !res.stamp) {
+          setWorkingFile(null);
+          return;
+        }
         setWorkingFile({
-          key: targetKey,
-          baseText,
-          eol,
-          stamp: res.stamp ?? null,
+          key: fullFileKey,
+          baseText: normalizeToLf(res.content),
+          eol: detectLineEnding(res.content),
+          stamp: res.stamp,
         });
+        return true;
       } catch {
-        // Silently degrade to read-only visible-diff fallback.
+        if (seq === readSeq.current) {
+          setWorkingFile(null);
+          fullFileLoadedKeyRef.current = null;
+        }
       }
     },
-    [cwd, wsSourcePath, isDeleted, readOnlySnapshot, diffData?.isBinary, fullFileKey],
+    [cwd, wsSourcePath, isDeleted, readOnlySnapshot, binaryDiff, fullFileKey],
   );
 
   useEffect(() => {
-    if (workingFile && workingFile.key !== fullFileKey && !isDirty) {
-      setWorkingFile(null);
-    }
     fullFileLoadedKeyRef.current = null;
+    setWorkingFile(null);
     void loadWorkingFile(true);
-  }, [fullFileKey]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => { readSeq.current++; };
+  }, [loadWorkingFile]);
 
   const ensureFullFileLoaded = useCallback(() => {
     void loadWorkingFile(false);
@@ -1110,51 +1125,61 @@ export function GitDiffViewer({
   // Global Cmd+S when dirty and focus is inside this Diff viewer
   const handleSaveDraft = useCallback(
     async (force = false) => {
-      if (!canInlineEdit || !workingFile || !draftState || savingDraft || !bridge.writeWorkspaceFile) return;
-      if (!isDirty && !force) return;
-      setSavingDraft(true);
+      if (!canInlineEdit || !draftState || !bridge.writeWorkspaceFile) return;
+      if (externalConflict && !force) {
+        showToast(msg("文件已在外部修改"), "warn");
+        return;
+      }
+      const finish = beginDiffSave(draftKey, draftState);
+      if (!finish) return;
       try {
-        const diskContent = applyLineEnding(draftState.fullText, workingFile.eol);
         const result = await bridge.writeWorkspaceFile(
           cwd,
           wsSourcePath,
-          diskContent,
-          force ? null : workingFile.stamp,
+          applyLineEnding(draftState.fullText, draftState.eol),
+          force ? null : draftState.stamp,
         );
-        setWorkingFile({
-          key: fullFileKey,
-          baseText: draftState.fullText,
-          eol: workingFile.eol,
-          stamp: result.stamp ?? null,
-        });
-        setDraftState(null);
-        setExternalConflict(false);
-        editHistoryRef.current = { entries: [], index: -1 };
-        showToast(msg("已保存"), "info");
+        if (!result.stamp) {
+          finish({ conflict: true });
+          onAfterMutate();
+          return;
+        }
+        if (fullFileKeyRef.current === fullFileKey) {
+          readSeq.current++;
+          setWorkingFile({
+            key: fullFileKey, baseText: draftState.fullText, eol: draftState.eol, stamp: result.stamp,
+          });
+        }
+        finish({ stamp: result.stamp });
+        if (fullFileKeyRef.current === fullFileKey && !useDiffDrafts.getState()[draftKey]) {
+          editHistoryRef.current = { entries: [], index: -1 };
+          showToast(msg("已保存"), "info");
+        }
         onAfterMutate();
       } catch (err) {
-        if (isFileConflictError(err)) {
-          setExternalConflict(true);
-          showToast(msg("文件已在外部修改"), "warn");
-        } else {
-          showToast(msg("保存失败：{error}", { error: formatError(err) }), "error");
-        }
-      } finally {
-        setSavingDraft(false);
+        const conflict = isFileConflictError(err);
+        finish({ conflict });
+        if (conflict) showToast(msg("文件已在外部修改"), "warn");
+        else showToast(msg("保存失败：{error}", { error: formatError(err) }), "error");
       }
     },
-    [canInlineEdit, cwd, draftState, fullFileKey, isDirty, onAfterMutate, savingDraft, showToast, workingFile, wsSourcePath],
+    [canInlineEdit, cwd, draftKey, draftState, externalConflict, fullFileKey, onAfterMutate, showToast, wsSourcePath],
   );
 
-  const handleDiscardDraft = useCallback(() => {
-    setDraftState(null);
+  const handleDiscardDraft = useCallback(async () => {
+    if (!draftState || savingDraft) return;
+    if (!await loadWorkingFile(true)) {
+      if (fullFileKeyRef.current === fullFileKey) showToast(msg("文件内容已变化，请刷新 Diff 后重试"), "warn");
+      return;
+    }
+    if (useDiffDrafts.getState()[draftKey] !== draftState) return;
+    discardDiffDraft(draftKey, draftState);
     setActiveRunId(null);
     setActiveRunSelection(null);
     setActiveEditCaret(null);
-    setExternalConflict(false);
     editHistoryRef.current = { entries: [], index: -1 };
-    void loadWorkingFile(true);
-  }, [loadWorkingFile]);
+    onAfterMutate();
+  }, [draftKey, draftState, fullFileKey, loadWorkingFile, onAfterMutate, savingDraft, showToast]);
 
   // Allow Cmd+S / Ctrl+S while dirty even if focus moved out of the active run textarea.
   useEffect(() => {
@@ -1174,11 +1199,6 @@ export function GitDiffViewer({
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [handleSaveDraft, isDirty]);
-
-  const confirmLeaveDirty = useCallback((): boolean => {
-    if (!isDirty) return true;
-    return confirmDiscardFileDrafts([wsSourcePath]);
-  }, [isDirty, wsSourcePath]);
 
   const effectiveHunks = useMemo<GitDiffHunk[]>(
     () => draftState?.hunks ?? diffData?.hunks ?? [],
@@ -1239,13 +1259,13 @@ export function GitDiffViewer({
           return;
         }
         if (fullFileKeyRef.current === targetKey) {
-          setWorkingFile({
+          readSeq.current++;
+          setWorkingFile(res.stamp ? {
             key: targetKey,
             baseText: res.text,
             eol: res.eol,
             stamp: res.stamp,
-          });
-          setDraftState(null);
+          } : null);
           setActiveRunId(null);
           setActiveEditCaret(null);
         }
@@ -1273,13 +1293,14 @@ export function GitDiffViewer({
       readOnlySnapshot,
       repo.mergeHead,
       revertingBlockKey,
+      setDraftState,
       showToast,
       wsSourcePath,
     ],
   );
 
   const runDiscard = async () => {
-    if (mutating) return;
+    if (mutating || savingDraft || revertingBlockKey) return;
     setMutating(true);
     try {
       const res = await bridge.gitFileAction(
@@ -1292,8 +1313,8 @@ export function GitDiffViewer({
       );
       setConfirmDiscard(false);
       if (res.ok) {
-        setDraftState(null);
-        setActiveRunId(null);
+        if (draftState) discardDiffDraft(draftKey, draftState);
+        if (fullFileKeyRef.current === fullFileKey) setActiveRunId(null);
         showToast(res.message, "info");
         onAfterMutate();
       } else {
@@ -1762,7 +1783,7 @@ export function GitDiffViewer({
         });
       }
     },
-    [canInlineEdit, draftState?.fullText, draftState?.hunks, effectiveHunks, workingFile],
+    [canInlineEdit, draftState?.fullText, draftState?.hunks, effectiveHunks, setDraftState, workingFile],
   );
 
   const handleRunSelectionChange = useCallback(
@@ -1806,7 +1827,7 @@ export function GitDiffViewer({
       setActiveRunSelection({ start: snap.selStart, end: snap.selEnd });
       setActiveRunSelectionSeq((seq) => seq + 1);
     }
-  }, []);
+  }, [setDraftState]);
 
   const handleDiffRedo = useCallback(() => {
     const hist = editHistoryRef.current;
@@ -1819,7 +1840,7 @@ export function GitDiffViewer({
       setActiveRunSelection({ start: snap.selStart, end: snap.selEnd });
       setActiveRunSelectionSeq((seq) => seq + 1);
     }
-  }, []);
+  }, [setDraftState]);
 
   const handleStepRun = useCallback(
     (run: EditableDiffRun, direction: "up" | "down") => {
@@ -1908,7 +1929,7 @@ export function GitDiffViewer({
     });
     hist.index = hist.entries.length - 1;
     setDraftState({ fullText: res.text, hunks: nextHunks });
-  }, [activeFullText, activeRunId, effectiveHunks, renameState, workingFile]);
+  }, [activeFullText, activeRunId, effectiveHunks, renameState, setDraftState, workingFile]);
 
   const inlineEditProps = useMemo<DiffInlineEditProps | null>(() => {
     if (!canInlineEdit) return null;
@@ -2021,6 +2042,8 @@ export function GitDiffViewer({
       activeFile.status !== "conflicted" &&
       !repo.mergeHead &&
       !diffData?.isBinary &&
+      !diffData?.isTruncated &&
+      !mutating && !savingDraft && currentFile &&
       bridge?.writeWorkspaceFile,
   );
   const renameValid = renameState ? isValidIdentifierName(renameState.value.trim()) : false;
@@ -2034,9 +2057,7 @@ export function GitDiffViewer({
             {showBackButton && onBack && (
               <button
                 type="button"
-                onClick={() => {
-                  if (confirmLeaveDirty()) onBack();
-                }}
+                onClick={onBack}
                 title={msg("返回文件列表")}
                 aria-label={msg("返回文件列表")}
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
@@ -2072,6 +2093,9 @@ export function GitDiffViewer({
               </span>
             )}
 
+            {truncatedKey === fullFileKey && (
+              <span className="shrink-0 text-ui-xs text-muted">{msg("文件超过 2 MB，仅支持预览")}</span>
+            )}
             {isDirty && (
               <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-blue-soft px-1.5 py-px text-ui-xs font-medium text-blue">
                 <span className="h-1.5 w-1.5 rounded-full bg-blue" />
@@ -2102,8 +2126,7 @@ export function GitDiffViewer({
                   type="button"
                   aria-pressed={stageView === "staged"}
                   onClick={() => {
-                    if (stageView !== "staged" && confirmLeaveDirty()) {
-                      handleDiscardDraft();
+                    if (stageView !== "staged") {
                       setStageView("staged");
                     }
                   }}
@@ -2167,7 +2190,7 @@ export function GitDiffViewer({
               <>
                 <button
                   type="button"
-                  disabled={savingDraft}
+                  disabled={savingDraft || !canInlineEdit || externalConflict}
                   onClick={() => void handleSaveDraft(false)}
                   title={IS_MAC ? msg("保存 (⌘S)") : msg("保存 (Ctrl+S)")}
                   className="inline-flex h-6 items-center gap-1 rounded-md bg-blue px-2 text-ui-xs font-medium text-white transition-colors hover:bg-blue/90 disabled:opacity-50"
@@ -2329,10 +2352,10 @@ export function GitDiffViewer({
               )}
             </button>
 
-            {!readOnlySnapshot && !activeFile.staged && (
+            {!readOnlySnapshot && !activeFile.staged && !draftOnly && (
               <button
                 type="button"
-                disabled={mutating}
+                disabled={mutating || savingDraft || Boolean(revertingBlockKey)}
                 onClick={() => setConfirmDiscard((prev) => !prev)}
                 title={isUntracked ? msg("删除未跟踪文件") : msg("还原此文件改动")}
                 aria-label={isUntracked ? msg("删除未跟踪文件") : msg("还原此文件改动")}
@@ -2360,9 +2383,7 @@ export function GitDiffViewer({
             {onClose && (
               <button
                 type="button"
-                onClick={() => {
-                  if (confirmLeaveDirty()) onClose();
-                }}
+                onClick={onClose}
                 title={msg("关闭 Diff (Esc)")}
                 aria-label={msg("关闭 Diff")}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
@@ -2379,6 +2400,7 @@ export function GitDiffViewer({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                disabled={savingDraft || !canInlineEdit}
                 onClick={() => void handleSaveDraft(true)}
                 className="inline-flex h-6 items-center rounded-md bg-warn-soft px-2 font-medium text-warn transition-colors hover:bg-warn/20"
               >
@@ -2386,6 +2408,7 @@ export function GitDiffViewer({
               </button>
               <button
                 type="button"
+                disabled={savingDraft}
                 onClick={handleDiscardDraft}
                 className="inline-flex h-6 items-center rounded-md px-2 text-muted transition-colors hover:bg-hover hover:text-ink"
               >
@@ -2395,7 +2418,7 @@ export function GitDiffViewer({
           </div>
         )}
 
-        {!readOnlySnapshot && !activeFile.staged && confirmDiscard && (
+        {!readOnlySnapshot && !activeFile.staged && !draftOnly && confirmDiscard && (
           <div role="alert" className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 border-t border-line pt-1.5">
             <span className="text-ui-xs text-muted">
               {isUntracked
@@ -2566,12 +2589,12 @@ export function GitDiffViewer({
               onMouseLeave={codeNav.clearReferenceHover}
               className="diff-viewer min-h-0 flex-1 overflow-y-auto bg-code-block"
             >
-              {loading ? (
+              {loading && !draftState ? (
                 <div className="flex h-36 items-center justify-center gap-2 text-ui-sm text-muted">
                   <span className="spinner !h-3.5 !w-3.5" />
                   <span>{msg("正在加载 Diff…")}</span>
                 </div>
-              ) : error && !diffData ? (
+              ) : error && !diffData && !draftState ? (
                 <div role="alert" className="m-3 flex items-start justify-between gap-2 rounded-lg bg-danger-soft p-3 text-ui-sm text-danger">
                   <div className="flex min-w-0 items-start gap-2">
                     <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
@@ -2585,12 +2608,12 @@ export function GitDiffViewer({
                     {msg("重试")}
                   </button>
                 </div>
-              ) : diffData?.isBinary ? (
+              ) : diffData?.isBinary && !draftState ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-ui-sm text-muted">
                   <IconFileDiff size={22} className="text-subtle" />
                   <span>{msg("二进制文件，不支持文本 Diff 预览。")}</span>
                 </div>
-              ) : !diffData || hunkRenderData.length === 0 ? (
+              ) : hunkRenderData.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-ui-sm text-muted">
                   <IconFileDiff size={22} className="text-subtle" />
                   <span>{msg("当前状态下暂无文本差异（文件可能为空或仅权限变化）。")}</span>
@@ -2619,7 +2642,7 @@ export function GitDiffViewer({
                       </button>
                     </div>
                   )}
-                  {diffData.isTruncated && (
+                  {diffData?.isTruncated && (
                     <div className="border-b border-line bg-warn-soft/60 px-3 py-1.5 text-ui-xs text-warn">
                       {msg("Diff 内容超过截断上限，仅展示前段内容。")}
                     </div>

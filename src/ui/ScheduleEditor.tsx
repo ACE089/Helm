@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { findScheduleTargetTab, rejectsImages, useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
-import { ACP_TURBO_MODE, HARNESSES } from "../harness";
+import { HARNESSES } from "../harness";
 import { msg, uiLanguage, useUiLanguage } from "../locale";
 import { routerPath } from "../router/ledger";
 import {
@@ -11,6 +11,7 @@ import {
   nextOccurrence,
   scheduleAttachmentIssue,
   supportsScheduling,
+  unrestrictedSchedule,
   timeInput,
   validInput,
   WEEKDAYS,
@@ -124,11 +125,8 @@ export function ScheduleEditor({ plan, seed, source, target, close, onSaved }: {
   const [day, setDay] = useState(original?.frequency === "monthly" ? original.day : initial.getDate());
   const [saveError, setSaveError] = useState<"past" | "storage" | null>(null);
   const [approved, setApproved] = useState(false);
-  const unrestricted = effectiveRuntime.mode === "bypass" ||
-    (effectiveRuntime.harness === "codex" && effectiveRuntime.acpConfig.mode === "full") ||
-    (effectiveRuntime.harness === "kimi" && effectiveRuntime.acpConfig.mode === "auto") ||
-    (effectiveRuntime.harness === "antigravity" && Object.values(effectiveRuntime.acpConfig).includes("bypass-permissions")) ||
-    Object.values(effectiveRuntime.acpConfig).includes(ACP_TURBO_MODE);
+  const unrestricted = unrestrictedSchedule(effectiveRuntime);
+  useEffect(() => { setApproved(false); }, [unrestricted]);
   const rule: ScheduleRule = frequency === "once" ? { frequency, at: localTime(date, time) }
     : frequency === "weekly" ? { frequency, time, weekdays: days }
     : frequency === "monthly" ? { frequency, time, day }

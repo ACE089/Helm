@@ -1,3 +1,4 @@
+import { useQueueEdit } from "../chat/queue-edits";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import type { CompletedTask } from "../completed-tasks";
 import { canRunWorker, rejectsImages, completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
@@ -891,20 +892,12 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
         ? msg("上传图片")
         : msg("此运行环境不支持附件");
   const setDraft = (text: string) => setTaskDraft(tab.id, text);
-  const [editing, setEditing] = useState<{
-    index: number;
-    original: string;
-    id?: string;
-    value: string;
-    attachments: AttachmentItem[];
-    token: number;
-  }>();
+  const [editing, setEditing] = useQueueEdit(tab.id);
   const [sending, setSending] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [editDragOver, setEditDragOver] = useState(false);
   const [preview, setPreview] = useState<{ items: MediaPreviewItem[]; index: number } | null>(null);
   const draftDropRef = useRef<HTMLDivElement>(null);
-  const editTokenRef = useRef(0);
   const editDropRef = useRef<HTMLDivElement>(null);
   const editAreaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -912,33 +905,8 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   const attachEditFilesRef = useRef<(files: Iterable<string | File>) => Promise<void>>(async () => undefined);
 
   useEffect(() => {
-    if (!editing) return;
-    if (editing.id !== undefined) {
-      const ids = tab.task?.queuedIds;
-      if (!ids || ids.length !== tab.queuedPrompts.length) return;
-      const idx = ids.indexOf(editing.id);
-      if (idx < 0) {
-        editTokenRef.current += 1;
-        setEditing(undefined);
-        setEditDragOver(false);
-      } else if (idx !== editing.index) {
-        setEditing({ ...editing, index: idx });
-      }
-      return;
-    }
-    if (tab.queuedPrompts[editing.index] === editing.original) return;
-    const shifted =
-      editing.index > 0 && tab.queuedPrompts[editing.index - 1] === editing.original
-        ? editing.index - 1
-        : tab.queuedPrompts.indexOf(editing.original);
-    if (shifted < 0) {
-      editTokenRef.current += 1;
-      setEditing(undefined);
-      setEditDragOver(false);
-    } else {
-      setEditing({ ...editing, index: shifted });
-    }
-  }, [tab.queuedPrompts, tab.task?.queuedIds, editing]);
+    if (!editing) setEditDragOver(false);
+  }, [editing]);
 
   const attachDraftFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
@@ -975,7 +943,6 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
       supportsImages,
       supportsFiles,
       onAdd: (items) => {
-        if (editTokenRef.current !== token) return;
         setEditing((prev) =>
           prev && prev.token === token
             ? { ...prev, attachments: normalizeAttachments(prev.attachments, items) }
@@ -1158,7 +1125,6 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                   <button
                     className={action}
                     onClick={() => {
-                      editTokenRef.current += 1;
                       setEditing(undefined);
                       setEditDragOver(false);
                     }}
@@ -1169,7 +1135,6 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                     className={action}
                     disabled={!editing.value.trim() && editing.attachments.length === 0}
                     onClick={() => {
-                      editTokenRef.current += 1;
                       updateQueuedPrompt(i, editing.value, tab.id, undefined, editing.attachments, editing.id ?? rowId);
                       setEditing(undefined);
                       setEditDragOver(false);
@@ -1185,15 +1150,15 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                   </span>
                   <button
                     className={action}
+                    disabled={isEditingAny}
                     onClick={() => {
-                      editTokenRef.current += 1;
                       setEditing({
                         index: i,
                         original: prompt,
                         id: rowId,
                         value: prompt,
                         attachments: itemAttachments.slice(),
-                        token: editTokenRef.current,
+                        token: Symbol(),
                       });
                     }}
                   >
@@ -1209,7 +1174,6 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                           : editing.index === i
                         : false;
                       if (removingEditedRow) {
-                        editTokenRef.current += 1;
                         setEditing(undefined);
                         setEditDragOver(false);
                       }

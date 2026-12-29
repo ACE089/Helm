@@ -96,6 +96,7 @@ import {
   type ChangedFileSummary,
   type FileEditOperation,
 } from "./ChangesDrawer";
+import { useDiffSources } from "../git/diff-drafts";
 import { GitDiffViewer, InlineGitDiffPreview } from "./GitDiffViewer";
 import {
   FlatReviewFilesView,
@@ -1546,6 +1547,7 @@ function ReviewFileActionModal({
 function FileChangeRow({
   itemKey,
   item,
+  hasDraft,
   isWide,
   focused,
   rowSelected,
@@ -1565,6 +1567,7 @@ function FileChangeRow({
 }: {
   itemKey: string;
   item: UnifiedRepoFile;
+  hasDraft: boolean;
   isWide: boolean;
   focused: boolean;
   rowSelected: boolean;
@@ -1712,6 +1715,9 @@ function FileChangeRow({
               </span>
             )}
           </span>
+          {hasDraft && (
+            <span title={msg("未保存")} aria-label={msg("未保存")} className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue" />
+          )}
           {item.stagedFile && item.unstagedFile ? (
             <span
               title={msg("同时包含已暂存与未暂存改动，打开对比后可切换查看")}
@@ -2693,7 +2699,19 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         ? msg("本会话暂无匹配的文件改动")
         : undefined;
 
+  const drafts = useDiffSources(tab.id, tab.cwd);
+  const draftKeys = useMemo(() => new Set(drafts.map(({ repoRelPath, file }) =>
+    reviewFileKey(repoRelPath, file.path))), [drafts]);
+  // Staging or externally restoring a file may remove its last working-tree
+  // change. Keep the editor reachable without adding a fake Git change.
+  const detachedDrafts = useMemo(() => drafts.flatMap(({ repoRelPath, file }) => {
+    const repo = snapshot?.repos.find((item) => item.relPath === repoRelPath);
+    if (!repo || merging(repo) || repo.unstaged.some((item) => item.path === file.path)) return [];
+    return [{ repo, file }];
+  }), [drafts, snapshot]);
+
   const selectedTarget = useMemo<{
+    draftOnly?: boolean;
     repo: RepoSummary;
     file: RepoFileChange;
     stagedFile?: RepoFileChange | null;
@@ -2726,6 +2744,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     if (!repo) return null;
     const stagedMatch = repo.staged.find((f) => f.path === selected.filePath) ?? null;
     const unstagedMatch = repo.unstaged.find((f) => f.path === selected.filePath) ?? null;
+    if (!unstagedMatch && !selected.staged) {
+      const detached = detachedDrafts.find((item) =>
+        item.repo === repo && item.file.path === selected.filePath);
+      if (detached) return { ...detached, draftOnly: true };
+    }
     const preferred = selected.staged
       ? (stagedMatch ?? unstagedMatch)
       : (unstagedMatch ?? stagedMatch);
@@ -2736,7 +2759,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       stagedFile: stagedMatch,
       unstagedFile: unstagedMatch,
     };
-  }, [isTreeDiffView, rawRepoGroups, snapshot, selected]);
+  }, [isTreeDiffView, rawRepoGroups, snapshot, selected, detachedDrafts]);
 
   const handleCloseDiff = useCallback(() => {
     if (isWide) {
@@ -3987,6 +4010,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             ])}
             itemKey={fileKey}
             item={item}
+            hasDraft={liveGitScope && draftKeys.has(fileKey)}
             isWide={isWide}
             focused={focused?.repoRelPath === repo.relPath && focused?.filePath === item.path}
             rowSelected={rowSelection.selectedKeys.has(fileKey)}
@@ -4964,6 +4988,21 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           </div>
         )}
       {snapshot && !isHistoricalTurn && !isCommitDiffView && <RecoveredMergeDrafts repos={snapshot.repos}/>}
+      {liveGitScope && reviewViewMode === "repo" && detachedDrafts.length > 0 && (
+        <div className="flex max-h-24 shrink-0 flex-col overflow-auto px-2">
+          {detachedDrafts.map(({ repo, file }) => (
+            <button
+              type="button"
+              key={reviewFileKey(repo.relPath, file.path)}
+              className="flex min-w-0 items-center gap-2 rounded px-2 py-1 text-ui-sm hover:bg-hover"
+              onClick={() => handleOpenDiff(repo, file)}
+            >
+              <span className="shrink-0 text-blue">{msg("未保存")}</span>
+              <span className="truncate">{file.workspaceRelPath || file.path}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {/* Main Body */}
       {showSessionEdits ? (
         <SessionChangesView
@@ -5003,6 +5042,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 cwd={tab.cwd}
                 repo={selectedTarget.repo}
                 file={selectedTarget.file}
+                draftOnly={selectedTarget.draftOnly}
                 stagedFile={selectedTarget.stagedFile}
                 unstagedFile={selectedTarget.unstagedFile}
                 isWide={isWide}

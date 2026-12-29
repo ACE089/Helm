@@ -1,5 +1,7 @@
 import type { SessionSearchHit } from "./search/session-search";
-import { isSessionSchedule, scheduleAttachmentIssue, validPlan, type ScheduledMessage } from "./schedule";
+import { isEditingQueuedItem, reconcileQueueEdits } from "./chat/queue-edits";
+import { discardDiffDraft, tabDiffDrafts } from "./git/diff-drafts";
+import { isSessionSchedule, scheduleAttachmentIssue, schedulePermissionsMatch, validPlan, type ScheduledMessage, type ScheduleRuntime } from "./schedule";
 import type { MessageTarget } from "./search/message-target";
 import { setDirectToolStatus, restoreExternal } from "./chat/external-subagents";
 import { completedTask, loadCompleted, saveCompleted, type CompletedTask } from "./completed-tasks";
@@ -247,6 +249,7 @@ export interface TabState {
   effortTouched?: boolean;
   queuedPrompts: string[];
   injectedPrompts: string[];
+  injectedIds?: string[];
   injectedImages?: UserImage[][];
   injectedAttachments?: AttachmentItem[][];
   startingPrompt: string | null;
@@ -310,6 +313,7 @@ export interface SideChatThread {
   queuedImages?: UserImage[][];
   queuedAttachments?: AttachmentItem[][];
   injectedPrompts?: string[];
+  injectedIds?: string[];
   injectedImages?: UserImage[][];
   injectedAttachments?: AttachmentItem[][];
   sideChatHistory?: SideChatHistoryState | null;
@@ -1608,6 +1612,28 @@ function normalizeSideThreadQueuedIds(thread: SideChatThread): SideChatThread {
   return { ...thread, queuedIds: ensureAlignedQueueIds(queue, cur) };
 }
 
+// A replay, an exit and a rejected stdin write can all refer to the same
+// injection. Only the path that still owns its id may restore it to the queue.
+function withdrawInjection(t: TabState | SideChatThread, id: string) {
+  const index = t.injectedIds?.indexOf(id) ?? -1;
+  if (index < 0) return;
+  const without = <T,>(values?: T[]) =>
+    values && values.length > 1 ? values.filter((_, i) => i !== index) : undefined;
+  return {
+    injectedPrompts: without(t.injectedPrompts) ?? [],
+    injectedIds: without(t.injectedIds),
+    injectedImages: without(t.injectedImages),
+    injectedAttachments: without(t.injectedAttachments),
+  };
+}
+
+function confirmCloseSideChat(thread: SideChatThread): boolean {
+  if (!thread.draft.trim() && !thread.quotes?.length && !thread.attachments?.length &&
+      !thread.queuedPrompts?.length && !thread.injectedPrompts?.length) return true;
+  return typeof window === "undefined" || typeof window.confirm !== "function" ||
+    window.confirm(msg("此侧聊有草稿或待发送的消息，确定关闭并丢弃吗？"));
+}
+
 function restoreSideInjectedFields(t: SideChatThread): SideChatThread {
   const injected = t.injectedPrompts ?? [];
   if (injected.length === 0) return t;
@@ -1640,6 +1666,7 @@ function restoreSideInjectedFields(t: SideChatThread): SideChatThread {
     queuedImages: nextQueuedImages,
     queuedAttachments: nextQueuedAttachments,
     injectedPrompts: [],
+    injectedIds: undefined,
     injectedImages: undefined,
     injectedAttachments: undefined,
   };
@@ -1673,6 +1700,7 @@ function restoreInjectedFields(t: TabState): TabState {
     ...t,
     queuedPrompts: [...t.injectedPrompts, ...t.queuedPrompts],
     injectedPrompts: [],
+    injectedIds: undefined,
     injectedImages: undefined,
     injectedAttachments: undefined,
     ...(nextQueuedImages || nextQueuedAttachments
@@ -1867,9 +1895,11 @@ function flushEvents() {
         const sideStopped = sideEnded && (sideTurnEnd?.interrupted || thread.chat.interruptRequested);
         const sideCwd = tabs[mainId]?.cwd ?? thread.chat.cwd ?? "";
         const prevQueuedPrompts = thread.queuedPrompts ?? [];
+        const editingHead = isEditingQueuedItem(tabId, thread.queuedIds);
         const prevInjectedPrompts = thread.injectedPrompts ?? [];
         let nextQueuedPrompts = prevQueuedPrompts;
         let nextInjectedPrompts = prevInjectedPrompts;
+        let nextInjectedIds = thread.injectedIds;
         let nextInjectedImages = thread.injectedImages;
         let nextInjectedAttachments = thread.injectedAttachments;
         let restoredInjectedImages: UserImage[][] | undefined;
@@ -1893,6 +1923,7 @@ function flushEvents() {
               ...nextInjectedPrompts.slice(0, idx),
               ...nextInjectedPrompts.slice(idx + 1),
             ];
+            nextInjectedIds = nextInjectedIds?.filter((_, i) => i !== idx);
             if (nextInjectedImages) {
               nextInjectedImages = [
                 ...nextInjectedImages.slice(0, idx),
@@ -1907,6 +1938,7 @@ function flushEvents() {
             }
           } else if (event.kind === "cli" && event.value.isReplay === true) {
             nextInjectedPrompts = nextInjectedPrompts.slice(1);
+            nextInjectedIds = nextInjectedIds?.slice(1);
             if (nextInjectedImages) nextInjectedImages = nextInjectedImages.slice(1);
             if (nextInjectedAttachments) nextInjectedAttachments = nextInjectedAttachments.slice(1);
           }
@@ -1920,7 +1952,7 @@ function flushEvents() {
           chat.pending.length === 0 &&
           !thread.switchingPermission &&
           nextInjectedPrompts.length === 0 &&
-          nextQueuedPrompts.length > 0 &&
+          nextQueuedPrompts.length > 0 && !editingHead &&
           mainTabForSide &&
           canLaunchTab(state, mainTabForSide)
         ) {
@@ -1941,7 +1973,7 @@ function flushEvents() {
             nextInjectedAttachments = undefined;
           } else if (
             nextInjectedPrompts.length === 0 &&
-            nextQueuedPrompts.length > 0 &&
+            nextQueuedPrompts.length > 0 && !editingHead &&
             (isSideAcpEnd || thread.chat.pending.length === 0) &&
             chat.pending.length === 0 &&
             !thread.switchingPermission &&
@@ -2015,6 +2047,7 @@ function flushEvents() {
           queuedImages: nextSideQueuedImages,
           queuedAttachments: nextSideQueuedAttachments,
           injectedPrompts: nextInjectedPrompts,
+          injectedIds: nextInjectedPrompts.length ? nextInjectedIds : undefined,
           injectedImages: nextInjectedImages?.length ? nextInjectedImages : undefined,
           injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
           ...(event.kind === "acp_ready" && thread.chat.harness !== "codex" ? { acpSessionId: event.sessionId } : {}),
@@ -2207,7 +2240,9 @@ function flushEvents() {
       }
       if (event.kind === "exit" && tab.harness === "antigravity") shouldRefreshAcpSessions = true;
       let nextQueuedPrompts = tab.queuedPrompts;
+      const editingHead = isEditingQueuedItem(tabId, tab.task?.queuedIds);
       let nextInjectedPrompts = tab.injectedPrompts;
+      let nextInjectedIds = tab.injectedIds;
       let nextInjectedImages = tab.injectedImages;
       let nextInjectedAttachments = tab.injectedAttachments;
       let restoredInjectedImages: UserImage[][] | undefined;
@@ -2231,6 +2266,7 @@ function flushEvents() {
             ...nextInjectedPrompts.slice(0, idx),
             ...nextInjectedPrompts.slice(idx + 1),
           ];
+          nextInjectedIds = nextInjectedIds?.filter((_, i) => i !== idx);
           if (nextInjectedImages) {
             nextInjectedImages = [
               ...nextInjectedImages.slice(0, idx),
@@ -2245,12 +2281,13 @@ function flushEvents() {
           }
         } else if (event.kind === "cli" && event.value.isReplay === true) {
           nextInjectedPrompts = nextInjectedPrompts.slice(1);
+          nextInjectedIds = nextInjectedIds?.slice(1);
           if (nextInjectedImages) nextInjectedImages = nextInjectedImages.slice(1);
           if (nextInjectedAttachments) nextInjectedAttachments = nextInjectedAttachments.slice(1);
         }
       }
       if (event.kind === "acp_ready" && !tab.task?.paused && !tab.startingPrompt && isAcp(tab.harness) && chat.status === "idle" && chat.pending.length === 0 &&
-        nextInjectedPrompts.length === 0 && nextQueuedPrompts.length > 0) {
+        nextInjectedPrompts.length === 0 && nextQueuedPrompts.length > 0 && !editingHead) {
         const [nextPrompt, ...restQueue] = nextQueuedPrompts;
         nextQueuedPrompts = restQueue;
         queuedToSend.push({
@@ -2268,7 +2305,7 @@ function flushEvents() {
           nextInjectedAttachments = undefined;
         } else if (
           nextInjectedPrompts.length === 0 &&
-          tab.queuedPrompts.length > 0 &&
+          tab.queuedPrompts.length > 0 && !editingHead &&
           (isAcpEnd || tab.chat.pending.length === 0) &&
           chat.pending.length === 0 &&
           canLaunchTab(state, tab)
@@ -2337,6 +2374,7 @@ function flushEvents() {
         ...(chat.acp?.title && chat.acp.title !== tab.chat.acp?.title ? { title: chat.acp.title } : {}),
         queuedPrompts: nextQueuedPrompts,
         injectedPrompts: nextInjectedPrompts,
+        injectedIds: nextInjectedPrompts.length ? nextInjectedIds : undefined,
         injectedImages: nextInjectedImages?.length ? nextInjectedImages : undefined,
         injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
         live: event.kind === "exit" || startFailed || recycleStaleTab ? false : tab.live,
@@ -2697,7 +2735,7 @@ function nextSideChatIndex(threads: SideChatThread[]): number {
   return idx;
 }
 
-function inheritSideChatPermissions(state: Pick<AppState, "harnessCatalog">, tab: TabState) {
+function currentTabPermissions(state: Pick<AppState, "harnessCatalog">, tab: TabState) {
   const catalog = getHarnessCatalogEntry(state.harnessCatalog, tab.harness, tab.cwd);
   const options = resolveEffectiveAcpOptions({
     harness: tab.harness, live: tab.live, liveOptions: tab.chat.acp?.configOptions,
@@ -2713,10 +2751,13 @@ function inheritSideChatPermissions(state: Pick<AppState, "harnessCatalog">, tab
   const permission = turbo ? ACP_TURBO_MODE
     : tab.live && liveMode?.currentValue ? liveMode.currentValue
     : tab.acpConfig[modeId] ?? tab.acpConfig.mode ?? modeOption?.currentValue;
-  return {
-    mode: resolveComposerPermissionMode({ mode: tab.mode, live: tab.live, cliMode: tab.chat.cliMode }),
-    acpConfig: permission ? { [modeId]: permission } : {},
-  };
+  const mode = resolveComposerPermissionMode({ mode: tab.mode, live: tab.live, cliMode: tab.chat.cliMode });
+  return { harness: tab.harness, mode, modeId, permission };
+}
+
+function inheritSideChatPermissions(state: Pick<AppState, "harnessCatalog">, tab: TabState) {
+  const { mode, modeId, permission } = currentTabPermissions(state, tab);
+  return { mode, acpConfig: permission ? { [modeId]: permission } : {} };
 }
 
 export function sideChatPermissionOptions(
@@ -3525,7 +3566,8 @@ export const useApp = create<AppState>((set, get) => {
 
   const confirmAndDiscardTabFileDrafts = (tabIds: readonly string[]): boolean => {
     const dirtyByRightTab: { rightTabId: string; paths: string[] }[] = [];
-    const allDirtyPaths: string[] = [];
+    const diffDrafts = tabIds.flatMap(tabDiffDrafts);
+    const allDirtyPaths = diffDrafts.map(([, draft]) => draft.path);
     const panels = get().rightPanels;
     for (const tid of tabIds) {
       const panel = panels[tid];
@@ -3541,6 +3583,7 @@ export const useApp = create<AppState>((set, get) => {
     }
     if (allDirtyPaths.length === 0) return true;
     if (!confirmDiscardFileDrafts(allDirtyPaths)) return false;
+    for (const [key, draft] of diffDrafts) discardDiffDraft(key, draft);
     for (const entry of dirtyByRightTab) {
       discardDraftsForRightTab(entry.rightTabId, entry.paths);
       clearRightTabDraftTracking(entry.rightTabId);
@@ -3954,13 +3997,20 @@ export const useApp = create<AppState>((set, get) => {
       flushEvents();
       const tab = get().tabs[id];
       if (!tab?.queuedPrompts.length || ["pending","running"].includes(groupOf(tab) || "")) return;
+      if (isEditingQueuedItem(id, tab.task?.queuedIds)) return;
+      // Older saved queues have no ids. Pin the head before history replay,
+      // which may otherwise assign ids or remove a row with identical text.
+      const normalized = normalizeTabQueuedIds(tab);
+      if (normalized !== tab) set(state => ({ tabs: { ...state.tabs, [id]: normalized } }));
       if (tab.task?.routerQueue?.[0] && !canReserve(get(),id))
         return get().showToast(msg("运行名额已满，消息仍在队列中"),"info");
       if (!canLaunchTab(get(),tab)) return get().showToast(msg("{value}，消息已保留", { value: tabUnavailableReason(get(),tab) }),"warn");
       if (!await restoreHistory(id)) return;
       flushEvents();
       const ready=get().tabs[id];
-      if (!ready || ready.queuedPrompts.length===0 || ready.queuedPrompts[0]!==tab.queuedPrompts[0] || ready.task?.routerQueue?.[0]!==tab.task?.routerQueue?.[0] ||
+      if (!ready || isEditingQueuedItem(id, ready.task?.queuedIds) ||
+        ready.task?.queuedIds?.[0] !== normalized.task?.queuedIds?.[0] ||
+        ready.queuedPrompts.length===0 || ready.queuedPrompts[0]!==tab.queuedPrompts[0] || ready.task?.routerQueue?.[0]!==tab.task?.routerQueue?.[0] ||
         ready.chat.pending.length || ready.chat.status==="running" || ready.chat.status==="starting") return;
       if (ready.task?.routerQueue?.[0] && !canReserve(get(),id)) {
         waitingWorkers.set(id,ready.task.routerQueue[0]);
@@ -6502,10 +6552,12 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
 
+      const injectionId = nextQueuedPromptId();
       set((state) =>
         withTab(state, targetId, (t) => ({
           ...t,
           injectedPrompts: [...t.injectedPrompts, trimmed],
+          injectedIds: [...ensureAlignedQueueIds(t.injectedPrompts, t.injectedIds), injectionId],
           ...(imgs.length > 0 || t.injectedImages
             ? { injectedImages: [...(t.injectedImages ?? t.injectedPrompts.map(() => [])), imgs] }
             : {}),
@@ -6524,21 +6576,12 @@ export const useApp = create<AppState>((set, get) => {
         await bridge.sendUserMessage(targetId, serialized.text, imgs);
         get().showToast(msg("已发送至 Claude，将在当前步骤完成后生效"), "info");
       } catch (error) {
+        flushEvents();
+        if (!get().tabs[targetId]?.injectedIds?.includes(injectionId)) return;
         set((state) =>
           withTab(state, targetId, (t) => {
-            const idx = t.injectedPrompts.lastIndexOf(trimmed);
-            const nextInjected =
-              idx >= 0
-                ? [...t.injectedPrompts.slice(0, idx), ...t.injectedPrompts.slice(idx + 1)]
-                : t.injectedPrompts;
-            const nextInjectedImages =
-              idx >= 0 && t.injectedImages
-                ? [...t.injectedImages.slice(0, idx), ...t.injectedImages.slice(idx + 1)]
-                : t.injectedImages;
-            const nextInjectedAttachments =
-              idx >= 0 && t.injectedAttachments
-                ? [...t.injectedAttachments.slice(0, idx), ...t.injectedAttachments.slice(idx + 1)]
-                : t.injectedAttachments;
+            const remaining = withdrawInjection(t, injectionId);
+            if (!remaining) return t;
             const nextQueuedImages =
               imgs.length > 0 || t.task?.queuedImages
                 ? [imgs, ...(t.task?.queuedImages ?? t.queuedPrompts.map(() => []))]
@@ -6553,9 +6596,7 @@ export const useApp = create<AppState>((set, get) => {
                 : undefined;
             return {
               ...t,
-              injectedPrompts: nextInjected,
-              injectedImages: nextInjectedImages?.length ? nextInjectedImages : undefined,
-              injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
+              ...remaining,
               queuedPrompts: [trimmed, ...t.queuedPrompts],
               ...(nextQueuedImages || nextQueuedAttachments
                 ? {
@@ -6612,7 +6653,7 @@ export const useApp = create<AppState>((set, get) => {
         : tab.queuedPrompts[initialIndex] === desiredPrompt
           ? initialIndex
           : tab.queuedPrompts.indexOf(desiredPrompt);
-      if (currentIndex < 0) return;
+      if (currentIndex < 0 || isEditingQueuedItem(targetId, tab.task?.queuedIds, currentIndex)) return;
 
       const taken = takeQueuedPromptAt(tab.queuedPrompts, currentIndex);
       if (!taken) return;
@@ -7140,13 +7181,13 @@ export const useApp = create<AppState>((set, get) => {
       );
       if (!isInterruptible) {
         if (hadInjected) {
-          set((state) => withTab(state, tabId, (t) => ({ ...t, injectedPrompts: [], injectedImages: undefined })));
+          set((state) => withTab(state, tabId, (t) => ({ ...t, injectedPrompts: [], injectedIds: undefined, injectedImages: undefined, injectedAttachments: undefined })));
         }
         dispatchLocal(tabId, { kind: "local_interrupt", active: false });
         return;
       }
       if (hadInjected && tab!.chat.status === "idle" && tab!.chat.pending.length === 0) {
-        set((state) => withTab(state, tabId, (t) => ({ ...t, injectedPrompts: [], injectedImages: undefined })));
+        set((state) => withTab(state, tabId, (t) => ({ ...t, injectedPrompts: [], injectedIds: undefined, injectedImages: undefined, injectedAttachments: undefined })));
       }
       set(state=>withTab(state,tabId,t=>({...t,task:{...t.task,paused:true}})));
       dispatchLocal(tabId, { kind: "local_interrupt", active: true });
@@ -7574,6 +7615,7 @@ export const useApp = create<AppState>((set, get) => {
       const idx = panel.threads.findIndex((t) => t.id === threadId);
       if (idx < 0) return;
       const target = panel.threads[idx];
+      if (!confirmCloseSideChat(target)) return;
       sideChatUndoRegistry.delete(sideChatUndoKey(mainId, threadId));
       if (target.live || target.acpSessionId) void closeSideProcess(mainId, target, get().tabs[mainId]?.harness ?? "claude");
       set((state) =>
@@ -8654,12 +8696,14 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
 
+      const injectionId = nextQueuedPromptId();
       set((state) =>
         withSideChatThread(state, mainId, resolvedThreadId, (t) => {
           const prevInjected = t.injectedPrompts ?? [];
           return {
             ...t,
             injectedPrompts: [...prevInjected, trimmed],
+            injectedIds: [...ensureAlignedQueueIds(prevInjected, t.injectedIds), injectionId],
             ...(imgs.length > 0 || t.injectedImages
               ? { injectedImages: [...(t.injectedImages ?? prevInjected.map(() => [])), imgs] }
               : {}),
@@ -8679,23 +8723,14 @@ export const useApp = create<AppState>((set, get) => {
         await bridge.sendUserMessage(btwTabId, serialized.text, serialized.images);
         get().showToast(msg("已发送至 Claude，将在当前步骤完成后生效"), "info");
       } catch (error) {
+        flushEvents();
+        const pending = get().sideChats[mainId]?.threads.find((t) => t.id === resolvedThreadId);
+        if (!pending?.injectedIds?.includes(injectionId)) return;
         set((state) =>
           withSideChatThread(state, mainId, resolvedThreadId, (t) => {
-            const prevInjected = t.injectedPrompts ?? [];
+            const remaining = withdrawInjection(t, injectionId);
+            if (!remaining) return t;
             const prevQueue = t.queuedPrompts ?? [];
-            const idx = prevInjected.lastIndexOf(trimmed);
-            const nextInjected =
-              idx >= 0
-                ? [...prevInjected.slice(0, idx), ...prevInjected.slice(idx + 1)]
-                : prevInjected;
-            const nextInjectedImages =
-              idx >= 0 && t.injectedImages
-                ? [...t.injectedImages.slice(0, idx), ...t.injectedImages.slice(idx + 1)]
-                : t.injectedImages;
-            const nextInjectedAttachments =
-              idx >= 0 && t.injectedAttachments
-                ? [...t.injectedAttachments.slice(0, idx), ...t.injectedAttachments.slice(idx + 1)]
-                : t.injectedAttachments;
             const nextQueuedImages =
               imgs.length > 0 || t.queuedImages
                 ? [imgs, ...(t.queuedImages ?? prevQueue.map(() => []))]
@@ -8710,9 +8745,7 @@ export const useApp = create<AppState>((set, get) => {
                 : undefined;
             return {
               ...t,
-              injectedPrompts: nextInjected,
-              injectedImages: nextInjectedImages?.length ? nextInjectedImages : undefined,
-              injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
+              ...remaining,
               queuedPrompts: [trimmed, ...prevQueue],
               ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
               ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
@@ -8740,7 +8773,7 @@ export const useApp = create<AppState>((set, get) => {
         index,
         expectedQueueId,
       );
-      if (currentIndex < 0) return;
+      if (currentIndex < 0 || isEditingQueuedItem(sideChatProcessId(mainId, resolvedThreadId), thread.queuedIds, currentIndex)) return;
 
       const taken = takeQueuedPromptAt(prevQueue, currentIndex);
       if (!taken) return;
@@ -8781,6 +8814,7 @@ export const useApp = create<AppState>((set, get) => {
             withSideChatThread(state, mainId, thread.id, (t) => ({
               ...t,
               injectedPrompts: [],
+              injectedIds: undefined,
               injectedImages: undefined,
               injectedAttachments: undefined,
             })),
@@ -8796,6 +8830,7 @@ export const useApp = create<AppState>((set, get) => {
             withSideChatThread(state, mainId, thread.id, (t) => ({
               ...t,
               injectedPrompts: [],
+              injectedIds: undefined,
               injectedImages: undefined,
               injectedAttachments: undefined,
             })),
@@ -8886,6 +8921,7 @@ export const useApp = create<AppState>((set, get) => {
                     queuedImages: undefined,
                     queuedAttachments: undefined,
                     injectedPrompts: [],
+                    injectedIds: undefined,
                     injectedImages: undefined,
                     injectedAttachments: undefined,
                     chat: createChatState({ cwd, harness: get().tabs[mainId]?.harness ?? "claude" }),
@@ -9686,6 +9722,12 @@ export const useApp = create<AppState>((set, get) => {
       const targetTab = current.rightPanel.tabs.find((t) => t.id === rightTabId);
       if (!targetTab) return;
 
+      if (targetTab.kind === "review") {
+        const drafts = tabDiffDrafts(mainId);
+        if (!confirmDiscardFileDrafts(drafts.map(([, draft]) => draft.path))) return;
+        for (const [key, draft] of drafts) discardDiffDraft(key, draft);
+      }
+
       if (targetTab.kind === "files") {
         const dirtyPaths = getDirtyPathsForRightTab(rightTabId);
         if (dirtyPaths.length > 0) {
@@ -9696,8 +9738,9 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       if (targetTab.kind === "side_chat" && targetTab.threadId) {
-        sideChatUndoRegistry.delete(sideChatUndoKey(mainId, targetTab.threadId));
         const thread = current.sidePanel.threads.find((t) => t.id === targetTab.threadId);
+        if (thread && !confirmCloseSideChat(thread)) return;
+        sideChatUndoRegistry.delete(sideChatUndoKey(mainId, targetTab.threadId));
         if (thread && (thread.live || thread.acpSessionId)) void closeSideProcess(mainId, thread, get().tabs[mainId].harness);
       }
 
@@ -10817,6 +10860,13 @@ export interface SendScheduledOptions {
   onTargetTab?: (tabId: string, sessionId?: string) => void;
 }
 
+function checkSchedulePermissions(runtime: ScheduleRuntime, tab: TabState | undefined) {
+  if (!tab) throw new Error(msg("暂时找不到原会话，可能已被移除"));
+  if (!schedulePermissionsMatch(runtime, currentTabPermissions(useApp.getState(), tab))) {
+    throw new Error(msg("会话权限已变化，本次未发送。请编辑定时消息并重新确认权限。"));
+  }
+}
+
 // Keep the foreground tab, unsent drafts and model defaults untouched. The
 // ordinary queue path owns process startup, permissions, Review and retries.
 export async function sendScheduledMessage(
@@ -10845,7 +10895,7 @@ export async function sendScheduledMessage(
     if (!canLaunchTab(initialState, tab)) throw new Error(tabUnavailableReason(initialState, tab));
     useApp.setState(s => ({ tabs: { ...s.tabs, [tabId]: tab } }));
     const started = await sendQueuedPrompt(tabId, message, false, undefined, undefined, input.attachments, {
-      scheduleRunId: options?.runId,
+      scheduleRunId: options?.runId, scheduleRuntime: runtime,
     });
     if (!started) {
       const latest = useApp.getState().tabs[tabId];
@@ -10961,6 +11011,7 @@ export async function sendScheduledMessage(
     throw new Error(msg("此运行环境不支持文件引用"));
   }
 
+  checkSchedulePermissions(runtime, targetTab);
   if (targetTab.task?.restored) {
     let summaryForRestore = matchedSummary ?? findScheduleTargetSession(state, input);
     if (!summaryForRestore && targetTab.harness === "claude" && targetTab.chat.sessionId) {
@@ -10996,8 +11047,7 @@ export async function sendScheduledMessage(
   }
 
   const started = await sendQueuedPrompt(targetTab.id, message, false, undefined, undefined, input.attachments, {
-    scheduleRunId: options?.runId,
-    restoreOnFailure: false,
+    scheduleRunId: options?.runId, scheduleRuntime: runtime,
   });
   if (!started) {
     const latest = useApp.getState().tabs[targetTab.id];
@@ -11063,10 +11113,12 @@ async function sendPreparedPrompt(
   images: ImagePayload[],
   preparation: MainPromptPreparation,
   queued: boolean,
+  scheduleRuntime?: ScheduleRuntime,
 ): Promise<boolean> {
   const { id: tabId, harness } = tab;
   const current = () => useApp.getState().tabs[tabId];
   const sendOnce = async () => {
+    if (scheduleRuntime) checkSchedulePermissions(scheduleRuntime, current());
     preparation.dispatched = true;
     try {
       if (isAcp(harness)) await bridge.acpPrompt(tabId, text, images);
@@ -11108,7 +11160,7 @@ async function sendPreparedPrompt(
     await stopMainProcessAndWait(tabId, harness);
     if (preparation.cancelled) return false;
     flushEvents();
-    const restarted = await startLiveProcess(tabId, undefined, { resumeWithoutReplay: true });
+    const restarted = await startLiveProcess(tabId, undefined, { resumeWithoutReplay: true, scheduleRuntime });
     flushEvents();
     if (preparation.cancelled || !restarted || !current()?.live || current().chat.interruptRequested) return false;
     useApp.setState(s => withTab(s, tabId, t => ({
@@ -11145,7 +11197,7 @@ async function sendPreparedPrompt(
 async function startLiveProcess(
   tabId: string,
   onBeforeStart?: (cwd: string) => void,
-  options?: { resumeWithoutReplay?: boolean },
+  options?: { resumeWithoutReplay?: boolean; scheduleRuntime?: ScheduleRuntime },
 ): Promise<boolean> {
   const previousStop = mainStopsInFlight.get(tabId);
   const previousStart = mainStartsInFlight.get(tabId);
@@ -11193,7 +11245,7 @@ async function launchLiveProcess(
   tabId: string,
   launch: { cancelled: boolean },
   onBeforeStart?: (cwd: string) => void,
-  options?: { resumeWithoutReplay?: boolean },
+  options?: { resumeWithoutReplay?: boolean; scheduleRuntime?: ScheduleRuntime },
 ): Promise<boolean> {
   const pendingRecycle = authRecycleInFlight.get(tabId);
   if (pendingRecycle) await pendingRecycle;
@@ -11201,6 +11253,7 @@ async function launchLiveProcess(
   const state = useApp.getState();
   const tab = state.tabs[tabId];
   if (!tab) return false;
+  if (options?.scheduleRuntime) checkSchedulePermissions(options.scheduleRuntime, tab);
   if (isPluginId(tab.harness) && (!canLaunchTab(state, tab) || (tab.chat.sessionId && !hasCapability(tab.harness, "session.resume")))) {
     const message = acpMissingReason(state, tab.harness) ?? msg("此插件不支持恢复会话，请新建对话");
     failTask(tabId, message);
@@ -11343,9 +11396,10 @@ async function sendQueuedPrompt(
   operation?: string | null,
   images?: UserImage[],
   attachments?: AttachmentItem[],
-  options?: { scheduleRunId?: string; restoreOnFailure?: boolean },
+  options?: { scheduleRunId?: string; scheduleRuntime: ScheduleRuntime },
 ): Promise<boolean> {
-  const restoreOnFailure = options?.restoreOnFailure ?? true;
+  // A failed scheduled delivery belongs to its run, never to the ordinary queue.
+  const restoreOnFailure = !options?.scheduleRuntime;
   const initialAttachments =
     attachments !== undefined
       ? normalizeAttachments([], attachments)
@@ -11404,6 +11458,7 @@ async function sendQueuedPrompt(
   const state = useApp.getState();
   const tab = state.tabs[tabId];
   if (!tab) return false;
+  if (options?.scheduleRuntime) checkSchedulePermissions(options.scheduleRuntime, tab);
   const serialized = serializeQueuedPrompt(prompt, attachments, images, tab.cwd);
   const imgs = serialized.localImages;
   const resolvedAttachments = serialized.attachments;
@@ -11462,7 +11517,7 @@ async function sendQueuedPrompt(
       useApp.setState((current) => withTab(current, tabId, (t) => ({ ...t, startingPrompt: displayPrompt })));
       const started = await startLiveProcess(tabId, (cwd) => {
         prefetchedCapture = prefetchTurnCapture(cwd);
-      });
+      }, { scheduleRuntime: options?.scheduleRuntime });
       if (preparation.cancelled) return true;
       if (!started || useApp.getState().tabs[tabId]?.chat.interruptRequested) {
         useApp.setState((current) =>
@@ -11505,7 +11560,7 @@ async function sendQueuedPrompt(
     if (userItem?.kind === "user") preparation.provisionalItems.add(userItem);
     await triggerTurnStartCapture(tabId, displayPrompt, undefined, prefetchedCapture);
     if (preparation.cancelled) return true;
-    if (!await sendPreparedPrompt(tab, serialized.text, imgs, preparation, true) && !preparation.cancelled) {
+    if (!await sendPreparedPrompt(tab, serialized.text, imgs, preparation, true, options?.scheduleRuntime) && !preparation.cancelled) {
       if (restoreOnFailure) restorePrompt(userItem?.id);
       else dropUnsentUser(userItem?.id);
     }
@@ -11689,6 +11744,19 @@ function restoreHistory(id:string, source?: SessionSummary): Promise<boolean> {
   loadingHistory.set(id,promise);
   return promise;
 }
+
+useApp.subscribe((state, previous) => {
+  if (state.tabs === previous.tabs && state.sideChats === previous.sideChats) return;
+  reconcileQueueEdits((owner) => {
+    const side = parseSideChatProcessId(owner);
+    if (side) {
+      const thread = state.sideChats[side.mainId]?.threads.find((item) => item.id === side.threadId);
+      return thread && { prompts: thread.queuedPrompts ?? [], ids: thread.queuedIds };
+    }
+    const tab = state.tabs[owner];
+    return tab && { prompts: tab.queuedPrompts, ids: tab.task?.queuedIds };
+  });
+});
 
 useApp.subscribe((state, previous) => {
   if (!state.booted) return;

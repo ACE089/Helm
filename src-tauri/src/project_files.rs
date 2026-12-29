@@ -1742,6 +1742,10 @@ pub fn write_workspace_file(
             "目标路径不是有效文件: {rel_path}"
         )));
     }
+    // A truncated preview must never replace the original, even on a forced save.
+    if meta.len() > MAX_READ_TEXT_BYTES as u64 {
+        return Err(ProjectFileError::bad_request("文件超过 2 MB，仅支持预览"));
+    }
     if let Some(expected) = expected_stamp.filter(|s| !s.is_empty()) {
         let current = metadata_stamp(&meta);
         if current != expected {
@@ -1985,6 +1989,15 @@ mod tests {
         let oversized_content = oversized.content.unwrap();
         assert!(oversized_content.len() <= MAX_READ_TEXT_BYTES);
         assert!(oversized_content.chars().all(|c| c == '中'));
+        for expected in [oversized.stamp.as_deref(), None] {
+            assert!(
+                write_workspace_file(&root, "oversized.md", &oversized_content, expected).is_err()
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("oversized.md")).unwrap(),
+                oversized_utf8
+            );
+        }
 
         // Binary with NUL byte and binary with invalid UTF-8
         fs::write(root.join("bin.dat"), b"abc\0def").unwrap();

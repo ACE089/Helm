@@ -1,6 +1,6 @@
 import type { UiMode } from "./bridge/types";
 import type { AttachmentItem } from "./chat/composer-model";
-import { hasCapability, isHarnessId, type HarnessId } from "./harness";
+import { ACP_TURBO_MODE, hasCapability, isHarnessId, type HarnessId } from "./harness";
 import { msg } from "./locale";
 
 export type ScheduleRule =
@@ -15,6 +15,30 @@ export interface ScheduleRuntime {
   model: string | null;
   effort: string | null;
   acpConfig: Record<string, string>;
+}
+
+type SchedulePermissions = Pick<ScheduleRuntime, "harness" | "mode" | "acpConfig">;
+
+export function unrestrictedSchedule(runtime: SchedulePermissions): boolean {
+  const values = Object.values(runtime.acpConfig);
+  return runtime.mode === "bypass" ||
+    (runtime.harness === "codex" && runtime.acpConfig.mode === "full") ||
+    (runtime.harness === "kimi" && runtime.acpConfig.mode === "auto") ||
+    (runtime.harness === "antigravity" && values.includes("bypass-permissions")) ||
+    values.includes(ACP_TURBO_MODE);
+}
+
+// Compare permission choices only. A model or effort change needs no new consent.
+export function schedulePermissionsMatch(
+  saved: ScheduleRuntime,
+  { harness, mode, modeId, permission }: { harness: HarnessId; mode: UiMode; modeId: string; permission?: string },
+): boolean {
+  if (saved.harness !== harness) return false;
+  if (harness === "claude") return mode === saved.mode;
+  const expected = saved.acpConfig[modeId] ?? saved.acpConfig.mode ?? (harness === "codex" ? "review" : "");
+  if (expected) return permission === expected;
+  // A plan following CLI defaults never grants unattended full access.
+  return !unrestrictedSchedule({ harness, mode: "default", acpConfig: { mode: permission ?? "" } });
 }
 
 export interface ScheduleTarget {

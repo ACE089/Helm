@@ -10,6 +10,7 @@ import {
   syncDirtyPathsForRightTab,
   type FileDraftGuard,
 } from "./ui/file-draft-registry";
+import { editDiffDraft, tabDiffDrafts } from "./git/diff-drafts";
 import { useApp } from "./app-store";
 
 const mockBridge = createMockBridge("default");
@@ -84,6 +85,15 @@ function docAttachment(id: string, fileName: string): AttachmentItem {
   };
 }
 
+it("rejects oversized UTF-8 writes in browser preview without replacing the file", async () => {
+  const cwd = "/path/to/workspace";
+  const file = "README.md";
+  const original = await mockBridge.readWorkspaceFile(cwd, file);
+  await expect(mockBridge.writeWorkspaceFile!(cwd, file, "中".repeat(750_000), original.stamp))
+    .rejects.toMatchObject({ code: "bad_request" });
+  expect(await mockBridge.readWorkspaceFile(cwd, file)).toEqual(original);
+});
+
 describe("B01 close guards protect unsaved file drafts across all close entries", () => {
   function setupFilesPanel(paths: string[], dirtyPaths: string[]) {
     const tabId = createClaudeTab("sess-files");
@@ -119,6 +129,25 @@ describe("B01 close guards protect unsaved file drafts across all close entries"
     const unregister = registerFileDraftGuard(rightTabId, guard);
     return { tabId, rightTabId, discardDrafts, unregister };
   }
+
+  it("protects hidden working diff drafts when closing Review", () => {
+    const tabId = createClaudeTab("sess-review");
+    useApp.getState().openReviewTab(tabId);
+    const rightTabId = useApp.getState().rightPanels[tabId]!.activeId;
+    for (const path of ["a.ts", "repo-b/a.ts"]) {
+      editDiffDraft({
+        tabId, cwd: "/path/to/workspace", repoRelPath: path.includes("/") ? "repo-b" : ".",
+        file: { path: "a.ts", workspaceRelPath: path, status: "modified", staged: false, oldPath: null, additions: 1, deletions: 1 },
+      }, { baseText: "", stamp: "base", eol: "\n" }, { fullText: "pending", hunks: [] });
+    }
+    confirmMock.mockReturnValueOnce(false);
+    useApp.getState().closeRightTab(rightTabId, tabId);
+    expect(tabDiffDrafts(tabId)).toHaveLength(2);
+    expect(useApp.getState().rightPanels[tabId].activeId).toBe(rightTabId);
+    confirmMock.mockReturnValueOnce(true);
+    useApp.getState().closeRightTab(rightTabId, tabId);
+    expect(tabDiffDrafts(tabId)).toEqual([]);
+  });
 
   it("closeRightTab blocks cancellation and discards drafts only after confirmation", () => {
     const { tabId, rightTabId, discardDrafts, unregister } = setupFilesPanel(

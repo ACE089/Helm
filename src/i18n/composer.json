@@ -1,4 +1,6 @@
 {
+  "编辑期间暂停自动发送": ["Auto-send paused while editing","編集中は自動送信を一時停止","편집 중 자동 전송 일시 중지"],
+  "此侧聊有草稿或待发送的消息，确定关闭并丢弃吗？": ["This side chat has drafts or pending messages. Close and discard them?","このサイドチャットには下書きまたは送信待ちのメッセージがあります。破棄して閉じますか？","이 사이드 채팅에 초안이나 대기 중인 메시지가 있습니다. 버리고 닫을까요?"],
   "/btw 不污染主上下文": ["/btw without polluting main context","/btw でメインコンテキストを汚さない","/btw로 메인 컨텍스트를 오염시키지 않음"],
   "Tab 填入": ["Tab to fill","Tab で入力","Tab으로 입력"],
   "[{count} 张图片]": ["[{count} images]","[画像 {count} 枚]","[이미지 {count}장]"],

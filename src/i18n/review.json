@@ -1,4 +1,5 @@
 {
+  "文件超过 2 MB，仅支持预览": ["Files over 2 MB are preview-only","2 MB を超えるファイルはプレビューのみ可能です","2 MB를 초과하는 파일은 미리 보기만 가능합니다"],
   "Diff 批注": ["Diff comment","Diff コメント","Diff 댓글"],
   "加入会话草稿": ["Add to chat draft","チャットの下書きに追加","채팅 초안에 추가"],
   "批注{side}第 {line} 行": ["Comment on {side}, line {line}","{side}の {line} 行目にコメント","{side} {line}번 줄에 댓글 추가"],

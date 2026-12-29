@@ -341,5 +341,9 @@
   "正在切换接入方式…": ["Switching connection mode…","接続方式を切り替え中…","연결 방식 전환 중…"],
   "正在检测接入状态…": ["Detecting connection status…","接続状態を検出中…","연결 상태 확인 중…"],
   "请先安装 Codex CLI": ["Install Codex CLI first","先に Codex CLI をインストールしてください","먼저 Codex CLI를 설치하세요"],
-  "请先安装 Kimi Code CLI": ["Install Kimi Code CLI first","先に Kimi Code CLI をインストールしてください","먼저 Kimi Code CLI를 설치하세요"]
+  "请先安装 Kimi Code CLI": ["Install Kimi Code CLI first","先に Kimi Code CLI をインストールしてください","먼저 Kimi Code CLI를 설치하세요"],
+  "运行任务时防止系统休眠": ["Prevent system sleep while running tasks","タスク実行中はシステムのスリープを防ぐ","작업 실행 중 시스템 잠자기 방지"],
+  "在 Helm 运行会话、自动化或后台任务时，让电脑保持唤醒状态（屏幕仍可正常熄屏）。": ["Keep your Mac awake while Helm runs chats, automations, or background tasks (the display can still sleep).","Helm がチャット、オートメーション、またはバックグラウンドタスクを実行している間、Mac をスリープさせません（画面は通常どおりオフになります）。","Helm에서 세션, 자동화 또는 백그라운드 작업을 실행하는 동안 Mac을 깨어 있는 상태로 유지합니다(화면은 정상적으로 꺼집니다)."],
+  "有定时任务时防止系统休眠": ["Prevent system sleep for scheduled tasks","定期タスク待機中はシステムのスリープを防ぐ","예약 작업 대기 중 시스템 잠자기 방지"],
+  "存在已开启的定时消息或正在执行定时发送时，让电脑保持唤醒状态，以确保按时触发。": ["Keep your Mac awake while scheduled messages are enabled or running so they trigger on time.","有効な定期メッセージの待機中または実行中に Mac をスリープさせず、定刻どおり送信できるようにします。","활성화된 예약 메시지가 대기 중이거나 실행 중일 때 Mac을 깨어 있는 상태로 유지해 제시간에 전송되도록 합니다."]
 }

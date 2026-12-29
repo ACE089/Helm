@@ -49,6 +49,7 @@ import { Composer, canScheduleInComposer } from "./ui/Composer";
 import { ScheduleEditor, initialScheduleCwd } from "./ui/ScheduleEditor";
 import { readAttachments } from "./schedule-images";
 import { scheduleRuntime } from "./ui/ScheduleRuntimePicker";
+import { IconArrowRight, IconSideChat } from "./ui/Icons";
 import { SchedulesPage } from "./ui/SchedulesPage";
 
 const STORAGE_KEY = "helm.scheduled-messages.v1";
@@ -700,6 +701,78 @@ describe("session-targeted scheduled messages (Composer current chat)", () => {
       ...overrides,
     };
   }
+
+  it("blocks a scheduled chat after its permission changes, before starting the process", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const dispose = installSchedules();
+    try {
+      const tab = makeChatTab({
+        harness: "claude", mode: "default",
+        chat: createChatState({ cwd: "/path/to/workspace", harness: "claude", sessionId: "existing" }),
+      });
+      useApp.setState({ activeTabId: tab.id, tabs: { [tab.id]: tab } });
+      const now = Date.now();
+      const at = now + 120_000;
+      const input = makeInput({ target: scheduleTargetForTab(tab), rule: { frequency: "once", at } });
+      expect(await saveSchedule(input, undefined, now)).toBe(true);
+      const starts = vi.spyOn(mockBridge, "startSession");
+      const prompts = vi.spyOn(mockBridge, "sendUserMessage").mockResolvedValue(undefined);
+      await useApp.getState().setMode("bypass");
+      runDueMessages(at);
+      const run = () => useSchedules.getState().plans[0].runs[0];
+      await waitFor(() => run()?.status === "failed");
+      expect(run().error).toContain("权限已变化");
+      expect(starts).not.toHaveBeenCalled();
+      expect(prompts).not.toHaveBeenCalled();
+      expect(useApp.getState().tabs[tab.id].queuedPrompts).toEqual([]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("rechecks the live mode after asynchronous launch and before writing", async () => {
+    vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+    const dispose = installSchedules();
+    try {
+      const now = Date.now();
+      const at = now + 120_000;
+      expect(await saveSchedule(makeInput({ rule: { frequency: "once", at } }), undefined, now)).toBe(true);
+      vi.spyOn(mockBridge, "startSession").mockImplementation(async ({ tabId }) => {
+        useApp.setState(({ tabs }) => ({ tabs: { ...tabs, [tabId]: { ...tabs[tabId], mode: "bypass" } } }));
+      });
+      const prompts = vi.spyOn(mockBridge, "sendUserMessage").mockResolvedValue(undefined);
+      runDueMessages(at);
+      const run = () => useSchedules.getState().plans[0].runs[0];
+      await waitFor(() => run()?.status === "failed");
+      expect(run().error).toContain("权限已变化");
+      expect(prompts).not.toHaveBeenCalled();
+      expect(useApp.getState().tabs[run().tabId].queuedPrompts).toEqual([]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(["startSession", "sendUserMessage"] as const)(
+    "does not transfer failed scheduled deliveries to the ordinary queue after %s fails", async (method) => {
+      vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
+      const dispose = installSchedules();
+      try {
+        const now = Date.now();
+        const at = now + 120_000;
+        expect(await saveSchedule(makeInput({ rule: { frequency: "once", at } }), undefined, now)).toBe(true);
+        const attempt = vi.spyOn(mockBridge, method).mockRejectedValueOnce({ code: "io", message: "delivery unknown" });
+        runDueMessages(at);
+        const run = () => useSchedules.getState().plans[0].runs[0];
+        await waitFor(() => run()?.status === "failed");
+        expect(attempt).toHaveBeenCalledTimes(1);
+        const tab = useApp.getState().tabs[run().tabId];
+        expect(tab.queuedPrompts).toEqual([]);
+        expect(tab.chat.items.some((item) => item.kind === "user")).toBe(false);
+      } finally {
+        dispose();
+      }
+    },
+  );
 
   it("saves without sending immediately, delivers into the original live chat continuing context, preserves drafts and active workspace, and jumps back to it", async () => {
     vi.spyOn(mockBridge, "waitForScheduleMinute").mockImplementation(() => new Promise(() => {}));
@@ -1477,11 +1550,14 @@ describe("session-targeted scheduled messages (Composer current chat)", () => {
       const missingHtml = renderToStaticMarkup(createElement(ScheduleEditor, { plan: sessionPlan, close: () => {} }));
       expect(missingHtml).toContain("暂时找不到原会话，可能已被移除");
 
-      // SchedulesPage shows original chat label, borderless open action, and accurate description.
+      // SchedulesPage shows original chat label, borderless chat-bubble open action, and accurate description.
       useApp.setState({ tabs: { [tabId]: chatTab }, activeTabId: tabId });
       const pageHtml = renderToStaticMarkup(createElement(SchedulesPage));
       expect(pageHtml).toContain("原会话：API migration");
       expect(pageHtml).toContain("打开原会话");
+      const openButtonMatch = pageHtml.match(/<button[^>]*aria-label="打开原会话"[^>]*>([\s\S]*?)<\/button>/);
+      expect(openButtonMatch?.[1]).toBe(renderToStaticMarkup(createElement(IconSideChat, { size: 15 })));
+      expect(openButtonMatch?.[1]).not.toBe(renderToStaticMarkup(createElement(IconArrowRight, { size: 15 })));
       expect(pageHtml).toContain("从此处新建会发送到新会话，从聊天创建会发送到原会话");
 
       // Opening target from SchedulesPage selects the live chat tab.

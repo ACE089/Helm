@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "./bridge/mock";
 import type { Bridge, PluginInfo, SessionEventPayload } from "./bridge/types";
+import { isEditingQueuedItem, setQueueEdit } from "./chat/queue-edits";
 import type { AttachmentItem } from "./chat/composer-model";
 import { registerPlugins, type HarnessId } from "./harness";
 import { sideChatProcessId, useApp } from "./app-store";
@@ -341,6 +342,116 @@ describe("side chat native queued messages and mid-turn steering", () => {
     useApp.getState().clearSideChat(mainId, threadId);
     expect(getThread(mainId, threadId)?.queuedPrompts).toEqual([]);
     expect(getThread(mainId, threadId)?.injectedPrompts).toEqual([]);
+  });
+
+  it.each(["main", "side"])("restores a failed %s chat injection only once when exit wins the race", async (kind) => {
+    const id = makeTab("claude");
+    const thread = useApp.getState().createSideChatThread(id)!;
+    const { processId, sendSpy } = stubIdleRunningSideClaude(id, thread);
+    const main = kind === "main";
+    const state = () => main ? useApp.getState().tabs[id] : getThread(id, thread)!;
+    const image = makeImageAttachment();
+    if (main) {
+      useApp.getState().setDraft("first");
+      await useApp.getState().send();
+      useApp.getState().enqueuePrompt("follow-up", id, undefined, [image]);
+    } else {
+      useApp.getState().setSideChatDraft("first", id, thread);
+      await useApp.getState().sendSideChat(undefined, id, thread);
+      useApp.getState().addSideChatAttachments([image], id, thread);
+      useApp.getState().setSideChatDraft("follow-up", id, thread);
+      await useApp.getState().sendSideChat(undefined, id, thread);
+    }
+    let rejectWrite!: (err: Error) => void;
+    sendSpy.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectWrite = reject; }));
+    const delivery = main
+      ? useApp.getState().sendQueuedNow(0, id)
+      : useApp.getState().sendSideChatQueuedNow(0, id, thread);
+    expect(state().injectedPrompts).toEqual(["follow-up"]);
+    emitEvent(main ? id : processId, { kind: "exit", code: 1 });
+    await vi.waitFor(() => expect(state().live).toBe(false));
+    rejectWrite(new Error("pipe closed"));
+    await delivery;
+    expect(state().queuedPrompts).toEqual(["follow-up"]);
+    expect(state().injectedPrompts).toEqual([]);
+    const queue = main ? useApp.getState().tabs[id].task : getThread(id, thread);
+    expect(queue?.queuedIds).toHaveLength(1);
+    expect(queue?.queuedAttachments?.[0]?.map((a) => a.id)).toEqual([image.id]);
+  });
+
+  it("distinguishes two identical injections with different attachments", async () => {
+    const id = makeTab("claude");
+    const thread = useApp.getState().createSideChatThread(id)!;
+    const { sendSpy } = stubIdleRunningSideClaude(id, thread);
+    useApp.getState().setDraft("first");
+    await useApp.getState().send();
+    let rejectFirst!: (err: Error) => void;
+    sendSpy.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectFirst = reject; }));
+    const first = useApp.getState().steerPrompt("same", id, undefined, [makeImageAttachment("one")]);
+    await useApp.getState().steerPrompt("same", id, undefined, [makeImageAttachment("two")]);
+    rejectFirst(new Error("rejected"));
+    await first;
+    const tab = useApp.getState().tabs[id];
+    expect(tab.task?.queuedAttachments?.[0]?.[0].id).toBe("one");
+    expect(tab.injectedAttachments?.[0]?.[0].id).toBe("two");
+    expect(tab.injectedIds).toHaveLength(1);
+  });
+
+  it("keeps an editing main row in order after an identical earlier row is removed", async () => {
+    const id = makeTab("claude");
+    const { sendSpy } = stubIdleRunningSideClaude(id, "unused");
+    useApp.getState().setDraft("first");
+    await useApp.getState().send();
+    for (const text of ["same", "same", "later"]) useApp.getState().enqueuePrompt(text, id);
+    const tab = () => useApp.getState().tabs[id];
+    const row = tab().task!.queuedIds![1];
+    setQueueEdit(id, { id: row, index: 1, token: Symbol(), original: "same", value: "updated", attachments: [] });
+    useApp.getState().removeQueuedPrompt(0, id);
+    expect(isEditingQueuedItem(id, tab().task?.queuedIds)).toBe(true);
+    emitEvent(id, { kind: "cli", value: { type: "result", subtype: "success", is_error: false, duration_ms: 20 } });
+    await vi.waitFor(() => expect(tab().chat.status).toBe("idle"));
+    await useApp.getState().continueQueue(id);
+    await useApp.getState().sendQueuedNow(0, id, row);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(tab().queuedPrompts).toEqual(["same", "later"]);
+    useApp.getState().updateQueuedPrompt(0, "updated", id, undefined, [], row);
+    setQueueEdit(id, undefined);
+    await useApp.getState().continueQueue(id);
+    expect(sendSpy).toHaveBeenLastCalledWith(id, "updated", []);
+    expect(tab().queuedPrompts).toEqual(["later"]);
+  });
+
+  it.each(["claude", "codex"] as const)("holds a %s side row during editing and confirms close", async (harness) => {
+    const id = makeTab(harness);
+    const thread = useApp.getState().createSideChatThread(id)!;
+    const processId = sideChatProcessId(id, thread);
+    const spy = harness === "claude"
+      ? stubIdleRunningSideClaude(id, thread).sendSpy
+      : stubRunningSideAcp(id, thread).promptSpy;
+    for (const text of ["first", "implement"]) {
+      useApp.getState().setSideChatDraft(text, id, thread);
+      await useApp.getState().sendSideChat(undefined, id, thread);
+    }
+    const row = getThread(id, thread)!.queuedIds![0];
+    setQueueEdit(processId, { id: row, index: 0, token: Symbol(), original: "implement", value: "review", attachments: [] });
+    emitEvent(processId, harness === "claude"
+      ? { kind: "cli", value: { type: "result", subtype: "success", is_error: false, duration_ms: 20 } }
+      : { kind: "acp_turn_end", stopReason: "end_turn", usage: null });
+    await vi.waitFor(() => expect(getThread(id, thread)?.chat.status).toBe("idle"));
+    await useApp.getState().sendSideChatQueuedNow(0, id, thread, row);
+    expect(spy).toHaveBeenCalledTimes(1);
+    const confirm = window.confirm;
+    try {
+      window.confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+      useApp.getState().closeSideChatThread(thread, id);
+      expect(getThread(id, thread)?.queuedPrompts).toEqual(["implement"]);
+      expect(isEditingQueuedItem(processId, [row])).toBe(true);
+      useApp.getState().closeSideChatThread(thread, id);
+      expect(getThread(id, thread)).toBeUndefined();
+      expect(isEditingQueuedItem(processId, [row])).toBe(false);
+    } finally {
+      window.confirm = confirm;
+    }
   });
 
   it("keeps remaining queued messages after manual stop and sends them when clicking -> while idle", async () => {

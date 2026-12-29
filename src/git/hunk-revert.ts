@@ -57,6 +57,12 @@ function checkedHunkStart(lines: readonly string[], hunk: GitDiffHunk): number |
   return cursor - start === hunk.newCount && oldCount === hunk.oldCount ? start : null;
 }
 
+/** A Git refresh and a working-tree read can finish in either order. */
+export function matchesWorkingHunks(text: string, hunks: readonly GitDiffHunk[]): boolean {
+  const { lines } = splitPreservingTrailingNewline(text);
+  return hunks.every((hunk) => checkedHunkStart(lines, hunk) !== null);
+}
+
 /** Validate the full hunk, even when the file gutter only reverts one visible run. */
 export function applyRevertHunk(
   fileTextLf: string,

@@ -5,6 +5,7 @@ import {
   isSessionSchedule,
   localTime,
   nextOccurrence,
+  schedulePermissionsMatch,
   supportsScheduling,
   timeInput,
   validInput,
@@ -31,6 +32,29 @@ function baseInput(overrides: Partial<ScheduleInput> = {}): ScheduleInput {
     ...overrides,
   };
 }
+
+describe("scheduled permission checks", () => {
+  it.each([
+    ["codex", "review", "full"],
+    ["kimi", "default", "auto"],
+    ["antigravity", "default", "bypass"],
+    ["antigravity", "plan", "bypass-permissions"],
+  ] as const)("requires renewed consent for %s changing from %s to %s", (harness, before, after) => {
+    const modeId = harness === "antigravity" ? "approval" : "mode";
+    const saved = { ...baseInput().runtime, harness, acpConfig: { [modeId]: before, model: "model-a" } };
+    const current = { harness, modeId, mode: "default" as const, permission: after };
+    expect(schedulePermissionsMatch(saved, current)).toBe(false);
+    expect(schedulePermissionsMatch({ ...saved, acpConfig: {} }, current)).toBe(false);
+    expect(schedulePermissionsMatch(saved, { ...current, permission: before })).toBe(true);
+    expect(schedulePermissionsMatch({ ...saved, acpConfig: { [modeId]: after } }, current)).toBe(true);
+  });
+
+  it("compares the saved Claude mode independently of the model", () => {
+    const saved = { ...baseInput().runtime, mode: "plan" as const, model: "model-a" };
+    expect(schedulePermissionsMatch(saved, { harness: "claude", mode: "acceptEdits", modeId: "mode" })).toBe(false);
+    expect(schedulePermissionsMatch(saved, { harness: "claude", mode: "plan", modeId: "mode" })).toBe(true);
+  });
+});
 
 describe("schedule rules and nextOccurrence", () => {
   it("formats local dates and rejects impossible calendar dates", () => {

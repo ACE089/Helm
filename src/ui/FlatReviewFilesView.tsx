@@ -394,7 +394,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     void bridge
       .readWorkspaceFile(cwd, wsSourcePath)
       .then((res) => {
-        if (fullFileLoadedKeyRef.current !== targetKey || res.content == null || res.isBinary) return;
+        if (fullFileLoadedKeyRef.current !== targetKey || res.truncated || res.content == null || res.isBinary || !res.stamp) return;
         const lf = normalizeToLf(res.content);
         const trimmed = lf.endsWith("\n") ? lf.slice(0, -1) : lf;
         setFullFileLines(trimmed.split("\n"));
@@ -684,6 +684,8 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
       activeFile.status !== "conflicted" &&
       !entry.repo.mergeHead &&
       !diff?.isBinary &&
+      !diff?.isTruncated &&
+      fullFileLines !== null &&
       onAfterMutate &&
       bridge?.writeWorkspaceFile,
   );

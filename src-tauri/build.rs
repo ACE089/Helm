@@ -6,9 +6,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/task_notifications.m");
         println!("cargo:rerun-if-changed=src/macos_proxy.m");
+        println!("cargo:rerun-if-changed=src/macos_power.m");
         cc::Build::new()
             .file("src/task_notifications.m")
             .file("src/macos_proxy.m")
+            .file("src/macos_power.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("task_notifications");

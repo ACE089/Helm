@@ -787,6 +787,8 @@ function inferMockLanguage(path: string): string | null {
   return null;
 }
 
+const MAX_WORKSPACE_TEXT_BYTES = 2 * 1024 * 1024;
+
 function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
@@ -1278,14 +1280,18 @@ function mockReadWorkspaceFile(relPath: string): WorkspaceFileContent {
   }
 
   const content = file.content ?? "";
+  const size = file.size ?? utf8ByteLength(content);
+  const truncated = size > MAX_WORKSPACE_TEXT_BYTES;
   return {
     path: cleanPath,
     name,
-    size: file.size ?? utf8ByteLength(content),
+    size,
     isBinary: false,
     isImage: false,
-    truncated: false,
-    content,
+    truncated,
+    content: truncated
+      ? new TextDecoder().decode(new TextEncoder().encode(content).subarray(0, MAX_WORKSPACE_TEXT_BYTES), { stream: true })
+      : content,
     mediaType: file.mediaType ?? null,
     imageData: null,
     language: file.language !== undefined ? file.language : inferMockLanguage(cleanPath),
@@ -4632,6 +4638,10 @@ export function createMockBridge(scenario: string): Bridge {
       if (existing && (existing.isBinary || existing.isImage)) {
         throw { code: "bad_request", message: "二进制或图片文件不支持直接写入" };
       }
+      if (utf8ByteLength(content) > MAX_WORKSPACE_TEXT_BYTES ||
+          (!override && existing && (existing.size ?? utf8ByteLength(existing.content ?? "")) > MAX_WORKSPACE_TEXT_BYTES)) {
+        throw { code: "bad_request", message: "文件超过 2 MB，仅支持预览" };
+      }
       const currentStamp = override ? `mock:${cleanPath}:v${override.version}` : `mock:${cleanPath}`;
       if (expectedStamp != null && expectedStamp !== currentStamp) {
         throw { code: "file_conflict", message: "文件已在外部修改，请重新加载或覆盖保存" };
@@ -4673,6 +4683,7 @@ export function createMockBridge(scenario: string): Bridge {
     onFileDrop: async () => () => undefined,
     onFileDragState: async () => () => undefined,
     setWindowMaterial: async () => false,
+    setSleepPrevention: async () => {},
     translationCapabilities: async () => ({ appleAvailable: true }),
     translateThinking: async ({ text, targetLanguage }) => {
       await delay(180);

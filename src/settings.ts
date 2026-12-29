@@ -54,6 +54,8 @@ export interface Settings extends Typography {
   promptSuggestions: boolean;
   reviewViewMode: ReviewViewMode;
   processOpenPosition: ProcessOpenPosition;
+  preventSleepWhileRunning: boolean;
+  preventSleepForSchedules: boolean;
   shortcuts: ShortcutOverrides;
 }
 
@@ -382,6 +384,8 @@ export const DEFAULT_SETTINGS: Settings = {
   promptSuggestions: true,
   reviewViewMode: "repo",
   processOpenPosition: "start",
+  preventSleepWhileRunning: false,
+  preventSleepForSchedules: false,
   shortcuts: {},
 };
 
@@ -420,6 +424,8 @@ export function loadSettings(): Settings {
       defaultHarness: isHarnessId(parsed.defaultHarness) ? parsed.defaultHarness : "recent",
       reviewViewMode: parsed.reviewViewMode === "files" ? "files" : "repo",
       processOpenPosition: parsed.processOpenPosition === "end" ? "end" : "start",
+      preventSleepWhileRunning: parsed.preventSleepWhileRunning === true,
+      preventSleepForSchedules: parsed.preventSleepForSchedules === true,
       shortcuts: readShortcuts(parsed.shortcuts),
     };
   } catch {

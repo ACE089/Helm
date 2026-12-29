@@ -1,4 +1,9 @@
 {
+  "会话权限已变化，本次未发送。请编辑定时消息并重新确认权限。": [
+    "Session permissions changed. This message was not sent. Edit the schedule to confirm permissions again.",
+    "セッションの権限が変更されたため、今回は送信しませんでした。予約メッセージを編集して権限を再確認してください。",
+    "세션 권한이 변경되어 이번 메시지를 보내지 않았습니다. 예약 메시지를 편집하여 권한을 다시 확인하세요."
+  ],
   "为定时消息添加附件": [
     "Attach files to a scheduled message",
     "予約メッセージにファイルを添付",

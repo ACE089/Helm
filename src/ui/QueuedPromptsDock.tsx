@@ -5,11 +5,10 @@ import {
   formatQueuedAttachmentSummary,
   imagesToAttachments,
   normalizeAttachments,
-  reconcileEditingQueueIndex,
   type AttachmentItem,
   type AttachmentKind,
-  type EditingQueueTarget,
 } from "../chat/composer-model";
+import { useQueueEdit } from "../chat/queue-edits";
 import type { UserImage } from "../chat/types";
 import { msg } from "../locale";
 import { FileDropHint, fileDropZoneTone } from "./FileDropHint";
@@ -83,14 +82,12 @@ export function QueuedPromptsDock({
   className?: string;
 }) {
   const [collapsed, setCollapsed] = useState(false);
-  const [editing, setEditing] = useState<(EditingQueueTarget & { attachments: AttachmentItem[]; token: number }) | null>(null);
-  const [editText, setEditText] = useState("");
+  const [editing, setEditing] = useQueueEdit(tabId);
   const [editDragOver, setEditDragOver] = useState(false);
   const [preview, setPreview] = useState<{ items: MediaPreviewItem[]; index: number } | null>(null);
   const dockRef = useRef<HTMLDivElement>(null);
   const editRef = useRef<HTMLTextAreaElement>(null);
   const editFileInputRef = useRef<HTMLInputElement>(null);
-  const editTokenRef = useRef(0);
   const attachFilesToEditRef = useRef<(files: Iterable<string | File>) => Promise<void>>(async () => undefined);
   const editIme = useImeGuard();
   const allowUploads = allowImages || allowFiles;
@@ -110,30 +107,17 @@ export function QueuedPromptsDock({
 
   useEffect(() => {
     setCollapsed(false);
-    editTokenRef.current += 1;
-    setEditing(null);
-    setEditText("");
     setEditDragOver(false);
     setPreview(null);
   }, [tabId]);
 
   useEffect(() => {
-    if (queuedPrompts.length === 0) {
-      setCollapsed(false);
-    }
-    setEditing((prev) => {
-      const next = reconcileEditingQueueIndex(prev, queuedPrompts, queuedIds);
-      if (prev && !next) {
-        editTokenRef.current += 1;
-        setEditText("");
-        setEditDragOver(false);
-      }
-      return next && prev ? { ...next, attachments: prev.attachments, token: prev.token } : null;
-    });
-  }, [queuedPrompts, queuedIds]);
+    if (!queuedPrompts.length) setCollapsed(false);
+    if (!editing) setEditDragOver(false);
+  }, [queuedPrompts.length, editing]);
 
   useEffect(() => {
-    if (editing === null) return;
+    if (!editing) return;
     const el = editRef.current;
     if (!el) return;
     el.focus();
@@ -157,7 +141,6 @@ export function QueuedPromptsDock({
       supportsImages: allowImages,
       supportsFiles: allowFiles,
       onAdd: (items) => {
-        if (editTokenRef.current !== token) return;
         setEditing((prev) =>
           prev && prev.token === token
             ? { ...prev, attachments: normalizeAttachments(prev.attachments, items) }
@@ -169,7 +152,7 @@ export function QueuedPromptsDock({
   };
   attachFilesToEditRef.current = attachFilesToEdit;
 
-  const isEditingAny = editing !== null;
+  const isEditingAny = editing !== undefined;
   useEffect(() => {
     if (!isEditingAny) {
       setEditDragOver(false);
@@ -199,7 +182,7 @@ export function QueuedPromptsDock({
   }, [isEditingAny]);
 
   const handlePickEditFiles = async () => {
-    if (!allowUploads || editing === null) {
+    if (!allowUploads || !editing) {
       if (!allowUploads) onToast(msg("此运行环境不支持附件"), "warn");
       return;
     }
@@ -232,42 +215,36 @@ export function QueuedPromptsDock({
   };
 
   const startEdit = (index: number, prompt: string, attachments: AttachmentItem[]) => {
+    if (editing) return;
     setCollapsed(false);
-    editTokenRef.current += 1;
     setEditing({
       index,
       original: prompt,
       id: queuedIds?.[index],
       attachments: attachments.slice(),
-      token: editTokenRef.current,
+      token: Symbol(),
+      value: prompt,
     });
-    setEditText(prompt);
   };
 
   const cancelEdit = () => {
-    editTokenRef.current += 1;
-    setEditing(null);
-    setEditText("");
+    setEditing(undefined);
     setEditDragOver(false);
   };
 
   const commitEdit = () => {
-    if (editing === null) return;
-    editTokenRef.current += 1;
-    onUpdate(editing.index, editText, editing.attachments, editing.id);
-    setEditing(null);
-    setEditText("");
+    if (!editing) return;
+    onUpdate(editing.index, editing.value, editing.attachments, editing.id);
+    setEditing(undefined);
     setEditDragOver(false);
   };
 
   const handleRemove = (index: number) => {
     const rowId = queuedIds?.[index];
-    if (editing !== null) {
+    if (editing !== undefined) {
       const removingEditedRow = editing.id && rowId ? editing.id === rowId : editing.index === index;
       if (removingEditedRow) {
-        editTokenRef.current += 1;
-        setEditing(null);
-        setEditText("");
+        setEditing(undefined);
         setEditDragOver(false);
       } else if (!editing.id && index < editing.index) {
         setEditing({ ...editing, index: editing.index - 1 });
@@ -278,7 +255,8 @@ export function QueuedPromptsDock({
 
   if (queuedPrompts.length === 0 && injectedPrompts.length === 0) return null;
 
-  const helperText = running ? msg("当前回复完成后自动发送") : msg("点击 → 立即发送");
+  const helperText = editing?.index === 0 ? msg("编辑期间暂停自动发送")
+    : running ? msg("当前回复完成后自动发送") : msg("点击 → 立即发送");
 
   return (
     <div
@@ -390,9 +368,10 @@ export function QueuedPromptsDock({
                             spellCheck={false}
                             ref={editRef}
                             rows={1}
-                            value={editText}
+                            value={editing?.value ?? ""}
                             onChange={(e) => {
-                              setEditText(e.target.value);
+                              const value = e.target.value;
+                              setEditing((prev) => prev && { ...prev, value });
                               resizeEditArea(e.target);
                             }}
                             onPaste={handleEditPaste}
@@ -463,6 +442,7 @@ export function QueuedPromptsDock({
                             </button>
                             <button
                               type="button"
+                              disabled={isEditingAny}
                               onClick={() => startEdit(index, prompt, attachments)}
                               title={msg("编辑")}
                               aria-label={msg("编辑")}

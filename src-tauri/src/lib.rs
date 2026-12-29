@@ -34,6 +34,7 @@ mod harness_catalog;
 mod harness_update;
 pub mod media;
 mod plugins;
+mod power;
 pub mod preview;
 mod project_files;
 mod quota;
@@ -145,6 +146,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(terminal::Terminals::default())
+        .manage(power::PowerManager::default())
         .manage(harness_catalog::CatalogWatch::default())
         .manage(translation::TranslationJobs::default())
         .register_asynchronous_uri_scheme_protocol(media::MEDIA_SCHEME, |ctx, request, responder| {
@@ -204,6 +206,7 @@ pub fn run() {
         .on_page_load(|view, payload| {
             if view.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
                 view.state::<terminal::Terminals>().stop_all();
+                view.state::<power::PowerManager>().release_all();
             }
         })
         .setup(|app| {
@@ -267,6 +270,7 @@ pub fn run() {
     #[cfg(debug_assertions)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         wait_for_schedule_minute,
+        power::set_sleep_prevention,
         app_update::check_app_update,
         app_update::install_app_update,
         app_update::restart_after_update,
@@ -429,6 +433,7 @@ pub fn run() {
     #[cfg(not(debug_assertions))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         wait_for_schedule_minute,
+        power::set_sleep_prevention,
         app_update::check_app_update,
         app_update::install_app_update,
         app_update::restart_after_update,
@@ -592,6 +597,7 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            handle.state::<power::PowerManager>().release_all();
             handle.state::<terminal::Terminals>().stop_all();
             handle.state::<Arc<automations::Automations>>().stop_all();
             handle.state::<harness_catalog::CatalogWatch>().stop();

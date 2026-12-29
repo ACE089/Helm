@@ -6,6 +6,7 @@ import { bindFileDrag } from "./ui/file-drag";
 import { TaskCenter } from "./ui/TaskCenter";
 import { SchedulesPage } from "./ui/SchedulesPage";
 import { installSchedules } from "./scheduled-messages";
+import { installSleepPrevention } from "./power-guard";
 import { UsageDashboard } from "./ui/UsageDashboard";
 import { AutomationsPage } from "./ui/AutomationsPage";
 import { installAutomationListeners } from "./automations-store";
@@ -156,6 +157,8 @@ export default function App() {
   useEffect(() => {
     if (booted) return installSchedules();
   }, [booted]);
+
+  useEffect(() => installSleepPrevention(), []);
 
   useEffect(() => {
     if (!booted) return;

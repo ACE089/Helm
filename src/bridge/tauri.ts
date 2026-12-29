@@ -595,5 +595,7 @@ export function createTauriBridge(): Bridge {
         }
       }),
     setWindowMaterial: (glass, dark) => invoke<boolean>("set_window_material", { glass, dark }),
+    setSleepPrevention: (runningTasks, scheduledMessages) =>
+      invoke<void>("set_sleep_prevention", { runningTasks, scheduledMessages }),
   };
 }
