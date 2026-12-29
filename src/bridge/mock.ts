@@ -2916,70 +2916,93 @@ export function createMockBridge(scenario: string): Bridge {
     });
   }
 
-  async function replaySideChat(tabId: string, prompt: string, state: { stopped: boolean }) {
-    const messageId = `btw-msg-${Date.now().toString(36)}`;
-    const answer = `快速侧边回答（无工具、不写入主会话）：关于「${prompt}」— 这是基于当前上下文的即时解答。你可以继续追问，或关闭右侧边栏回到主对话。`;
-    const chunks = answer.match(/.{1,12}/g) ?? [answer];
-    const thought = scenario === "thinking" ? "Check the timeout in `session.ts`." : "";
+  async function replaySideChat(tabId: string, initialPrompt: string, state: MockRunState) {
+    let currentPrompt: string | undefined = initialPrompt;
+    while (currentPrompt !== undefined) {
+      if (state.stopped) break;
+      const messageId = `btw-msg-${Date.now().toString(36)}`;
+      const answer = `快速侧边回答（无工具、不写入主会话）：关于「${currentPrompt}」— 这是基于当前上下文的即时解答。你可以继续追问，或关闭右侧边栏回到主对话。`;
+      const chunks = answer.match(/.{1,12}/g) ?? [answer];
+      const thought = scenario === "thinking" ? "Check the timeout in `session.ts`." : "";
 
-    emit(tabId, {
-      kind: "cli",
-      value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: messageId } } },
-    });
-    if (thought) {
-      emit(tabId, { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null,
-        event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: thought } } } });
-      await delay(1200);
-      if (state.stopped) return;
-      emit(tabId, { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null,
-        event: { type: "content_block_stop", index: 0 } } });
-    }
-    const index = thought ? 1 : 0;
-    emit(tabId, {
-      kind: "cli",
-      value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index, content_block: { type: "text", text: "" } } },
-    });
-
-    for (const chunk of chunks) {
-      if (state.stopped) return;
-      await delay(35);
-      if (state.stopped) return;
       emit(tabId, {
         kind: "cli",
-        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index, delta: { type: "text_delta", text: chunk } } },
+        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: messageId } } },
       });
-    }
+      if (thought) {
+        emit(tabId, { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null,
+          event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: thought } } } });
+        await delay(1200);
+        if (state.stopped) break;
+        emit(tabId, { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null,
+          event: { type: "content_block_stop", index: 0 } } });
+      }
+      const index = thought ? 1 : 0;
+      emit(tabId, {
+        kind: "cli",
+        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index, content_block: { type: "text", text: "" } } },
+      });
 
-    if (state.stopped) return;
-    emit(tabId, {
-      kind: "cli",
-      value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index } },
-    });
-    emit(tabId, {
-      kind: "cli",
-      value: {
-        type: "assistant",
-        uuid: `btw-a-${Date.now().toString(36)}`,
-        timestamp: new Date().toISOString(),
-        message: { id: messageId, role: "assistant", content: [
-          ...(thought ? [{ type: "thinking", thinking: thought }] : []),
-          { type: "text", text: answer },
-        ] },
-      },
-    });
-    emit(tabId, {
-      kind: "cli",
-      value: {
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        duration_ms: 210,
-        total_cost_usd: 0,
-        usage: { input_tokens: 48, output_tokens: 36 },
-        num_turns: 1,
-        result: "",
-      },
-    });
+      for (const chunk of chunks) {
+        if (state.stopped) break;
+        await delay(35);
+        if (state.stopped) break;
+        emit(tabId, {
+          kind: "cli",
+          value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index, delta: { type: "text_delta", text: chunk } } },
+        });
+      }
+
+      if (state.stopped) break;
+      emit(tabId, {
+        kind: "cli",
+        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index } },
+      });
+      emit(tabId, {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          uuid: `btw-a-${Date.now().toString(36)}`,
+          timestamp: new Date().toISOString(),
+          message: { id: messageId, role: "assistant", content: [
+            ...(thought ? [{ type: "thinking", thinking: thought }] : []),
+            { type: "text", text: answer },
+          ] },
+        },
+      });
+      emit(tabId, {
+        kind: "cli",
+        value: {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 210,
+          total_cost_usd: 0,
+          usage: { input_tokens: 48, output_tokens: 36 },
+          num_turns: 1,
+          result: "",
+        },
+      });
+
+      const nextInjected = shiftStdin(tabId);
+      if (nextInjected !== undefined && !state.stopped) {
+        emit(tabId, {
+          kind: "cli",
+          value: {
+            type: "user",
+            isReplay: true,
+            uuid: `btw-u-inject-${Date.now().toString(36)}`,
+            timestamp: new Date().toISOString(),
+            message: { role: "user", content: nextInjected },
+          },
+        });
+        currentPrompt = nextInjected;
+      } else {
+        currentPrompt = undefined;
+      }
+    }
+    state.activeLoop = false;
+    state.phase = "idle";
   }
 
   const finishPermission = (tabId:string,requestId: string, decision: PermissionDecision) => {
@@ -3855,6 +3878,11 @@ export function createMockBridge(scenario: string): Bridge {
         return;
       }
       if (tabId.startsWith("btw:")) {
+        const existingSide = running.get(tabId);
+        if (existingSide && existingSide.activeLoop && !existingSide.stopped) {
+          enqueueStdin(tabId, text);
+          return;
+        }
         const state: MockRunState = {
           stopped: false,
           activeLoop: true,

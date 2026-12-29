@@ -371,6 +371,28 @@ async fn antigravity_steering_keeps_the_turn_open_through_prompt_handoffs() {
 }
 
 #[tokio::test]
+async fn antigravity_side_chat_supports_mid_turn_steering() {
+    let h = Harness::new(&[("MOCK_ACP_AGENT_VERSION", "1.5.30")]);
+    h.manager.start(AcpStartArgs {
+        tab_id: "btw:main:side".into(),
+        cwd: std::env::temp_dir(),
+        resume_session_id: None,
+        resume_without_replay: false,
+        dangerously_skip_permissions: false,
+        initial_config: vec![],
+    }, &h.launch).await.unwrap();
+    h.ready().await;
+    h.manager.prompt("btw:main:side", "slow", &[]).await.unwrap();
+    h.wait(0, "slow side prompt", |e| matches!(e, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "waiting")).await;
+    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+    h.manager.steer("btw:main:side", "steer-finish", &[image]).await.unwrap();
+    h.wait(0, "side turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    assert_eq!(h.events().iter().filter(|e| matches!(e, SessionEvent::AcpTurnEnd { .. })).count(), 1);
+    h.manager.stop("btw:main:side");
+}
+
+#[tokio::test]
 async fn new_session_and_default_prompt() {
     let h = Harness::new(&[]);
     h.start(None, vec![]).await;

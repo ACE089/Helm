@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from "react";
-import { canLaunchTab, rejectsSideChatImages, tabUnavailableReason, sideChatOptions, sideChatPermissionOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
+import { canLaunchTab, rejectsSideChatImages, sideChatProcessId, tabUnavailableReason, sideChatOptions, sideChatPermissionOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import { harnessLabel, hasCapability, isAcp } from "../harness";
 import { confirmCodexFullAccess } from "../codex";
 import { findAcpConfigOption } from "../chat/acp-thought";
-import { attachmentDisplayLabel, type AttachmentItem } from "../chat/composer-model";
+import { attachmentDisplayLabel, resolveComposerSubmitMode, type AttachmentItem } from "../chat/composer-model";
 import { collectPromptHistory, stepSideChatHistory } from "../chat/input-history";
 import {
   rememberHydratedAttachments,
@@ -48,6 +48,7 @@ import { ThinkingContent } from "./ThinkingContent";
 import { Markdown } from "./Markdown";
 import { BackgroundTasks, TaskNotice } from "./BackgroundTasks";
 import { SideChatPermissionDock } from "./PermissionDock";
+import { QueuedPromptsDock } from "./QueuedPromptsDock";
 import { ComposerWeather } from "./ComposerWeather";
 import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
 import { AcpOptionPill } from "./AcpOptionPill";
@@ -85,7 +86,11 @@ export function SideChatPermissionPill({ tab, thread }: { tab: TabState; thread:
   const permission = sideChatPermissionOptions({ harnessCatalog }, tab, thread);
   const choose = (value: string) => useApp.getState().setSidePermission(tab.id, thread.id, value);
   const starting = thread.chat.status === "starting";
-  const busy = starting || thread.chat.status === "running" || thread.chat.pending.length > 0;
+  const busy =
+    starting ||
+    thread.chat.status === "running" ||
+    thread.chat.pending.length > 0 ||
+    (thread.injectedPrompts?.length ?? 0) > 0;
   if (isAcp(tab.harness)) {
     if (!permission.modeOption?.options.length) return null;
     const locked = starting || (thread.live && (!thread.acpReady || (busy && (tab.harness === "codex" || permission.turbo))));
@@ -256,6 +261,9 @@ export function SideChatView({
     addSideChatAttachments,
     removeSideChatAttachment,
     sendSideChat,
+    updateSideChatQueuedPrompt,
+    removeSideChatQueuedPrompt,
+    sendSideChatQueuedNow,
     stopSideChat,
     showToast,
     toggleRightPanelFullscreen,
@@ -273,9 +281,18 @@ export function SideChatView({
   const draft = activeThread?.draft ?? "";
   const quotes = activeThread?.quotes ?? [];
   const attachments = activeThread?.attachments ?? [];
+  const queuedPrompts = activeThread?.queuedPrompts ?? [];
+  const queuedIds = activeThread?.queuedIds;
+  const queuedImages = activeThread?.queuedImages;
+  const queuedAttachments = activeThread?.queuedAttachments;
+  const injectedPrompts = activeThread?.injectedPrompts ?? [];
+  const injectedImages = activeThread?.injectedImages;
+  const injectedAttachments = activeThread?.injectedAttachments;
+  const hasInjected = injectedPrompts.length > 0;
   const focusSeq = activeThread?.focusSeq ?? 0;
   const status = activeThread?.chat.status ?? "idle";
-  const running = status === "running" || status === "starting";
+  const running = status === "running" || status === "starting" || hasInjected;
+  const blocked = (activeThread?.chat.pending.length ?? 0) > 0;
   const supportsImages = !rejectsSideChatImages(tab, activeThread);
   const supportsFiles = hasCapability(tab.harness, "chat.files");
   const supportsAttachments = supportsFiles || supportsImages;
@@ -288,8 +305,20 @@ export function SideChatView({
       ? msg("此运行环境不支持文件引用")
       : null;
   const hasSendContent = hasSideChatSendContent(draft, quotes.length, attachments.length);
-  const canSend = Boolean(hasSendContent && !running && !activeThread?.switchingPermission && canLaunch && !attachmentIssue);
-  const liveStatus = resolveSideChatLiveStatus(activeThread?.chat);
+  const submitMode = resolveComposerSubmitMode({
+    running,
+    blocked,
+    canLaunch: Boolean(canLaunch && !activeThread?.switchingPermission && !attachmentIssue),
+    hasDraft: draft.trim().length > 0 || quotes.length > 0,
+    hasAttachments: attachments.length > 0,
+    hasImages: attachments.some((att) => att.kind === "image"),
+    isBtw: false,
+  });
+  const canSend = submitMode === "send" || submitMode === "queue";
+  const softDisabled =
+    Boolean(attachmentIssue) ||
+    (submitMode === "disabled" && hasSendContent && (!canLaunch || blocked));
+  const liveStatus = resolveSideChatLiveStatus(activeThread?.chat, hasInjected);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -596,7 +625,14 @@ export function SideChatView({
       showToast(attachmentIssue, "warn");
       return;
     }
-    if (!canSend) return;
+    if (!canSend) {
+      if (!canLaunch && hasSendContent) {
+        showToast(unavailableReason, "warn");
+      } else if (blocked && hasSendContent && !running) {
+        showToast(msg("请先处理当前的确认请求"), "info");
+      }
+      return;
+    }
     followOutput.current = true;
     historyBrowsePassRef.current = false;
     void sendSideChat(undefined, tab.id, activeThreadId);
@@ -767,6 +803,30 @@ export function SideChatView({
           />
         )}
         {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
+        {activeThread && (
+          <QueuedPromptsDock
+            tabId={sideChatProcessId(tab.id, activeThread.id)}
+            cwd={tab.cwd}
+            running={running}
+            canLaunch={canLaunch && !activeThread.switchingPermission}
+            allowImages={supportsImages}
+            allowFiles={supportsFiles}
+            queuedPrompts={queuedPrompts}
+            queuedIds={queuedIds}
+            queuedImages={queuedImages}
+            queuedAttachments={queuedAttachments}
+            injectedPrompts={injectedPrompts}
+            injectedImages={injectedImages}
+            injectedAttachments={injectedAttachments}
+            onSteerNow={(index, queueId) => void sendSideChatQueuedNow(index, tab.id, activeThreadId, queueId)}
+            onUpdate={(index, text, nextAttachments, queueId) =>
+              updateSideChatQueuedPrompt(index, text, tab.id, activeThreadId, nextAttachments, queueId)
+            }
+            onRemove={(index, queueId) => removeSideChatQueuedPrompt(index, tab.id, activeThreadId, queueId)}
+            onToast={showToast}
+            className="mb-2"
+          />
+        )}
         {attachmentIssue && (
           <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
             <IconAlertCircle size={13} />
@@ -1079,7 +1139,13 @@ export function SideChatView({
                 historyBrowsePassRef.current = false;
               }
             }}
-            placeholder={quotes.length > 0 ? msg("针对引用内容提问…") : msg("随时提问…")}
+            placeholder={
+              quotes.length > 0
+                ? msg("针对引用内容提问…")
+                : running
+                  ? msg("输入后续消息，按 Enter 加入排队…")
+                  : msg("随时提问…")
+            }
             className="block max-h-[240px] min-h-[24px] w-full resize-none bg-transparent p-0 text-prose leading-[1.6] text-ink outline-none placeholder:text-subtle"
           />
           <input
@@ -1112,7 +1178,32 @@ export function SideChatView({
               {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running || Boolean(activeThread.switchingPermission)} />}
             </div>
             <div className="-mr-1.5 flex shrink-0 items-center gap-1.5">
-              {running ? (
+              <button
+                type="button"
+                disabled={!canSend && !softDisabled}
+                aria-disabled={softDisabled ? true : undefined}
+                onClick={handleSend}
+                title={
+                  attachmentIssue
+                    ? attachmentIssue
+                    : !canLaunch
+                      ? unavailableReason
+                      : blocked && !running
+                        ? msg("请先处理当前的确认请求")
+                        : running
+                          ? msg("加入排队 (Enter)")
+                          : msg("发送 (Enter)")
+                }
+                aria-label={running ? msg("加入排队") : msg("发送")}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,opacity,transform] ${
+                  softDisabled
+                    ? "bg-hover text-subtle"
+                    : "bg-accent text-accent-ink hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
+                }`}
+              >
+                <IconSend size={15} />
+              </button>
+              {running && (
                 <button
                   type="button"
                   onClick={() => void stopSideChat(tab.id, activeThreadId)}
@@ -1121,17 +1212,6 @@ export function SideChatView({
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
                 >
                   <IconStop size={14} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!canSend}
-                  onClick={handleSend}
-                  title={msg("发送 (Enter)")}
-                  aria-label={msg("发送")}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[background-color,color,opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
-                >
-                  <IconSend size={15} />
                 </button>
               )}
             </div>
@@ -1231,7 +1311,9 @@ export function SideChatPane({
             const isActive = thread.id === activeThreadId;
             const threadPending = thread.chat.pending.length > 0;
             const threadRunning =
-              thread.chat.status === "running" || thread.chat.status === "starting";
+              thread.chat.status === "running" ||
+              thread.chat.status === "starting" ||
+              (thread.injectedPrompts?.length ?? 0) > 0;
             const threadTitle = displaySideChatTitle(thread.title);
             return (
               <div

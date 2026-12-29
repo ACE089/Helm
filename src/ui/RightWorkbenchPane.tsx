@@ -428,7 +428,10 @@ export function RightWorkbenchPane({
     (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "");
   const mainTitle =
     alias !== undefined ? alias : !rawMainTitle || rawMainTitle === "新会话" ? msg("新会话") : rawMainTitle;
-  const mainRunning = tab.chat.status === "running" || tab.chat.status === "starting";
+  const mainRunning =
+    tab.chat.status === "running" ||
+    tab.chat.status === "starting" ||
+    (tab.injectedPrompts?.length ?? 0) > 0;
   const mainPending = tab.chat.pending.length > 0;
 
   const statusDot = (pending: boolean, running: boolean) => pending ? (
@@ -438,7 +441,11 @@ export function RightWorkbenchPane({
     const thread = rt.kind === "side_chat" && sideChat?.threads.find((t) => t.id === rt.threadId);
     const running = rt.kind === "subagents"
       ? Object.values(tab.chat.subagents ?? {}).some((item) => item.status === "running")
-      : !!thread && (thread.chat.status === "running" || thread.chat.status === "starting");
+      : !!thread && (
+          thread.chat.status === "running" ||
+          thread.chat.status === "starting" ||
+          (thread.injectedPrompts?.length ?? 0) > 0
+        );
     return {
       id: rt.id,
       label: displayRightTabTitle(rt),

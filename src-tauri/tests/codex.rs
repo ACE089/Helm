@@ -296,6 +296,33 @@ async fn steers_the_active_codex_turn_with_text_and_image() {
 }
 
 #[tokio::test]
+async fn steers_the_active_ephemeral_side_chat_turn() {
+    let (manager, mut rx) = client();
+    let cli = mock();
+    let mut side = args();
+    side.tab_id = "btw:main:side".into();
+    side.resume_session_id = Some("saved".into());
+    side.initial_config.push(AcpConfigChoice { config_id: "thought_level".into(), value: "ultra".into() });
+    manager.start(side, &cli).await.unwrap();
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { session_id, .. } if session_id == "side"));
+    assert!(manager.steer("btw:main:side", "too early", &[]).await.is_err());
+    manager.prompt("btw:main:side", "steerable", &[]).await.unwrap();
+    loop {
+        if matches!(event(&mut rx).await, SessionEvent::AcpUpdate { update }
+            if update["content"]["text"] == "Ready to steer") {
+            break;
+        }
+    }
+    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+    manager.steer("btw:main:side", "focus on tests", &[image]).await.unwrap();
+    let events = through_turn_end(&mut rx).await;
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "Steered")));
+    assert!(manager.steer("btw:main:side", "too late", &[]).await.is_err());
+    manager.stop("btw:main:side");
+}
+
+#[tokio::test]
 async fn resume_and_model_list_can_complete_out_of_order() {
     let mut cli = mock();
     cli.env.insert("MOCK_RESUME_BARRIER".into(), "1".into());

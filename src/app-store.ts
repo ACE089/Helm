@@ -289,6 +289,13 @@ export interface SideChatSendOptions {
     images: UserImage[];
     composerHistory: ComposerHistoryState | null;
   };
+  /** Internal: sending a message dequeued from the side chat's own queue. */
+  fromQueue?: {
+    prompt: string;
+    images: UserImage[];
+    attachments: AttachmentItem[];
+    restoreOnFailure?: boolean;
+  };
 }
 
 export interface SideChatThread {
@@ -298,6 +305,13 @@ export interface SideChatThread {
   draft: string;
   quotes?: SideChatQuote[];
   attachments?: AttachmentItem[];
+  queuedPrompts?: string[];
+  queuedIds?: string[];
+  queuedImages?: UserImage[][];
+  queuedAttachments?: AttachmentItem[][];
+  injectedPrompts?: string[];
+  injectedImages?: UserImage[][];
+  injectedAttachments?: AttachmentItem[][];
   sideChatHistory?: SideChatHistoryState | null;
   focusSeq?: number;
   chat: ChatState;
@@ -764,6 +778,34 @@ export interface AppState {
     tabId?: string,
     threadId?: string,
     options?: SideChatSendOptions,
+  ) => Promise<void>;
+  updateSideChatQueuedPrompt: (
+    index: number,
+    text: string,
+    tabId?: string,
+    threadId?: string,
+    attachments?: AttachmentItem[],
+    expectedQueueId?: string,
+  ) => void;
+  removeSideChatQueuedPrompt: (
+    index: number,
+    tabId?: string,
+    threadId?: string,
+    expectedQueueId?: string,
+  ) => void;
+  clearSideChatQueuedPrompts: (tabId?: string, threadId?: string) => void;
+  steerSideChatPrompt: (
+    text: string,
+    tabId?: string,
+    threadId?: string,
+    images?: UserImage[],
+    attachments?: AttachmentItem[],
+  ) => Promise<void>;
+  sendSideChatQueuedNow: (
+    index: number,
+    tabId?: string,
+    threadId?: string,
+    expectedQueueId?: string,
   ) => Promise<void>;
   stopSideChat: (tabId?: string, threadId?: string) => Promise<void>;
   clearSideChat: (tabId?: string, threadId?: string) => void;
@@ -1535,6 +1577,73 @@ function normalizeTabQueuedIds(tab: TabState): TabState {
   return { ...tab, task: { ...tab.task, queuedIds: ensureAlignedQueueIds(tab.queuedPrompts, cur) } };
 }
 
+function resolveSideQueuedItemAttachments(
+  thread: Pick<SideChatThread, "queuedImages" | "queuedAttachments"> | undefined,
+  index: number,
+): AttachmentItem[] {
+  return resolveQueuedItemAttachments(thread, index);
+}
+
+function normalizeSideThreadQueuedIds(thread: SideChatThread): SideChatThread {
+  const queue = thread.queuedPrompts ?? [];
+  const len = queue.length;
+  if (len === 0) {
+    if (
+      (thread.queuedIds?.length ?? 0) === 0 &&
+      thread.queuedImages === undefined &&
+      thread.queuedAttachments === undefined
+    ) {
+      return thread;
+    }
+    return {
+      ...thread,
+      queuedIds: undefined,
+      queuedImages: undefined,
+      queuedAttachments: undefined,
+    };
+  }
+  const cur = thread.queuedIds;
+  if (alignedQueueIds(cur, len) && new Set(cur).size === len) return thread;
+  return { ...thread, queuedIds: ensureAlignedQueueIds(queue, cur) };
+}
+
+function restoreSideInjectedFields(t: SideChatThread): SideChatThread {
+  const injected = t.injectedPrompts ?? [];
+  if (injected.length === 0) return t;
+  const existingQueue = t.queuedPrompts ?? [];
+  const injectedImgs = t.injectedImages;
+  const existingQueuedImgs = t.queuedImages;
+  const nextQueuedImages =
+    injectedImgs?.some((imgs) => imgs.length > 0) || existingQueuedImgs
+      ? [
+          ...(injectedImgs ?? injected.map(() => [])),
+          ...(existingQueuedImgs ?? existingQueue.map(() => [])),
+        ]
+      : undefined;
+  const injectedAtts = t.injectedAttachments;
+  const existingQueuedAtts = t.queuedAttachments;
+  const nextQueuedAttachments =
+    injectedAtts?.some((atts) => atts.length > 0) || existingQueuedAtts
+      ? [
+          ...(injectedAtts ?? injected.map((_, i) => imagesToAttachments(injectedImgs?.[i] ?? []))),
+          ...(existingQueuedAtts ?? existingQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+        ]
+      : undefined;
+  return {
+    ...t,
+    queuedPrompts: [...injected, ...existingQueue],
+    queuedIds: [
+      ...injected.map(() => nextQueuedPromptId()),
+      ...ensureAlignedQueueIds(existingQueue, t.queuedIds),
+    ],
+    queuedImages: nextQueuedImages,
+    queuedAttachments: nextQueuedAttachments,
+    injectedPrompts: [],
+    injectedImages: undefined,
+    injectedAttachments: undefined,
+  };
+}
+
 function normalizePromptMatch(text: string): string {
   return text.replace(/\r\n/g, "\n").trim();
 }
@@ -1614,6 +1723,13 @@ function flushEvents() {
     images?: UserImage[];
     attachments?: AttachmentItem[];
     operation?: string | null;
+  }[] = [];
+  const sideQueuedToSend: {
+    mainId: string;
+    threadId: string;
+    prompt: string;
+    images?: UserImage[];
+    attachments?: AttachmentItem[];
   }[] = [];
   const sideReady: { harness: HarnessId; tabId: string; id: string; orphan: boolean }[] = [];
   const staleTabsToRecycle: { tabId: string; harness: HarnessId }[] = [];
@@ -1736,29 +1852,176 @@ function flushEvents() {
           deniedToolIds.includes(event.update.toolCallId)) {
           chat = reduceChat(chat, { kind: "local_denied", toolUseId: event.update.toolCallId }, now);
         }
-        const sideEnded =
-          event.kind === "acp_turn_end" ||
-          (event.kind === "acp_error" && event.during === "prompt") ||
-          (event.kind === "cli" && event.value.type === "result" && chat.status === "idle");
+        const sideLastItem = chat.items[chat.items.length - 1];
+        const isSideAcpEnd =
+          event.kind === "acp_turn_end" || (event.kind === "acp_error" && event.during === "prompt");
+        const sideCliTurnFinished =
+          event.kind === "cli" && event.value.type === "result" && chat.status === "idle";
+        const sideEnded = sideCliTurnFinished || isSideAcpEnd;
+        const sideTurnEnd = isSideAcpEnd
+          ? ([...chat.items].reverse().find((item) => item.kind === "turn_end") ?? null)
+          : sideLastItem?.kind === "turn_end"
+            ? sideLastItem
+            : null;
+        const sideStopped = sideEnded && (sideTurnEnd?.interrupted || thread.chat.interruptRequested);
+        const sideCwd = tabs[mainId]?.cwd ?? thread.chat.cwd ?? "";
+        const prevQueuedPrompts = thread.queuedPrompts ?? [];
+        const prevInjectedPrompts = thread.injectedPrompts ?? [];
+        let nextQueuedPrompts = prevQueuedPrompts;
+        let nextInjectedPrompts = prevInjectedPrompts;
+        let nextInjectedImages = thread.injectedImages;
+        let nextInjectedAttachments = thread.injectedAttachments;
+        let restoredInjectedImages: UserImage[][] | undefined;
+        let restoredInjectedAttachments: AttachmentItem[][] | undefined;
+        const appendedSideUser =
+          chat.items.length > thread.chat.items.length && sideLastItem?.kind === "user"
+            ? sideLastItem
+            : null;
+        if (appendedSideUser && nextInjectedPrompts.length > 0) {
+          const target = normalizePromptMatch(appendedSideUser.text);
+          const idx = nextInjectedPrompts.findIndex((p, i) => {
+            if (normalizePromptMatch(p) === target) return true;
+            const atts = nextInjectedAttachments?.[i];
+            if (!atts?.length) return false;
+            return (
+              normalizePromptMatch(serializeQueuedPrompt(p, atts, nextInjectedImages?.[i], sideCwd).text) === target
+            );
+          });
+          if (idx >= 0) {
+            nextInjectedPrompts = [
+              ...nextInjectedPrompts.slice(0, idx),
+              ...nextInjectedPrompts.slice(idx + 1),
+            ];
+            if (nextInjectedImages) {
+              nextInjectedImages = [
+                ...nextInjectedImages.slice(0, idx),
+                ...nextInjectedImages.slice(idx + 1),
+              ];
+            }
+            if (nextInjectedAttachments) {
+              nextInjectedAttachments = [
+                ...nextInjectedAttachments.slice(0, idx),
+                ...nextInjectedAttachments.slice(idx + 1),
+              ];
+            }
+          } else if (event.kind === "cli" && event.value.isReplay === true) {
+            nextInjectedPrompts = nextInjectedPrompts.slice(1);
+            if (nextInjectedImages) nextInjectedImages = nextInjectedImages.slice(1);
+            if (nextInjectedAttachments) nextInjectedAttachments = nextInjectedAttachments.slice(1);
+          }
+        }
+        const mainTabForSide = tabs[mainId];
+        if (
+          event.kind === "acp_ready" &&
+          !thread.acpWaitingPrompt &&
+          isAcp(thread.chat.harness) &&
+          chat.status === "idle" &&
+          chat.pending.length === 0 &&
+          !thread.switchingPermission &&
+          nextInjectedPrompts.length === 0 &&
+          nextQueuedPrompts.length > 0 &&
+          mainTabForSide &&
+          canLaunchTab(state, mainTabForSide)
+        ) {
+          const [nextPrompt, ...restQueue] = nextQueuedPrompts;
+          nextQueuedPrompts = restQueue;
+          sideQueuedToSend.push({
+            mainId,
+            threadId,
+            prompt: nextPrompt,
+            images: thread.queuedImages?.[0],
+            attachments: thread.queuedAttachments?.[0],
+          });
+        }
+        if (sideEnded) {
+          if (sideStopped || sideTurnEnd?.isError) {
+            nextInjectedPrompts = [];
+            nextInjectedImages = undefined;
+            nextInjectedAttachments = undefined;
+          } else if (
+            nextInjectedPrompts.length === 0 &&
+            nextQueuedPrompts.length > 0 &&
+            (isSideAcpEnd || thread.chat.pending.length === 0) &&
+            chat.pending.length === 0 &&
+            !thread.switchingPermission &&
+            mainTabForSide &&
+            canLaunchTab(state, mainTabForSide)
+          ) {
+            const [nextPrompt, ...restQueue] = nextQueuedPrompts;
+            nextQueuedPrompts = restQueue;
+            sideQueuedToSend.push({
+              mainId,
+              threadId,
+              prompt: nextPrompt,
+              images: thread.queuedImages?.[0],
+              attachments: thread.queuedAttachments?.[0],
+            });
+          }
+        }
+        if (event.kind === "exit" && nextInjectedPrompts.length > 0) {
+          nextQueuedPrompts = [...nextInjectedPrompts, ...nextQueuedPrompts];
+          restoredInjectedImages = nextInjectedImages;
+          restoredInjectedAttachments = nextInjectedAttachments;
+          nextInjectedPrompts = [];
+          nextInjectedImages = undefined;
+          nextInjectedAttachments = undefined;
+        }
+        const poppedSideQueue = nextQueuedPrompts.length < prevQueuedPrompts.length;
+        const prependedSideQueue = nextQueuedPrompts.length > prevQueuedPrompts.length;
+        const nextSideQueuedImages = poppedSideQueue
+          ? thread.queuedImages?.slice(1)
+          : prependedSideQueue && (restoredInjectedImages?.some((imgs) => imgs.length > 0) || thread.queuedImages)
+            ? [
+                ...(restoredInjectedImages ?? prevInjectedPrompts.map(() => [])),
+                ...(thread.queuedImages ?? prevQueuedPrompts.map(() => [])),
+              ]
+            : thread.queuedImages;
+        const nextSideQueuedAttachments = poppedSideQueue
+          ? thread.queuedAttachments?.slice(1)
+          : prependedSideQueue &&
+              (restoredInjectedAttachments?.some((atts) => atts.length > 0) || thread.queuedAttachments)
+            ? [
+                ...(restoredInjectedAttachments ??
+                  prevInjectedPrompts.map((_, i) => imagesToAttachments(restoredInjectedImages?.[i] ?? []))),
+                ...(thread.queuedAttachments ??
+                  prevQueuedPrompts.map((_, i) => resolveSideQueuedItemAttachments(thread, i))),
+              ]
+            : thread.queuedAttachments;
+        const nextSideQueuedIds = poppedSideQueue
+          ? ensureAlignedQueueIds(prevQueuedPrompts, thread.queuedIds).slice(1)
+          : prependedSideQueue
+            ? [
+                ...prevInjectedPrompts.map(() => nextQueuedPromptId()),
+                ...ensureAlignedQueueIds(prevQueuedPrompts, thread.queuedIds),
+              ]
+            : thread.queuedIds;
         const recycleSide =
           sideEnded &&
           Boolean(thread.authStale) &&
           thread.live &&
           chat.status === "idle" &&
-          chat.pending.length === 0;
+          chat.pending.length === 0 &&
+          nextInjectedPrompts.length === 0;
         if (recycleSide) {
           staleSidesToRecycle.push({ processId: tabId, harness: thread.chat.harness });
         }
-        nextThreads[threadIdx] = {
+        nextThreads[threadIdx] = normalizeSideThreadQueuedIds({
           ...thread,
           chat,
           deniedToolIds,
+          queuedPrompts: nextQueuedPrompts,
+          queuedIds: nextSideQueuedIds,
+          queuedImages: nextSideQueuedImages,
+          queuedAttachments: nextSideQueuedAttachments,
+          injectedPrompts: nextInjectedPrompts,
+          injectedImages: nextInjectedImages?.length ? nextInjectedImages : undefined,
+          injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
           ...(event.kind === "acp_ready" && thread.chat.harness !== "codex" ? { acpSessionId: event.sessionId } : {}),
           ...(event.kind === "acp_ready" ? { acpReady: true, acpWaitingPrompt: false } : {}),
           ...(recycleSide ? { acpReady: false, authStale: false } : {}),
           ...(event.kind === "exit" ? { authStale: false } : {}),
           live: event.kind === "exit" || recycleSide ? false : thread.live,
-        };
+        });
         sideChats[mainId] = { ...panel, threads: nextThreads };
         sideChatsChanged = true;
         continue;
@@ -2184,6 +2447,9 @@ function flushEvents() {
   for (const item of queuedToSend) {
     void sendQueuedPrompt(item.tabId, item.prompt, true, item.operation, item.images, item.attachments);
   }
+  for (const item of sideQueuedToSend) {
+    void sendQueuedSideChatPrompt(item.mainId, item.threadId, item.prompt, true, item.images, item.attachments);
+  }
 }
 
 function scheduleSessionRefresh() {
@@ -2554,6 +2820,8 @@ function makeSideChatThread(
     title: defaultSideChatTitle(index),
     live: false,
     draft: "",
+    queuedPrompts: [],
+    injectedPrompts: [],
     ...permissions,
     chat: createChatState({ cwd, harness, cliMode: permissions?.mode === "bypass" ? "default" : permissions?.mode ?? "default" }),
   };
@@ -2857,6 +3125,7 @@ function withSideChatThread(
   mainTabId: string,
   threadId: string | undefined,
   patch: (thread: SideChatThread) => SideChatThread,
+  queueIndex?: number,
 ): Partial<AppState> {
   return withSideChatPanel(state, mainTabId, (panel, cwd) => {
     const tab = state.tabs[mainTabId];
@@ -2864,14 +3133,44 @@ function withSideChatThread(
     const targetId = threadId ?? ready.activeId;
     const idx = ready.threads.findIndex((t) => t.id === targetId);
     if (idx < 0) return ready;
+    const prev = ready.threads[idx];
+    let next = patch(prev);
+    const prevQueue = prev.queuedPrompts ?? [];
+    const nextQueue = next.queuedPrompts ?? [];
+    if (next.queuedPrompts !== prev.queuedPrompts && nextQueue.length !== prevQueue.length) {
+      const diff = nextQueue.length - prevQueue.length;
+      const rawAt = queueIndex ?? (diff > 0 ? 0 : prevQueue.findIndex((p, i) => nextQueue[i] !== p));
+      const at = rawAt < 0 ? 0 : Math.max(0, Math.min(rawAt, prevQueue.length));
+      const adjust = <T,>(values: T[], value: T) => {
+        const result = values.slice();
+        result.splice(at, Math.max(0, -diff), ...Array(Math.max(diff, 0)).fill(value));
+        return result;
+      };
+      const prevIds = ensureAlignedQueueIds(prevQueue, prev.queuedIds);
+      const nextIds = prevIds.slice();
+      nextIds.splice(at, Math.max(0, -diff), ...Array.from({ length: Math.max(diff, 0) }, () => nextQueuedPromptId()));
+      const imgs = prev.queuedImages;
+      const atts = prev.queuedAttachments;
+      next = {
+        ...next,
+        ...(next.queuedIds === prev.queuedIds ? { queuedIds: nextIds } : {}),
+        ...(imgs && next.queuedImages === imgs ? { queuedImages: adjust(imgs, []) } : {}),
+        ...(atts && next.queuedAttachments === atts ? { queuedAttachments: adjust(atts, []) } : {}),
+      };
+    }
+    next = normalizeSideThreadQueuedIds(next);
     const threads = ready.threads.slice();
-    threads[idx] = patch(threads[idx]);
+    threads[idx] = next;
     return { ...ready, threads };
   });
 }
 
 function isSideChatThreadBusy(thread: SideChatThread): boolean {
-  return thread.chat.status === "running" || thread.chat.status === "starting";
+  return (
+    thread.chat.status === "running" ||
+    thread.chat.status === "starting" ||
+    (thread.injectedPrompts?.length ?? 0) > 0
+  );
 }
 
 function hasSideChatThreadDraft(thread: SideChatThread): boolean {
@@ -2891,6 +3190,7 @@ function isReusableBtwThread(
     thread &&
       thread.chat.harness === harness &&
       !isSideChatThreadBusy(thread) &&
+      !(thread.queuedPrompts?.length) &&
       !hasSideChatThreadDraft(thread),
   );
 }
@@ -7087,7 +7387,7 @@ export const useApp = create<AppState>((set, get) => {
         const liveThreads = panel.threads.filter((t) => t.live || (acp && t.acpSessionId));
         for (const thread of liveThreads) {
           dispatchSideChatLocal(tabId, thread.id, { kind: "local_status", status: "exited" });
-          set((state) => withSideChatThread(state, tabId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false, switchingPermission: false })));
+          set((state) => withSideChatThread(state, tabId, thread.id, (t) => ({ ...restoreSideInjectedFields(t), live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false, switchingPermission: false })));
           try {
             const processId = sideChatProcessId(tabId, thread.id);
             settleSideInitWaiter(processId, "cancelled");
@@ -7359,7 +7659,14 @@ export const useApp = create<AppState>((set, get) => {
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
           const isEmptyThread = (thread: SideChatThread | undefined): thread is SideChatThread =>
-            Boolean(thread && thread.chat.items.length === 0 && !thread.live && thread.chat.status === "idle");
+            Boolean(
+              thread &&
+                thread.chat.items.length === 0 &&
+                !thread.live &&
+                thread.chat.status === "idle" &&
+                !(thread.queuedPrompts?.length) &&
+                !(thread.injectedPrompts?.length),
+            );
 
           const activeRt = rightPanel.tabs.find((t) => t.id === rightPanel.activeId && t.kind === "side_chat");
           const activeThread = activeRt?.threadId
@@ -7493,7 +7800,7 @@ export const useApp = create<AppState>((set, get) => {
 
     setSideChoice: (mainId, threadId, key, value) => set(state =>
       withSideChatThread(state, mainId, threadId, thread => {
-        if (thread.switchingPermission || thread.chat.status === "running" || thread.chat.status === "starting") return thread;
+        if (thread.switchingPermission || isSideChatThreadBusy(thread)) return thread;
         if (key === "effort") return { ...thread, effort: value || undefined };
         const next = { ...thread, model: value || undefined };
         if (thread.live && thread.chat.harness === "claude") return next;
@@ -7512,7 +7819,7 @@ export const useApp = create<AppState>((set, get) => {
       const nextTurbo = tab.harness === "antigravity" && value === ACP_TURBO_MODE;
       if (acp) {
         if (!nextTurbo && !permission.modeOption?.options.some(item => item.value === value)) return;
-        const busy = thread.chat.status === "running" || thread.chat.pending.length > 0;
+        const busy = thread.chat.status === "running" || thread.chat.pending.length > 0 || (thread.injectedPrompts?.length ?? 0) > 0;
         if (thread.live && (!thread.acpReady || (busy && (tab.harness === "codex" || permission.turbo || nextTurbo)))) return;
       } else if (!["default", "auto", "acceptEdits", "plan", "bypass"].includes(value)) return;
       if (value === (acp ? permission.value : permission.claudeMode)) return;
@@ -7631,7 +7938,142 @@ export const useApp = create<AppState>((set, get) => {
         get().showToast(msg("请使用 Helm 界面操作此功能"), "warn");
         return;
       }
-      if (targetThread.chat.status === "running" || targetThread.chat.status === "starting") return;
+      const fromQueue = options?.fromQueue;
+      const isBusy =
+        targetThread.chat.status === "running" ||
+        targetThread.chat.status === "starting" ||
+        (targetThread.injectedPrompts?.length ?? 0) > 0;
+      if (isBusy) {
+        if (fromQueue) {
+          if (fromQueue.restoreOnFailure !== false) {
+            set((current) =>
+              withSideChatThread(current, mainId, resolvedThreadId, (t) => {
+                const prevQueue = t.queuedPrompts ?? [];
+                const nextQueuedImages =
+                  fromQueue.images.length > 0 || t.queuedImages
+                    ? [fromQueue.images, ...(t.queuedImages ?? prevQueue.map(() => []))]
+                    : undefined;
+                const nextQueuedAttachments =
+                  fromQueue.attachments.length > 0 || t.queuedAttachments
+                    ? [
+                        fromQueue.attachments,
+                        ...(t.queuedAttachments ??
+                          prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+                      ]
+                    : undefined;
+                return {
+                  ...t,
+                  queuedPrompts: [fromQueue.prompt, ...prevQueue],
+                  ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+                  ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+                };
+              }, 0),
+            );
+          }
+          return;
+        }
+        if (useComposerPayload) {
+          const prepared = prepareDraftForQueue(
+            outgoingSegments ?? textToSegments(draftTrimmed),
+            prevAttachments,
+            mainTab.cwd,
+          );
+          if (prepared.hasContent) {
+            sideChatUndoRegistry.delete(sideChatUndoKey(mainId, resolvedThreadId));
+            set((current) =>
+              withSideChatThread(current, mainId, resolvedThreadId, (t) => {
+                const prevQueue = t.queuedPrompts ?? [];
+                const nextQueuedImages =
+                  prepared.images.length > 0 || t.queuedImages
+                    ? [...(t.queuedImages ?? prevQueue.map(() => [])), prepared.images]
+                    : undefined;
+                const nextQueuedAttachments =
+                  prepared.attachments.length > 0 || t.queuedAttachments
+                    ? [
+                        ...(t.queuedAttachments ??
+                          prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+                        prepared.attachments,
+                      ]
+                    : undefined;
+                return {
+                  ...t,
+                  draft: "",
+                  quotes: [],
+                  attachments: [],
+                  sideChatHistory: null,
+                  queuedPrompts: appendQueuedPrompt(
+                    prevQueue,
+                    prepared.promptText,
+                    prepared.attachments.length > 0,
+                  ),
+                  ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+                  ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+                };
+              }, (targetThread.queuedPrompts ?? []).length),
+            );
+          }
+          return;
+        }
+        const queuedAttachments =
+          itemAttachments && itemAttachments.length > 0
+            ? normalizeAttachments([], itemAttachments)
+            : localImages.length > 0
+              ? imagesToAttachments(localImages)
+              : [];
+        const queuedImages = attachmentsToUserImages(queuedAttachments);
+        set((current) =>
+          withSideChatThread(current, mainId, resolvedThreadId, (t) => {
+            const prevQueue = t.queuedPrompts ?? [];
+            const nextQueuedImages =
+              queuedImages.length > 0 || t.queuedImages
+                ? [...(t.queuedImages ?? prevQueue.map(() => [])), queuedImages]
+                : undefined;
+            const nextQueuedAttachments =
+              queuedAttachments.length > 0 || t.queuedAttachments
+                ? [
+                    ...(t.queuedAttachments ??
+                      prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+                    queuedAttachments,
+                  ]
+                : undefined;
+            return {
+              ...t,
+              queuedPrompts: appendQueuedPrompt(prevQueue, prompt, queuedAttachments.length > 0),
+              ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+              ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+            };
+          }, (targetThread.queuedPrompts ?? []).length),
+        );
+        return;
+      }
+      if (targetThread.chat.pending.length > 0) {
+        if (fromQueue && fromQueue.restoreOnFailure !== false) {
+          set((current) =>
+            withSideChatThread(current, mainId, resolvedThreadId, (t) => {
+              const prevQueue = t.queuedPrompts ?? [];
+              const nextQueuedImages =
+                fromQueue.images.length > 0 || t.queuedImages
+                  ? [fromQueue.images, ...(t.queuedImages ?? prevQueue.map(() => []))]
+                  : undefined;
+              const nextQueuedAttachments =
+                fromQueue.attachments.length > 0 || t.queuedAttachments
+                  ? [
+                      fromQueue.attachments,
+                      ...(t.queuedAttachments ??
+                        prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+                    ]
+                  : undefined;
+              return {
+                ...t,
+                queuedPrompts: [fromQueue.prompt, ...prevQueue],
+                ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+                ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+              };
+            }, 0),
+          );
+        }
+        return;
+      }
 
       const selection = sideChatOptions(state, mainTab, targetThread);
       const permission = sideChatPermissionOptions(state, mainTab, targetThread);
@@ -7643,6 +8085,28 @@ export const useApp = create<AppState>((set, get) => {
         ? prevDraft
         : promptOverride.trim() || options?.displayText || prompt;
       const restoreDraftOnFailure = (t: SideChatThread): Partial<SideChatThread> => {
+        if (fromQueue) {
+          if (fromQueue.restoreOnFailure === false) return {};
+          const prevQueue = t.queuedPrompts ?? [];
+          const nextQueuedImages =
+            fromQueue.images.length > 0 || t.queuedImages
+              ? [fromQueue.images, ...(t.queuedImages ?? prevQueue.map(() => []))]
+              : undefined;
+          const nextQueuedAttachments =
+            fromQueue.attachments.length > 0 || t.queuedAttachments
+              ? [
+                  fromQueue.attachments,
+                  ...(t.queuedAttachments ??
+                    prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+                ]
+              : undefined;
+          return {
+            queuedPrompts: [fromQueue.prompt, ...prevQueue],
+            queuedIds: [nextQueuedPromptId(), ...ensureAlignedQueueIds(prevQueue, t.queuedIds)],
+            ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+            ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+          };
+        }
         if (useComposerPayload) {
           const restoredAttachments = prevAttachments.length > 0
             ? { attachments: normalizeAttachments(prevAttachments, t.attachments ?? []) }
@@ -7669,6 +8133,7 @@ export const useApp = create<AppState>((set, get) => {
       const buildStartupFailurePatch = (
         current: AppState,
         threadPatch: Partial<SideChatThread> = {},
+        unsentUserId?: string,
       ): Partial<AppState> => {
         const snapshot = options?.restoreMainComposer;
         const mainTabNow = current.tabs[mainId];
@@ -7696,12 +8161,13 @@ export const useApp = create<AppState>((set, get) => {
             ...sp,
             threads: sp.threads.map((t) =>
               t.id === resolvedThreadId
-                ? {
+                ? normalizeSideThreadQueuedIds({
                     ...t,
                     ...threadPatch,
+                    ...(unsentUserId ? { chat: removeUnsentUser(t.chat, unsentUserId) } : {}),
                     title: prevTitle,
                     ...(restoreMain ? {} : restoreDraftOnFailure(t)),
-                  }
+                  })
                 : t,
             ),
           },
@@ -7741,6 +8207,19 @@ export const useApp = create<AppState>((set, get) => {
               : t,
           );
           const matchingRt = rp.tabs.find((rt) => rt.kind === "side_chat" && rt.threadId === resolvedThreadId);
+          if (fromQueue) {
+            return {
+              sidePanel: { ...sp, threads: nextThreads },
+              rightPanel: matchingRt
+                ? {
+                    ...rp,
+                    tabs: rp.tabs.map((rt) =>
+                      rt.id === matchingRt.id ? { ...rt, title: nextTitle } : rt,
+                    ),
+                  }
+                : rp,
+            };
+          }
           const nextTabs = matchingRt
             ? rp.tabs.map((rt) =>
                 rt.id === matchingRt.id ? { ...rt, title: nextTitle } : rt,
@@ -7906,6 +8385,7 @@ export const useApp = create<AppState>((set, get) => {
         }
       }
 
+      let optimisticUserId: string | undefined;
       set((current) => withSideChatThread(current, mainId, resolvedThreadId, (thread) => {
         const chat = reduceChat(
           thread.chat,
@@ -7919,6 +8399,8 @@ export const useApp = create<AppState>((set, get) => {
           },
           Date.now(),
         );
+        const last = chat.items[chat.items.length - 1];
+        if (last?.kind === "user") optimisticUserId = last.id;
         const waiting = isAcp(mainTab.harness) && !thread.acpReady;
         return { ...thread, acpWaitingPrompt: waiting, chat: waiting ? { ...chat, status: "starting" } : chat };
       }));
@@ -7927,14 +8409,360 @@ export const useApp = create<AppState>((set, get) => {
         else await bridge.sendUserMessage(btwTabId, prompt, payloadImages);
       } catch (error) {
         if (!get().sideChats[mainId]?.threads.some((thread) => thread.id === resolvedThreadId && thread.live)) return;
-        set((current) => buildStartupFailurePatch(current));
+        set((current) => buildStartupFailurePatch(current, {}, fromQueue ? optimisticUserId : undefined));
         dispatchSideChatLocal(mainId, resolvedThreadId, {
           kind: "local_notice",
           level: "error",
-          text: msg("消息未发出：{error}", { error: errorText(error) }),
+          text: fromQueue
+            ? msg("排队消息未发出：{error}", { error: errorText(error) })
+            : msg("消息未发出：{error}", { error: errorText(error) }),
         });
         dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
       }
+    },
+
+    updateSideChatQueuedPrompt: (index, text, tabId, threadId, attachments, expectedQueueId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId) return;
+      const panel = get().sideChats[mainId];
+      if (!panel) return;
+      const targetId = threadId ?? panel.activeId;
+      const current = panel.threads.find((t) => t.id === targetId);
+      if (!current) return;
+      const currentQueue = current.queuedPrompts ?? [];
+      const targetIndex = resolveQueuedItemIndex(
+        currentQueue.length,
+        current.queuedIds,
+        index,
+        expectedQueueId,
+      );
+      if (targetIndex < 0) return;
+      const existingAttachments = resolveSideQueuedItemAttachments(current, targetIndex);
+      const nextAttachments =
+        attachments !== undefined ? normalizeAttachments([], attachments) : existingAttachments;
+      const nextImages =
+        attachments !== undefined
+          ? attachmentsToUserImages(nextAttachments)
+          : (current.queuedImages?.[targetIndex] ?? attachmentsToUserImages(nextAttachments));
+      const allowEmpty = nextImages.length > 0 || nextAttachments.length > 0;
+      set((state) =>
+        withSideChatThread(state, mainId, targetId, (thread) => {
+          const prevQueue = thread.queuedPrompts ?? [];
+          const resolvedIndex = resolveQueuedItemIndex(
+            prevQueue.length,
+            thread.queuedIds,
+            targetIndex,
+            expectedQueueId,
+          );
+          if (resolvedIndex < 0) return thread;
+          const nextQueue = editQueuedPrompt(prevQueue, resolvedIndex, text, allowEmpty);
+          if (nextQueue.length < prevQueue.length || attachments === undefined) {
+            return { ...thread, queuedPrompts: nextQueue };
+          }
+          const shouldTrackImages = nextImages.length > 0 || Boolean(thread.queuedImages);
+          const nextQueuedImages = shouldTrackImages
+            ? (thread.queuedImages ?? prevQueue.map(() => [])).slice()
+            : undefined;
+          if (nextQueuedImages) nextQueuedImages[resolvedIndex] = nextImages;
+
+          const shouldTrackAttachments =
+            nextAttachments.length > 0 || Boolean(thread.queuedAttachments);
+          const nextQueuedAttachments = shouldTrackAttachments
+            ? (
+                thread.queuedAttachments ??
+                prevQueue.map((_, i) => resolveSideQueuedItemAttachments(thread, i))
+              ).slice()
+            : undefined;
+          if (nextQueuedAttachments) nextQueuedAttachments[resolvedIndex] = nextAttachments;
+
+          return {
+            ...thread,
+            queuedPrompts: nextQueue,
+            ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+            ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+          };
+        }, targetIndex),
+      );
+    },
+
+    removeSideChatQueuedPrompt: (index, tabId, threadId, expectedQueueId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId) return;
+      const panel = get().sideChats[mainId];
+      if (!panel) return;
+      const targetId = threadId ?? panel.activeId;
+      const current = panel.threads.find((t) => t.id === targetId);
+      if (!current) return;
+      const currentQueue = current.queuedPrompts ?? [];
+      const targetIndex = resolveQueuedItemIndex(
+        currentQueue.length,
+        current.queuedIds,
+        index,
+        expectedQueueId,
+      );
+      if (targetIndex < 0) return;
+      set((state) =>
+        withSideChatThread(state, mainId, targetId, (thread) => {
+          const prevQueue = thread.queuedPrompts ?? [];
+          const resolved = resolveQueuedItemIndex(
+            prevQueue.length,
+            thread.queuedIds,
+            targetIndex,
+            expectedQueueId,
+          );
+          if (resolved < 0) return thread;
+          return {
+            ...thread,
+            queuedPrompts: removeQueuedPromptAt(prevQueue, resolved),
+          };
+        }, targetIndex),
+      );
+    },
+
+    clearSideChatQueuedPrompts: (tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId) return;
+      const panel = get().sideChats[mainId];
+      if (!panel) return;
+      const targetId = threadId ?? panel.activeId;
+      set((state) =>
+        withSideChatThread(state, mainId, targetId, (thread) => ({
+          ...thread,
+          queuedPrompts: [],
+          queuedIds: undefined,
+          queuedImages: undefined,
+          queuedAttachments: undefined,
+        })),
+      );
+    },
+
+    steerSideChatPrompt: async (text, tabId, threadId, images, attachments) => {
+      flushEvents();
+      const mainId = tabId ?? get().activeTabId;
+      const trimmed = text.trim();
+      if (!mainId) return;
+      const mainTab = get().tabs[mainId];
+      const panel = get().sideChats[mainId];
+      if (!mainTab || !panel) return;
+      const resolvedThreadId = threadId ?? panel.activeId;
+      const thread = panel.threads.find((t) => t.id === resolvedThreadId);
+      if (!thread || thread.chat.harness !== mainTab.harness) return;
+      const serialized = serializeQueuedPrompt(trimmed, attachments, images, mainTab.cwd);
+      const imgs = serialized.localImages;
+      const resolvedAttachments = serialized.attachments;
+      if (!serialized.text && serialized.images.length === 0) return;
+      if (!canLaunchTab(get(), mainTab)) return;
+      if (rejectsSideChatImages(mainTab, thread) && serialized.images.length > 0) {
+        get().showToast(msg("此运行环境不支持图片"), "warn");
+        return;
+      }
+      if (
+        !hasCapability(mainTab.harness, "chat.files") &&
+        resolvedAttachments.some((att) => att.kind !== "image")
+      ) {
+        get().showToast(msg("此运行环境不支持文件引用"), "warn");
+        return;
+      }
+
+      const isBusy =
+        thread.chat.status === "running" ||
+        thread.chat.status === "starting" ||
+        thread.chat.pending.length > 0 ||
+        (thread.injectedPrompts?.length ?? 0) > 0;
+      if (!isBusy) {
+        await sendQueuedSideChatPrompt(mainId, resolvedThreadId, trimmed, true, imgs, resolvedAttachments);
+        return;
+      }
+
+      const requeue = () => {
+        set((state) =>
+          withSideChatThread(state, mainId, resolvedThreadId, (t) => {
+            const prevQueue = t.queuedPrompts ?? [];
+            const nextQueuedImages =
+              imgs.length > 0 || t.queuedImages
+                ? [imgs, ...(t.queuedImages ?? prevQueue.map(() => []))]
+                : undefined;
+            const nextQueuedAttachments =
+              resolvedAttachments.length > 0 || t.queuedAttachments
+                ? [
+                    resolvedAttachments,
+                    ...(t.queuedAttachments ??
+                      prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+                  ]
+                : undefined;
+            return {
+              ...t,
+              queuedPrompts: [trimmed, ...prevQueue],
+              ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+              ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+            };
+          }, 0),
+        );
+      };
+
+      if (!thread.live || thread.switchingPermission) {
+        requeue();
+        return;
+      }
+
+      const btwTabId = sideChatProcessId(mainId, resolvedThreadId);
+      if (isAcp(mainTab.harness)) {
+        if (
+          !hasCapability(mainTab.harness, "chat.steer") ||
+          thread.chat.status !== "running" ||
+          !thread.acpReady ||
+          thread.chat.pending.length > 0 ||
+          thread.chat.interruptRequested ||
+          /^\/(?:btw|usage|rewind|fork|compact)(?:\s|$)/i.test(trimmed)
+        ) {
+          requeue();
+          get().showToast(msg("当前无法插入，消息仍在队列中"), "info");
+          return;
+        }
+
+        const now = Date.now();
+        const seq = thread.chat.seq + 1;
+        const id = `i${seq}`;
+        const message: Item = {
+          kind: "user",
+          id,
+          text: serialized.displayText,
+          images: imgs,
+          ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+          timestamp: now,
+          inlineReply: true,
+        };
+        set((state) =>
+          withSideChatThread(state, mainId, resolvedThreadId, (t) => ({
+            ...t,
+            chat: { ...t.chat, seq, items: [...t.chat.items, message] },
+          })),
+        );
+        try {
+          await bridge.acpSteer(btwTabId, serialized.text, serialized.images);
+        } catch (error) {
+          set((state) =>
+            withSideChatThread(state, mainId, resolvedThreadId, (t) => ({
+              ...t,
+              chat: { ...t.chat, items: t.chat.items.filter((item) => item !== message) },
+            })),
+          );
+          requeue();
+          get().showToast(msg("无法插入消息，已放回队列：{error}", { error: errorText(error) }), "warn");
+        }
+        return;
+      }
+
+      set((state) =>
+        withSideChatThread(state, mainId, resolvedThreadId, (t) => {
+          const prevInjected = t.injectedPrompts ?? [];
+          return {
+            ...t,
+            injectedPrompts: [...prevInjected, trimmed],
+            ...(imgs.length > 0 || t.injectedImages
+              ? { injectedImages: [...(t.injectedImages ?? prevInjected.map(() => [])), imgs] }
+              : {}),
+            ...(resolvedAttachments.length > 0 || t.injectedAttachments
+              ? {
+                  injectedAttachments: [
+                    ...(t.injectedAttachments ??
+                      prevInjected.map((_, i) => imagesToAttachments(t.injectedImages?.[i] ?? []))),
+                    resolvedAttachments,
+                  ],
+                }
+              : {}),
+          };
+        }),
+      );
+      try {
+        await bridge.sendUserMessage(btwTabId, serialized.text, serialized.images);
+        get().showToast(msg("已发送至 Claude，将在当前步骤完成后生效"), "info");
+      } catch (error) {
+        set((state) =>
+          withSideChatThread(state, mainId, resolvedThreadId, (t) => {
+            const prevInjected = t.injectedPrompts ?? [];
+            const prevQueue = t.queuedPrompts ?? [];
+            const idx = prevInjected.lastIndexOf(trimmed);
+            const nextInjected =
+              idx >= 0
+                ? [...prevInjected.slice(0, idx), ...prevInjected.slice(idx + 1)]
+                : prevInjected;
+            const nextInjectedImages =
+              idx >= 0 && t.injectedImages
+                ? [...t.injectedImages.slice(0, idx), ...t.injectedImages.slice(idx + 1)]
+                : t.injectedImages;
+            const nextInjectedAttachments =
+              idx >= 0 && t.injectedAttachments
+                ? [...t.injectedAttachments.slice(0, idx), ...t.injectedAttachments.slice(idx + 1)]
+                : t.injectedAttachments;
+            const nextQueuedImages =
+              imgs.length > 0 || t.queuedImages
+                ? [imgs, ...(t.queuedImages ?? prevQueue.map(() => []))]
+                : undefined;
+            const nextQueuedAttachments =
+              resolvedAttachments.length > 0 || t.queuedAttachments
+                ? [
+                    resolvedAttachments,
+                    ...(t.queuedAttachments ??
+                      prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+                  ]
+                : undefined;
+            return {
+              ...t,
+              injectedPrompts: nextInjected,
+              injectedImages: nextInjectedImages?.length ? nextInjectedImages : undefined,
+              injectedAttachments: nextInjectedAttachments?.length ? nextInjectedAttachments : undefined,
+              queuedPrompts: [trimmed, ...prevQueue],
+              ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+              ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+            };
+          }, 0),
+        );
+        get().showToast(msg("无法发送消息：{error}", { error: errorText(error) }), "error");
+      }
+    },
+
+    sendSideChatQueuedNow: async (index, tabId, threadId, expectedQueueId) => {
+      flushEvents();
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId) return;
+      const mainTab = get().tabs[mainId];
+      const panel = get().sideChats[mainId];
+      if (!mainTab || !panel || !canLaunchTab(get(), mainTab)) return;
+      const resolvedThreadId = threadId ?? panel.activeId;
+      const thread = panel.threads.find((t) => t.id === resolvedThreadId);
+      if (!thread || thread.switchingPermission || thread.chat.harness !== mainTab.harness) return;
+      const prevQueue = thread.queuedPrompts ?? [];
+      const currentIndex = resolveQueuedItemIndex(
+        prevQueue.length,
+        thread.queuedIds,
+        index,
+        expectedQueueId,
+      );
+      if (currentIndex < 0) return;
+
+      const taken = takeQueuedPromptAt(prevQueue, currentIndex);
+      if (!taken) return;
+      const images = thread.queuedImages?.[currentIndex];
+      const attachments = resolveSideQueuedItemAttachments(thread, currentIndex);
+      const hasImages = Boolean(
+        images?.length || attachments.some((att) => att.kind === "image" && Boolean(att.mediaType && att.data)),
+      );
+      if (rejectsSideChatImages(mainTab, thread) && hasImages) {
+        get().showToast(msg("此运行环境不支持图片，消息仍在队列中"), "warn");
+        return;
+      }
+      if (!hasCapability(mainTab.harness, "chat.files") && attachments.some((att) => att.kind !== "image")) {
+        get().showToast(msg("此运行环境不支持文件引用，消息仍在队列中"), "warn");
+        return;
+      }
+      set((state) =>
+        withSideChatThread(state, mainId, resolvedThreadId, (t) => ({
+          ...t,
+          queuedPrompts: removeQueuedPromptAt(t.queuedPrompts ?? [], currentIndex),
+        }), currentIndex),
+      );
+      await get().steerSideChatPrompt(taken.prompt, mainId, resolvedThreadId, images, attachments);
     },
 
     stopSideChat: async (tabId, threadId) => {
@@ -7944,14 +8772,53 @@ export const useApp = create<AppState>((set, get) => {
       if (!panel) return;
       const targetId = threadId ?? panel.activeId;
       const thread = panel.threads.find((t) => t.id === targetId);
-      if (!thread?.live) return;
+      if (!thread) return;
+      const hadInjected = Boolean(thread.injectedPrompts?.length);
+      if (!thread.live) {
+        if (hadInjected) {
+          set((state) =>
+            withSideChatThread(state, mainId, thread.id, (t) => ({
+              ...t,
+              injectedPrompts: [],
+              injectedImages: undefined,
+              injectedAttachments: undefined,
+            })),
+          );
+        }
+        return;
+      }
       const btwTabId = sideChatProcessId(mainId, thread.id);
-      if (thread.chat.status === "running" && (!isAcp(get().tabs[mainId]?.harness ?? "claude") || thread.acpReady)) {
+      const harness = get().tabs[mainId]?.harness ?? "claude";
+      if ((thread.chat.status === "running" || hadInjected) && (!isAcp(harness) || thread.acpReady)) {
+        if (hadInjected && thread.chat.status === "idle" && thread.chat.pending.length === 0) {
+          set((state) =>
+            withSideChatThread(state, mainId, thread.id, (t) => ({
+              ...t,
+              injectedPrompts: [],
+              injectedImages: undefined,
+              injectedAttachments: undefined,
+            })),
+          );
+        }
         dispatchSideChatLocal(mainId, thread.id, { kind: "local_interrupt", active: true });
         try {
-          if (isAcp(get().tabs[mainId]?.harness ?? "claude")) await bridge.acpCancel(btwTabId);
+          if (isAcp(harness)) await bridge.acpCancel(btwTabId);
           else await bridge.interrupt(btwTabId);
         } catch (error) {
+          if ((error as { code?: string })?.code === "not_running") {
+            set((state) =>
+              withSideChatThread(state, mainId, thread.id, (t) => ({
+                ...restoreSideInjectedFields(t),
+                live: false,
+                startToken: undefined,
+                acpReady: false,
+                acpWaitingPrompt: false,
+                switchingPermission: false,
+                chat: reduceChat(t.chat, { kind: "local_cancel" }, Date.now()),
+              })),
+            );
+            return;
+          }
           dispatchSideChatLocal(mainId, thread.id, { kind: "local_interrupt", active: false });
           dispatchSideChatLocal(mainId, thread.id, {
             kind: "local_notice",
@@ -7963,9 +8830,18 @@ export const useApp = create<AppState>((set, get) => {
       }
       dispatchSideChatLocal(mainId, thread.id, { kind: "local_status", status: "exited" });
       settleSideInitWaiter(btwTabId, "cancelled");
-      set((state) => withSideChatThread(state, mainId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false, switchingPermission: false })));
+      set((state) =>
+        withSideChatThread(state, mainId, thread.id, (t) => ({
+          ...restoreSideInjectedFields(t),
+          live: false,
+          startToken: undefined,
+          acpReady: false,
+          acpWaitingPrompt: false,
+          switchingPermission: false,
+        })),
+      );
       try {
-        if (isAcp(get().tabs[mainId]?.harness ?? "claude")) await stopSideProcessAndWait(btwTabId);
+        if (isAcp(harness)) await stopSideProcessAndWait(btwTabId);
         else await bridge.stopSession(btwTabId);
       } catch {
         // ignore
@@ -8004,6 +8880,13 @@ export const useApp = create<AppState>((set, get) => {
                     draft: "",
                     quotes: [],
                     attachments: [],
+                    queuedPrompts: [],
+                    queuedIds: undefined,
+                    queuedImages: undefined,
+                    queuedAttachments: undefined,
+                    injectedPrompts: [],
+                    injectedImages: undefined,
+                    injectedAttachments: undefined,
                     chat: createChatState({ cwd, harness: get().tabs[mainId]?.harness ?? "claude" }),
                   }
                 : t,
@@ -10636,6 +11519,112 @@ function cancelBeforeSend(tabId:string) {
 
 const replies = new WeakSet<object>();
 
+async function sendQueuedSideChatPrompt(
+  mainId: string,
+  threadId: string,
+  prompt: string,
+  restoreOnBusy = false,
+  images?: UserImage[],
+  attachments?: AttachmentItem[],
+): Promise<boolean> {
+  const initialAttachments =
+    attachments !== undefined
+      ? normalizeAttachments([], attachments)
+      : images && images.length > 0
+        ? imagesToAttachments(images)
+        : [];
+  const initialImgs =
+    attachments !== undefined ? attachmentsToUserImages(initialAttachments) : (images ?? []);
+  const restorePrompt = () => {
+    useApp.setState((current) =>
+      withSideChatThread(current, mainId, threadId, (t) => {
+        const prevQueue = t.queuedPrompts ?? [];
+        const nextQueuedImages =
+          initialImgs.length > 0 || t.queuedImages
+            ? [initialImgs, ...(t.queuedImages ?? prevQueue.map(() => []))]
+            : undefined;
+        const nextQueuedAttachments =
+          initialAttachments.length > 0 || t.queuedAttachments
+            ? [
+                initialAttachments,
+                ...(t.queuedAttachments ??
+                  prevQueue.map((_, i) => resolveSideQueuedItemAttachments(t, i))),
+              ]
+            : undefined;
+        return {
+          ...t,
+          queuedPrompts: [prompt, ...prevQueue],
+          ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
+          ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
+        };
+      }, 0),
+    );
+  };
+  const state = useApp.getState();
+  const mainTab = state.tabs[mainId];
+  const thread = state.sideChats[mainId]?.threads.find((t) => t.id === threadId);
+  if (!mainTab || !thread || thread.chat.harness !== mainTab.harness) return false;
+
+  const serialized = serializeQueuedPrompt(prompt, attachments, images, mainTab.cwd);
+  const resolvedAttachments = serialized.attachments;
+  const trimmedPrompt = prompt.trim();
+  if (isAcp(mainTab.harness) && /^\/(?:btw|usage|rewind|fork|compact)(?:\s|$)/i.test(trimmedPrompt)) {
+    restorePrompt();
+    dispatchSideChatLocal(mainId, threadId, {
+      kind: "local_notice",
+      level: "warn",
+      text: msg("请使用 Helm 界面操作此功能"),
+    });
+    return false;
+  }
+  if (rejectsSideChatImages(mainTab, thread) && serialized.images.length > 0) {
+    restorePrompt();
+    dispatchSideChatLocal(mainId, threadId, {
+      kind: "local_notice",
+      level: "warn",
+      text: msg("此运行环境不支持图片"),
+    });
+    return false;
+  }
+  if (
+    !hasCapability(mainTab.harness, "chat.files") &&
+    resolvedAttachments.some((att) => att.kind !== "image")
+  ) {
+    restorePrompt();
+    dispatchSideChatLocal(mainId, threadId, {
+      kind: "local_notice",
+      level: "warn",
+      text: msg("此运行环境不支持文件引用"),
+    });
+    return false;
+  }
+  if (
+    !canLaunchTab(state, mainTab) ||
+    thread.switchingPermission ||
+    thread.chat.status === "running" ||
+    thread.chat.status === "starting" ||
+    thread.chat.pending.length > 0 ||
+    (thread.injectedPrompts?.length ?? 0) > 0
+  ) {
+    if (restoreOnBusy) restorePrompt();
+    return false;
+  }
+
+  await useApp.getState().sendSideChat(serialized.text, mainId, threadId, {
+    displayText: serialized.displayText,
+    images: serialized.images,
+    localImages: serialized.localImages,
+    attachments: resolvedAttachments,
+    fromQueue: {
+      prompt,
+      images: initialImgs,
+      attachments: initialAttachments,
+      restoreOnFailure: true,
+    },
+  });
+  return true;
+}
+
 function failTask(id:string, error:string) {
   useApp.setState(s=>withTab(s,id,t=>({...t,lastError:true,task:failure(t,error,Date.now())})));
 }
@@ -11072,7 +12061,11 @@ function restoreSessionWorkbenchAndSideDrafts(
     const hasSideContent = Boolean(
       existingPanel &&
         existingPanel.threads.some(
-          (t) => t.chat.items.length > 0 || hasSideChatThreadDraft(t),
+          (t) =>
+            t.chat.items.length > 0 ||
+            hasSideChatThreadDraft(t) ||
+            (t.queuedPrompts?.length ?? 0) > 0 ||
+            (t.injectedPrompts?.length ?? 0) > 0,
         ),
     );
     const restoredThreads: SideChatThread[] =
@@ -11082,6 +12075,8 @@ function restoreSessionWorkbenchAndSideDrafts(
             title: defaultSideChatTitle(idx + 1),
             live: false,
             draft: draft.draft,
+            queuedPrompts: [],
+            injectedPrompts: [],
             ...(draft.quotes.length > 0 ? { quotes: draft.quotes } : {}),
             chat: createChatState({ cwd, harness }),
           }))

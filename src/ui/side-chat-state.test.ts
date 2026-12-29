@@ -155,4 +155,36 @@ describe("side-chat-state", () => {
     expect(turnHasAssistantTextBefore(items, 2)).toBe(false);
     expect(turnHasDeniedToolBefore(items, 2)).toBe(true);
   });
+
+  it("treats mid-turn inlineReply user messages as part of the current turn", () => {
+    const items: Item[] = [
+      { kind: "user", id: "u1", text: "first question", images: [] },
+      {
+        kind: "assistant",
+        id: "a1",
+        messageId: "a1",
+        streamed: true,
+        blocks: [{ kind: "text", text: "Initial reply", done: true }],
+      },
+      { kind: "user", id: "i1", text: "focus on tests", images: [], inlineReply: true },
+      {
+        kind: "turn_end",
+        id: "e1",
+        durationMs: 3_000,
+        costUsd: 0,
+        inputTokens: 0,
+        cacheTokens: 0,
+        outputTokens: 0,
+        isError: false,
+      },
+    ];
+    expect(turnHasAssistantBefore(items, 3)).toBe(true);
+    expect(turnHasAssistantTextBefore(items, 3)).toBe(true);
+  });
+
+  it("shows thinking status when Claude has injected prompts waiting on an idle side chat", () => {
+    const chat = makeChat({ status: "idle" });
+    expect(resolveSideChatLiveStatus(chat, false)).toBeNull();
+    expect(resolveSideChatLiveStatus(chat, true)).toEqual({ label: "正在思考", waiting: false });
+  });
 });

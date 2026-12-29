@@ -25,7 +25,7 @@ export function turnHasAssistantBefore(items: readonly Item[], index: number): b
   for (let i = index - 1; i >= 0; i -= 1) {
     const prev = items[i];
     if (prev.kind === "assistant" && hasVisibleAssistantOutput(prev)) return true;
-    if (prev.kind === "user" || prev.kind === "turn_end") return false;
+    if ((prev.kind === "user" && !prev.inlineReply) || prev.kind === "turn_end") return false;
   }
   return false;
 }
@@ -39,7 +39,7 @@ export function turnHasAssistantTextBefore(items: readonly Item[], index: number
     ) {
       return true;
     }
-    if (prev.kind === "user" || prev.kind === "turn_end") return false;
+    if ((prev.kind === "user" && !prev.inlineReply) || prev.kind === "turn_end") return false;
   }
   return false;
 }
@@ -53,7 +53,7 @@ export function turnHasDeniedToolBefore(items: readonly Item[], index: number): 
     ) {
       return true;
     }
-    if (prev.kind === "user" || prev.kind === "turn_end") return false;
+    if ((prev.kind === "user" && !prev.inlineReply) || prev.kind === "turn_end") return false;
   }
   return false;
 }
@@ -61,7 +61,7 @@ export function turnHasDeniedToolBefore(items: readonly Item[], index: number): 
 function currentTurnHasLiveVisual(items: readonly Item[]): boolean {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
-    if (item.kind === "user" || item.kind === "turn_end") return false;
+    if ((item.kind === "user" && !item.inlineReply) || item.kind === "turn_end") return false;
     if (item.kind !== "assistant") continue;
     for (let j = item.blocks.length - 1; j >= 0; j -= 1) {
       const block = item.blocks[j];
@@ -78,7 +78,10 @@ export interface SideChatLiveStatus {
   waiting: boolean;
 }
 
-export function resolveSideChatLiveStatus(chat: ChatState | undefined): SideChatLiveStatus | null {
+export function resolveSideChatLiveStatus(
+  chat: ChatState | undefined,
+  hasInjected = false,
+): SideChatLiveStatus | null {
   if (!chat) return null;
   if (chat.status === "starting") {
     return { label: msg("正在启动"), waiting: false };
@@ -94,7 +97,9 @@ export function resolveSideChatLiveStatus(chat: ChatState | undefined): SideChat
       waiting: true,
     };
   }
-  if (chat.status !== "running") return null;
+  if (chat.status !== "running") {
+    return hasInjected ? { label: msg("正在思考"), waiting: false } : null;
+  }
   if (chat.retry) return { label: retryLabel(chat.retry), waiting: true };
   if (currentTurnHasLiveVisual(chat.items)) return null;
   return { label: msg("正在思考"), waiting: false };
