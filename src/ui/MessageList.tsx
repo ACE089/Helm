@@ -15,7 +15,6 @@ import {
   attachmentDisplayLabel,
   normalizeQuotedText,
   segmentsToPlainText,
-  type AttachmentItem,
 } from "../chat/composer-model";
 import { hasCapability } from "../harness";
 import { msg, useUiLanguage } from "../locale";
@@ -31,14 +30,11 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconCopy,
-  IconFile,
   IconFork,
-  IconImage,
   IconQuote,
   IconSideChat,
   IconTerminal,
   IconUndo,
-  IconVideo,
   IconX,
 } from "./Icons";
 import { isImeComposing, useImeGuard } from "./ime";
@@ -58,7 +54,7 @@ import {
   PIN_REATTACH_THRESHOLD_PX,
   resolveScrollFollowOnScroll,
 } from "./message-list-scroll";
-import { MediaLightbox, UserImageLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
+import { MediaLightbox, UserImageLightbox, type MediaPreviewItem } from "./MediaPreview";
 export { UserImageLightbox };
 import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ThinkingContent, TranslationVisible } from "./ThinkingContent";
@@ -66,6 +62,7 @@ import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
 import { TurnNavigation } from "./TurnNavigation";
 import { UserBubbleContent } from "./UserBubbleContent";
+import { UserMessageAttachments } from "./UserMessageAttachments";
 import {
   clampPopoverPosition,
   computeSelectionToolbarPosition,
@@ -212,15 +209,23 @@ export function collectDomTextMatches(
   });
   let currentNode = walker.nextNode();
   while (currentNode) {
+    // A file label keeps the extension outside the ellipsis but is searchable as one name.
+    const parent = currentNode.parentElement;
+    const suffix = parent?.hasAttribute("data-file-stem")
+      ? parent.nextElementSibling?.firstChild
+      : null;
     const text = currentNode.nodeValue ?? "";
-    const hits = findTextMatchOffsets(text, query, caseSensitive);
+    const hits = findTextMatchOffsets(text + (suffix?.nodeValue ?? ""), query, caseSensitive);
     for (const hit of hits) {
       const range = document.createRange();
-      range.setStart(currentNode, hit.start);
-      range.setEnd(currentNode, hit.end);
+      if (suffix && hit.start >= text.length) range.setStart(suffix, hit.start - text.length);
+      else range.setStart(currentNode, hit.start);
+      if (suffix && hit.end > text.length) range.setEnd(suffix, hit.end - text.length);
+      else range.setEnd(currentNode, hit.end);
       ranges.push(range);
     }
     currentNode = walker.nextNode();
+    if (suffix && currentNode === suffix) currentNode = walker.nextNode();
   }
   return ranges;
 }
@@ -651,12 +656,6 @@ export function CopyButton({ text, title }: { text: string; title?: string }) {
       {copied && <span className="text-ok">{msg("已复制")}</span>}
     </button>
   );
-}
-
-function AttachmentIcon({ kind }: { kind: AttachmentItem["kind"] }) {
-  if (kind === "video") return <IconVideo size={13} className="text-muted" />;
-  if (kind === "image") return <IconImage size={13} className="text-muted" />;
-  return <IconFile size={13} className="text-muted" />;
 }
 
 interface TurnActivity {
@@ -1995,58 +1994,11 @@ const UserItemView = memo(function UserItemView({
       data-chat-turn-index={turnIndex !== null ? String(turnIndex) : undefined}
       className={`${item.inlineReply ? "" : "chat-question"} group flex min-w-0 flex-col items-end gap-1.5 ${highlighted ? "chat-turn-highlight" : ""}`}
     >
-      {(item.images.length > 0 || videoAttachments.length > 0 || pillAttachments.length > 0) && (
-        <div className="flex max-w-[82%] flex-wrap justify-end gap-2">
-          {item.images.map((image, idx) => (
-            <img
-              key={image.id}
-              src={`data:${image.mediaType};base64,${image.data}`}
-              alt=""
-              title={msg("双击查看大图")}
-              onDoubleClick={() => setPreviewMediaIndex(idx)}
-              className="continuous-media max-h-40 max-w-[240px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
-            />
-          ))}
-          {videoAttachments.map((att, vIdx) => {
-            const label = attachmentDisplayLabel(att);
-            return (
-              <VideoThumbnail
-                key={att.id}
-                src={att.previewUrl}
-                path={att.path}
-                alt={label}
-                title={
-                  att.name && att.name !== label
-                    ? msg("{label} · {name}（点击预览）", { label, name: att.name })
-                    : msg("{label}（点击预览）", { label })
-                }
-                playIconSize={20}
-                onClick={() => setPreviewMediaIndex(item.images.length + vIdx)}
-                className="continuous-media h-28 w-44 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
-                badge={
-                  <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2.5 pb-1.5 pt-4 text-[11px] text-white">
-                    <span className="truncate font-medium">{att.name || label}</span>
-                    <span className="shrink-0 rounded-full bg-black/65 px-1.5 font-mono text-[10px] leading-[15px]">
-                      {att.index}
-                    </span>
-                  </span>
-                }
-              />
-            );
-          })}
-          {pillAttachments.map((att) => (
-            <span
-              key={att.id}
-              title={att.path ?? att.name}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-ui-sm text-muted"
-            >
-              <AttachmentIcon kind={att.kind} />
-              <span className="max-w-[220px] truncate">{attachmentDisplayLabel(att)}</span>
-            </span>
-          ))}
-        </div>
-      )}
-
+      <UserMessageAttachments
+        media={mediaItems}
+        files={pillAttachments}
+        onPreview={setPreviewMediaIndex}
+      />
       {(hasSegments || item.text) && (
         <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
           <UserBubbleContent segments={item.segments} text={item.text} />

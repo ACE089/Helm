@@ -58,6 +58,7 @@ import { ChatFindBar, useChatFind } from "./MessageList";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
 import { UserBubbleContent } from "./UserBubbleContent";
+import { UserMessageAttachments } from "./UserMessageAttachments";
 import { writeClipboardText } from "./clipboard";
 import {
   QuoteChip,
@@ -1450,10 +1451,6 @@ export function buildSideChatMediaItems(item: Extract<Item, { kind: "user" }>): 
 export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "user" }>; cwd?: string }) {
   const [previewMediaIndex, setPreviewMediaIndex] = useState<number | null>(null);
   const imageIds = new Set(item.images.map((img) => img.id));
-  const videoAttachments = useMemo(
-    () => (item.attachments ?? []).filter((att) => att.kind === "video"),
-    [item.attachments],
-  );
   const pillAttachments = (item.attachments ?? []).filter(
     (att) =>
       att.kind !== "video" &&
@@ -1464,7 +1461,7 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
     [item],
   );
   const hasSegments = Boolean(item.segments && item.segments.length > 0);
-  const hasMedia = item.images.length > 0 || videoAttachments.length > 0 || pillAttachments.length > 0;
+  const hasMedia = mediaItems.length > 0 || pillAttachments.length > 0;
 
   if (!hasMedia && isInterruptedUserText(item.text)) {
     return (
@@ -1479,61 +1476,12 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
 
   return (
     <div data-sidechat-interactive className="flex flex-col items-end gap-1.5">
-      {hasMedia && (
-        <div className="flex max-w-[86%] flex-wrap items-end justify-end gap-1.5">
-          {item.images.map((image, idx) => (
-            <img
-              key={image.id}
-              src={`data:${image.mediaType};base64,${image.data}`}
-              alt=""
-              title={msg("双击查看大图")}
-              onDoubleClick={() => setPreviewMediaIndex(idx)}
-              className="continuous-media max-h-36 max-w-[220px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
-            />
-          ))}
-          {videoAttachments.map((att, vIdx) => {
-            const label = attachmentDisplayLabel(att);
-            return (
-              <VideoThumbnail
-                key={att.id}
-                src={att.previewUrl}
-                path={att.path}
-                alt={label}
-                title={
-                  att.name && att.name !== label
-                    ? msg("{label} · {name}（点击预览）", { label, name: att.name })
-                    : msg("{label}（点击预览）", { label })
-                }
-                playIconSize={20}
-                onClick={() => setPreviewMediaIndex(item.images.length + vIdx)}
-                className="continuous-media h-24 w-40 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
-                badge={
-                  <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pb-1 pt-3 text-[11px] text-white">
-                    <span className="truncate font-medium">{att.name || label}</span>
-                    <span className="shrink-0 rounded-full bg-black/65 px-1.5 font-mono text-[10px] leading-[15px]">
-                      {att.index}
-                    </span>
-                  </span>
-                }
-              />
-            );
-          })}
-          {pillAttachments.map((att) => (
-            <span
-              key={att.id}
-              title={att.path ?? att.name}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-ui-sm text-muted"
-            >
-              {att.kind === "image" ? (
-                <IconImage size={13} className="shrink-0 text-muted" />
-              ) : (
-                <FileTypeBadge fileName={att.name} inline className="shrink-0 !mr-0" />
-              )}
-              <span className="max-w-[200px] truncate">{attachmentDisplayLabel(att)}</span>
-            </span>
-          ))}
-        </div>
-      )}
+      <UserMessageAttachments
+        media={mediaItems}
+        files={pillAttachments}
+        onPreview={setPreviewMediaIndex}
+        compact
+      />
       {(hasSegments || item.text) && (
         <div className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
           <UserBubbleContent segments={item.segments} text={item.text} />
