@@ -1,6 +1,7 @@
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import type { DiffLine } from "../chat/tool-summary";
 import { applyWordHighlightsToHtml, computeWordDiff, type TextRange } from "../git/word-diff";
+import { startDragSelectionAutoScroll } from "./drag-selection-scroll";
 
 export interface SimpleDiffPreProps {
   lines: readonly DiffLine[];
@@ -61,6 +62,10 @@ export function SimpleDiffPre({
   className = "",
   contentClassName = "",
 }: SimpleDiffPreProps) {
+  const preRef = useRef<HTMLPreElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => { dragCleanupRef.current?.(); }, []);
+
   const wordDiffs = useMemo(
     () => (tintRowBackground ? computeSimpleWordDiffs(lines) : []),
     [lines, tintRowBackground],
@@ -68,7 +73,19 @@ export function SimpleDiffPre({
 
   return (
     <pre
-      className={`min-w-0 overflow-auto font-mono text-code leading-[1.6] select-text ${
+      ref={preRef}
+      onMouseDown={(event) => {
+        dragCleanupRef.current?.();
+        dragCleanupRef.current = startDragSelectionAutoScroll(event, {
+          hScroller: preRef.current,
+          vScroller: preRef.current,
+          selectionScope: preRef.current,
+          gutterSelector: "",
+          topOverlaySelector: "",
+          lineSelector: "[data-simple-diff-line]",
+        });
+      }}
+      className={`min-w-0 overflow-auto font-mono text-code leading-[var(--code-line-height)] [tab-size:4] select-text ${
         tintRowBackground ? "bg-code-block" : ""
       } ${className}`}
     >
@@ -103,7 +120,8 @@ export function SimpleDiffPre({
           return (
             <div
               key={index}
-              className={`flex min-h-[1.6em] items-stretch whitespace-pre ${
+              data-simple-diff-line=""
+              className={`flex min-h-[var(--code-line-height)] items-stretch whitespace-pre ${
                 tintRowBackground ? "pr-2" : ""
               } ${rowBg}`}
             >

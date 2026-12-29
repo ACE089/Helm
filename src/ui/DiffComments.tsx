@@ -40,7 +40,7 @@ export function DiffCommentButton({ line }: { line: DiffCommentLine | null }) {
     type="button" title={label} aria-label={label}
     aria-expanded={isActive}
     onClick={event => context.select({ line, anchor: event.currentTarget })}
-    className={`inline-flex h-[calc(var(--code-size)*1.6)] w-5 shrink-0 items-center justify-center rounded transition-colors hover:bg-hover hover:text-ink focus-visible:opacity-100 ${
+    className={`inline-flex h-[var(--code-line-height)] w-5 shrink-0 select-none items-center justify-center rounded transition-colors hover:bg-hover hover:text-ink focus-visible:opacity-100 ${
       isActive ? "bg-hover text-ink opacity-100" : "text-muted opacity-0 group-hover/diff-line:opacity-100"
     }`}
   ><IconPlus size={12} /></button>;

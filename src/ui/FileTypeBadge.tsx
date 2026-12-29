@@ -332,6 +332,35 @@ export function FileTypeBadge({ fileName, inline = false, className }: FileTypeB
     );
   }
 
+  if (ext === "class") {
+    return (
+      <span className={`${wrapClass} text-[#3b82f6]`}>
+        <SvgIcon size={iconSize}>
+          <circle
+            cx="12"
+            cy="12"
+            r="8.8"
+            fill="currentColor"
+            fillOpacity="0.13"
+            stroke="currentColor"
+            strokeWidth="1.65"
+          />
+          <text
+            x="12"
+            y="15.4"
+            textAnchor="middle"
+            fill="currentColor"
+            fontSize="10.5"
+            fontWeight="700"
+            fontFamily="Inter, sans-serif"
+          >
+            C
+          </text>
+        </SvgIcon>
+      </span>
+    );
+  }
+
   if (ext === "kt" || ext === "kts") {
     return (
       <span className={`${wrapClass} text-[#8b5cf6]`}>

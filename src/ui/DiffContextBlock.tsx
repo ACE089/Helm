@@ -274,6 +274,9 @@ export function DiffContextBlock({
   gutterMode = "dual",
   wrap = false,
   onJumpToLine,
+  splitRatio,
+  onSplitRatioChange,
+  onSplitVisualResize,
   canExpand,
   gapState,
   onExpand,
@@ -290,6 +293,9 @@ export function DiffContextBlock({
   gutterMode?: "dual" | "single";
   wrap?: boolean;
   onJumpToLine?: (line: number) => void;
+  splitRatio?: number;
+  onSplitRatioChange?: (ratio: number) => void;
+  onSplitVisualResize?: () => void;
   canExpand: boolean;
   gapState: GapExpansionState;
   onExpand: (gap: DiffContextGap) => void;
@@ -370,6 +376,9 @@ export function DiffContextBlock({
           textColorClass="text-ink/90"
           isContext
           onJumpToLine={onJumpToLine}
+          splitRatio={splitRatio}
+          onSplitRatioChange={onSplitRatioChange}
+          onSplitVisualResize={onSplitVisualResize}
         />
       ) : (
         <UnifiedDiffRows

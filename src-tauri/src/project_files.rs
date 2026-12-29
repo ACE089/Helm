@@ -9,6 +9,12 @@ use serde::Serialize;
 const MAX_RESULTS: usize = 50;
 const MAX_SEARCH_RESULTS: usize = 200;
 const MAX_SCANNED_ENTRIES: usize = 20_000;
+const MAX_TEXT_SEARCH_RESULTS: usize = 200;
+const MAX_TEXT_SEARCH_COLLECTED: usize = 1_200;
+const MAX_TEXT_SEARCH_MATCHES_PER_FILE: usize = 20;
+const MAX_TEXT_SEARCH_FILES: usize = 25_000;
+const MAX_TEXT_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+const TEXT_SEARCH_BUDGET_MS: u64 = 2_500;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
@@ -85,6 +91,24 @@ pub struct WorkspaceSymbolMatch {
     pub owner_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confidence: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTextMatch {
+    pub path: String,
+    pub name: String,
+    pub line: usize,
+    pub line_text: String,
+    pub match_start: usize,
+    pub match_end: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTextSearchResult {
+    pub matches: Vec<WorkspaceTextMatch>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -433,7 +457,13 @@ pub fn search_workspace_files(
     show_hidden: bool,
 ) -> Result<Vec<WorkspaceFileEntry>, ProjectFileError> {
     let canon_cwd = canonicalize_cwd(cwd)?;
-    let needle = query.trim().to_lowercase();
+    let raw_query = query.trim();
+    let needle = raw_query.to_lowercase();
+    let allow_camel = raw_query.len() >= 2
+        && raw_query.is_ascii()
+        && !raw_query.contains('/')
+        && !raw_query.contains('\\')
+        && !raw_query.contains('.');
     let walker = ignore::WalkBuilder::new(&canon_cwd)
         .standard_filters(true)
         .hidden(!show_hidden)
@@ -465,23 +495,29 @@ pub fn search_workspace_files(
         if rel_str.is_empty() {
             continue;
         }
-        let rel_lower = rel_str.to_lowercase();
-        if !needle.is_empty() && !rel_lower.contains(&needle) {
-            continue;
-        }
-
         let name = dir_entry.file_name().to_string_lossy().into_owned();
+        let rel_lower = rel_str.to_lowercase();
         let name_lower = name.to_lowercase();
-        let is_hidden = rel_str.split('/').any(|seg| seg.starts_with('.'));
+
         let match_tier = if needle.is_empty() || name_lower == needle {
-            0
+            Some(0)
         } else if name_lower.starts_with(&needle) {
-            1
+            Some(1)
         } else if name_lower.contains(&needle) {
-            2
+            Some(2)
+        } else if rel_lower.contains(&needle) {
+            Some(3)
+        } else if allow_camel && !is_dir {
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            crate::external_deps::matches_camel_case(stem, raw_query).then_some(4)
         } else {
-            3
+            None
         };
+        let Some(match_tier) = match_tier else {
+            continue;
+        };
+
+        let is_hidden = rel_str.split('/').any(|seg| seg.starts_with('.'));
         let depth = rel_str.matches('/').count();
         let rank = (match_tier, is_dir, depth, rel_lower);
         candidates.push(SearchCandidate {
@@ -512,13 +548,380 @@ pub fn search_workspace_files(
     Ok(results)
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn has_word_boundaries(line: &str, start: usize, end: usize) -> bool {
+    let left_ok = line[..start]
+        .chars()
+        .next_back()
+        .map_or(true, |ch| !is_word_char(ch));
+    let right_ok = line[end..]
+        .chars()
+        .next()
+        .map_or(true, |ch| !is_word_char(ch));
+    left_ok && right_ok
+}
+
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = haystack[i];
+        if b == first || b == first_upper {
+            if haystack[i..i + needle_lower.len()]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(hb, nb)| hb.to_ascii_lowercase() == *nb)
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_line_text_match(
+    raw_line: &str,
+    query: &str,
+    query_lower: &str,
+    query_lower_chars: &[char],
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Option<(usize, usize)> {
+    if case_sensitive {
+        let mut from = 0;
+        while from <= raw_line.len().saturating_sub(query.len()) {
+            let pos = raw_line[from..].find(query)?;
+            let start = from + pos;
+            let end = start + query.len();
+            if !whole_word || has_word_boundaries(raw_line, start, end) {
+                return Some((start, end));
+            }
+            let step = raw_line[start..].chars().next().map_or(1, char::len_utf8);
+            from = start + step;
+        }
+        return None;
+    }
+
+    if query.is_ascii() {
+        let hay = raw_line.as_bytes();
+        let needle = query_lower.as_bytes();
+        if hay.len() < needle.len() {
+            return None;
+        }
+        let first = needle[0];
+        let first_upper = first.to_ascii_uppercase();
+        let last_start = hay.len() - needle.len();
+        let mut i = 0;
+        while i <= last_start {
+            let b = hay[i];
+            if (b == first || b == first_upper)
+                && hay[i..i + needle.len()]
+                    .iter()
+                    .zip(needle.iter())
+                    .all(|(hb, nb)| hb.to_ascii_lowercase() == *nb)
+            {
+                let start = i;
+                let end = i + needle.len();
+                if raw_line.is_char_boundary(start)
+                    && raw_line.is_char_boundary(end)
+                    && (!whole_word || has_word_boundaries(raw_line, start, end))
+                {
+                    return Some((start, end));
+                }
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    // Unicode case-insensitive search preserving exact UTF-8 byte offsets in raw_line.
+    let mut lowered_chars: Vec<char> = Vec::new();
+    let mut char_byte_starts: Vec<usize> = Vec::new();
+    let mut char_byte_ends: Vec<usize> = Vec::new();
+    for (byte_idx, ch) in raw_line.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            lowered_chars.push(lch);
+            char_byte_starts.push(byte_idx);
+            char_byte_ends.push(end);
+        }
+    }
+    let qlen = query_lower_chars.len();
+    if qlen == 0 || lowered_chars.len() < qlen {
+        return None;
+    }
+    for i in 0..=lowered_chars.len() - qlen {
+        if lowered_chars[i..i + qlen] == *query_lower_chars {
+            let start = char_byte_starts[i];
+            let end = char_byte_ends[i + qlen - 1];
+            if !whole_word || has_word_boundaries(raw_line, start, end) {
+                return Some((start, end));
+            }
+        }
+    }
+    None
+}
+
+fn build_text_line_preview(
+    raw_line: &str,
+    rel_byte_start: usize,
+    rel_byte_end: usize,
+) -> (String, usize, usize) {
+    let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+    let trimmed = raw_line.trim();
+    let mut start_in_trimmed = rel_byte_start
+        .saturating_sub(trimmed_start)
+        .min(trimmed.len());
+    while start_in_trimmed > 0 && !trimmed.is_char_boundary(start_in_trimmed) {
+        start_in_trimmed -= 1;
+    }
+    let mut end_in_trimmed = rel_byte_end
+        .saturating_sub(trimmed_start)
+        .min(trimmed.len())
+        .max(start_in_trimmed);
+    while end_in_trimmed < trimmed.len() && !trimmed.is_char_boundary(end_in_trimmed) {
+        end_in_trimmed += 1;
+    }
+
+    const MAX_PREVIEW_CHARS: usize = 200;
+    if trimmed.chars().count() <= MAX_PREVIEW_CHARS {
+        let match_start = trimmed[..start_in_trimmed].encode_utf16().count();
+        let match_end =
+            match_start + trimmed[start_in_trimmed..end_in_trimmed].encode_utf16().count();
+        return (trimmed.to_string(), match_start, match_end);
+    }
+
+    let mut byte_start = start_in_trimmed;
+    let mut left_chars = 0usize;
+    for (idx, _) in trimmed[..start_in_trimmed].char_indices().rev() {
+        byte_start = idx;
+        left_chars += 1;
+        if left_chars >= 60 {
+            break;
+        }
+    }
+    let mut byte_end = end_in_trimmed;
+    let mut right_chars = 0usize;
+    for (idx, ch) in trimmed[end_in_trimmed..].char_indices() {
+        byte_end = end_in_trimmed + idx + ch.len_utf8();
+        right_chars += 1;
+        if right_chars >= 120 {
+            break;
+        }
+    }
+    let prefix = if byte_start > 0 { "…" } else { "" };
+    let suffix = if byte_end < trimmed.len() { "…" } else { "" };
+    let snippet = format!("{prefix}{}{suffix}", &trimmed[byte_start..byte_end]);
+    let match_start = prefix.encode_utf16().count()
+        + trimmed[byte_start..start_in_trimmed].encode_utf16().count();
+    let match_end =
+        match_start + trimmed[start_in_trimmed..end_in_trimmed].encode_utf16().count();
+    (snippet, match_start, match_end)
+}
+
+fn is_likely_test_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with("test.java")
+        || lower.ends_with("tests.java")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.rs")
+}
+
+pub fn search_workspace_text(
+    cwd: &Path,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    show_hidden: bool,
+) -> Result<WorkspaceTextSearchResult, ProjectFileError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    let canon_cwd = canonicalize_cwd(cwd)?;
+    if query.trim().is_empty() || query.len() > 256 || query.contains('\0') {
+        return Ok(WorkspaceTextSearchResult {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+
+    let query_lower = query.to_lowercase();
+    let query_lower_chars: Vec<char> = query_lower.chars().collect();
+    let query_is_ascii = query.is_ascii();
+    let started = Instant::now();
+    let budget = Duration::from_millis(TEXT_SEARCH_BUDGET_MS);
+
+    let collected: Mutex<Vec<WorkspaceTextMatch>> = Mutex::new(Vec::new());
+    let collected_count = AtomicUsize::new(0);
+    let scanned_files = AtomicUsize::new(0);
+    let hit_cap = AtomicBool::new(false);
+
+    let walker = ignore::WalkBuilder::new(&canon_cwd)
+        .standard_filters(true)
+        .hidden(!show_hidden)
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !matches!(
+                    entry.file_name().to_str(),
+                    Some(".git" | "node_modules" | "target" | ".idea" | ".gradle" | "__pycache__")
+                )
+        })
+        .build_parallel();
+
+    walker.run(|| {
+        let canon_cwd = &canon_cwd;
+        let query = query;
+        let query_lower = query_lower.as_str();
+        let query_lower_chars = query_lower_chars.as_slice();
+        let collected = &collected;
+        let collected_count = &collected_count;
+        let scanned_files = &scanned_files;
+        let hit_cap = &hit_cap;
+
+        Box::new(move |entry| {
+            if collected_count.load(Ordering::Relaxed) >= MAX_TEXT_SEARCH_COLLECTED
+                || started.elapsed() >= budget
+            {
+                hit_cap.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            let Ok(dir_entry) = entry else {
+                return ignore::WalkState::Continue;
+            };
+            if dir_entry.depth() == 0 {
+                return ignore::WalkState::Continue;
+            }
+            let Some(ft) = dir_entry.file_type() else {
+                return ignore::WalkState::Continue;
+            };
+            if !ft.is_file() || ft.is_symlink() {
+                return ignore::WalkState::Continue;
+            }
+            if scanned_files.fetch_add(1, Ordering::Relaxed) >= MAX_TEXT_SEARCH_FILES {
+                hit_cap.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            let path = dir_entry.path();
+            let Ok(meta) = fs::metadata(path) else {
+                return ignore::WalkState::Continue;
+            };
+            if meta.len() == 0 || meta.len() > MAX_TEXT_SEARCH_FILE_BYTES {
+                return ignore::WalkState::Continue;
+            }
+            let Ok(bytes) = fs::read(path) else {
+                return ignore::WalkState::Continue;
+            };
+            let check_len = bytes.len().min(BINARY_CHECK_BYTES);
+            if bytes[..check_len].contains(&0) {
+                return ignore::WalkState::Continue;
+            }
+            let Ok(content) = std::str::from_utf8(&bytes) else {
+                return ignore::WalkState::Continue;
+            };
+
+            // Fast whole-file pre-filter before line scanning.
+            let has_candidate = if case_sensitive {
+                content.contains(query)
+            } else if query_is_ascii {
+                contains_ascii_icase(&bytes, query_lower.as_bytes())
+            } else {
+                content.to_lowercase().contains(query_lower)
+            };
+            if !has_candidate {
+                return ignore::WalkState::Continue;
+            }
+
+            let Ok(rel) = path.strip_prefix(canon_cwd) else {
+                return ignore::WalkState::Continue;
+            };
+            let rel_str = to_posix_rel(rel);
+            let file_name = dir_entry.file_name().to_string_lossy().into_owned();
+
+            let mut local_matches = Vec::new();
+            for (idx, raw_line) in content.lines().enumerate() {
+                if let Some((b_start, b_end)) = find_line_text_match(
+                    raw_line,
+                    query,
+                    query_lower,
+                    query_lower_chars,
+                    case_sensitive,
+                    whole_word,
+                ) {
+                    if local_matches.len() >= MAX_TEXT_SEARCH_MATCHES_PER_FILE {
+                        hit_cap.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let (line_text, match_start, match_end) =
+                        build_text_line_preview(raw_line, b_start, b_end);
+                    local_matches.push(WorkspaceTextMatch {
+                        path: rel_str.clone(),
+                        name: file_name.clone(),
+                        line: idx + 1,
+                        line_text,
+                        match_start,
+                        match_end,
+                    });
+                }
+            }
+
+            if !local_matches.is_empty() {
+                let added = local_matches.len();
+                if let Ok(mut guard) = collected.lock() {
+                    guard.extend(local_matches);
+                }
+                if collected_count.fetch_add(added, Ordering::Relaxed) + added
+                    >= MAX_TEXT_SEARCH_COLLECTED
+                {
+                    hit_cap.store(true, Ordering::Relaxed);
+                    return ignore::WalkState::Quit;
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+
+    let mut matches = collected
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    matches.sort_by(|a, b| {
+        is_likely_test_path(&a.path)
+            .cmp(&is_likely_test_path(&b.path))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    let truncated = hit_cap.load(Ordering::Relaxed) || matches.len() > MAX_TEXT_SEARCH_RESULTS;
+    matches.truncate(MAX_TEXT_SEARCH_RESULTS);
+    Ok(WorkspaceTextSearchResult { matches, truncated })
+}
+
 pub(crate) fn is_java_identifier(segment: &str) -> bool {
     let mut chars = segment.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-fn validate_jdk_source(source: &str) -> Result<(), ProjectFileError> {
+pub(crate) fn validate_jdk_source(source: &str) -> Result<(), ProjectFileError> {
     let invalid = || ProjectFileError::bad_request(format!("非法 JDK 源码路径: {source}"));
     let stem = source.strip_suffix(".java").ok_or_else(invalid)?;
     let mut segments = stem.split('/');
@@ -539,7 +942,7 @@ fn validate_jdk_source(source: &str) -> Result<(), ProjectFileError> {
     Ok(())
 }
 
-fn find_jdk_source_zip(home: &Path) -> Option<PathBuf> {
+pub(crate) fn find_jdk_source_zip(home: &Path) -> Option<PathBuf> {
     let mut candidates = vec![home.join("lib/src.zip"), home.join("src.zip")];
     if let Some(parent) = home.parent() {
         candidates.push(parent.join("src.zip"));
@@ -2151,5 +2554,112 @@ public class SessionSearchFilterTest {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn search_workspace_text_supports_multirepo_case_whole_word_utf16_and_skips_binaries() {
+        let root = temp_workspace("text-search");
+        // Multi-repo layout: repo-a and repo-b each have their own .git + .gitignore
+        fs::create_dir_all(root.join("repo-a/.git")).unwrap();
+        fs::create_dir_all(root.join("repo-a/src")).unwrap();
+        fs::create_dir_all(root.join("repo-a/tests")).unwrap();
+        fs::create_dir_all(root.join("repo-a/ignored")).unwrap();
+        fs::create_dir_all(root.join("repo-b/.git")).unwrap();
+        fs::create_dir_all(root.join("repo-b/src")).unwrap();
+
+        fs::write(root.join("repo-a/.gitignore"), "ignored/\n").unwrap();
+        fs::write(
+            root.join("repo-a/ignored/skip.java"),
+            "class TaskRunner {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("repo-a/src/Service.java"),
+            "package com.example;\n// 任务调度 TaskRunner 入口\npublic class TaskRunnerService { TaskRunner runner; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("repo-a/tests/ServiceTest.java"),
+            "public class ServiceTest { TaskRunner runner; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("repo-b/src/worker.ts"),
+            "export const taskrunner = createRunner();\nexport const other = 1;\n",
+        )
+        .unwrap();
+        fs::write(root.join("repo-b/src/binary.bin"), b"TaskRunner\0binary").unwrap();
+
+        // 1. Default case-insensitive search finds both repos, skips ignored + binary, ranks prod before test
+        let res = search_workspace_text(&root, "taskrunner", false, false, false).unwrap();
+        assert!(!res.truncated);
+        let paths: Vec<&str> = res.matches.iter().map(|m| m.path.as_str()).collect();
+        assert!(paths.contains(&"repo-a/src/Service.java"));
+        assert!(paths.contains(&"repo-b/src/worker.ts"));
+        assert!(paths.contains(&"repo-a/tests/ServiceTest.java"));
+        assert!(!paths.contains(&"repo-a/ignored/skip.java"));
+        assert!(!paths.contains(&"repo-b/src/binary.bin"));
+        // Production files appear before tests/
+        let last_prod = paths
+            .iter()
+            .rposition(|p| !p.contains("/tests/"))
+            .unwrap();
+        let first_test = paths
+            .iter()
+            .position(|p| p.contains("/tests/"))
+            .unwrap();
+        assert!(last_prod < first_test);
+
+        // UTF-16 offset verification on line with CJK characters (`// 任务调度 TaskRunner 入口`)
+        let cjk_match = res
+            .matches
+            .iter()
+            .find(|m| m.path == "repo-a/src/Service.java" && m.line == 2)
+            .unwrap();
+        let utf16: Vec<u16> = cjk_match.line_text.encode_utf16().collect();
+        let sliced = String::from_utf16(&utf16[cjk_match.match_start..cjk_match.match_end]).unwrap();
+        assert_eq!(sliced, "TaskRunner");
+
+        // 2. Case-sensitive search skips lowercase `taskrunner` in worker.ts
+        let cs = search_workspace_text(&root, "TaskRunner", true, false, false).unwrap();
+        assert!(!cs.matches.iter().any(|m| m.path == "repo-b/src/worker.ts"));
+        assert!(cs.matches.iter().any(|m| m.path == "repo-a/src/Service.java"));
+
+        // 3. Whole-word search on line 3 skips `TaskRunnerService` and hits `TaskRunner`
+        let ww = search_workspace_text(&root, "TaskRunner", true, true, false).unwrap();
+        let line3 = ww
+            .matches
+            .iter()
+            .find(|m| m.path == "repo-a/src/Service.java" && m.line == 3)
+            .unwrap();
+        let utf16_l3: Vec<u16> = line3.line_text.encode_utf16().collect();
+        let sliced_l3 = String::from_utf16(&utf16_l3[line3.match_start..line3.match_end]).unwrap();
+        assert_eq!(sliced_l3, "TaskRunner");
+        assert!(line3.match_start > line3.line_text.find("TaskRunnerService").unwrap());
+
+        // 4. Unicode query (Chinese text)
+        let zh = search_workspace_text(&root, "任务调度", false, false, false).unwrap();
+        assert_eq!(zh.matches.len(), 1);
+        let utf16_zh: Vec<u16> = zh.matches[0].line_text.encode_utf16().collect();
+        let sliced_zh =
+            String::from_utf16(&utf16_zh[zh.matches[0].match_start..zh.matches[0].match_end])
+                .unwrap();
+        assert_eq!(sliced_zh, "任务调度");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_workspace_files_supports_camel_case_queries() {
+        let root = temp_workspace("camel-files");
+        fs::create_dir_all(root.join("src/ui")).unwrap();
+        fs::write(root.join("src/ui/FilePicker.tsx"), "export {}").unwrap();
+        fs::write(root.join("src/ui/App.tsx"), "export {}").unwrap();
+
+        let hits = search_workspace_files(&root, "FP", false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "src/ui/FilePicker.tsx");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

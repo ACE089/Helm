@@ -112,6 +112,8 @@ export function useDiffSymbolHighlights({
   const [totalRenderedLines, setTotalRenderedLines] = useState(0);
 
   const scrollRafRef = useRef<number | null>(null);
+  const hasVisualOverlayRef = useRef(false);
+  hasVisualOverlayRef.current = overlayRects.length > 0 || findQuery.trim().length > 0;
   const bumpMeasure = useCallback(() => {
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
@@ -272,11 +274,15 @@ export function useDiffSymbolHighlights({
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || !active) return;
-    const onScroll = () => bumpMeasure();
+    const onScroll = () => {
+      if (hasVisualOverlayRef.current) bumpMeasure();
+    };
     stage.addEventListener("scroll", onScroll, { passive: true, capture: true });
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => bumpMeasure());
+      ro = new ResizeObserver(() => {
+        if (hasVisualOverlayRef.current) bumpMeasure();
+      });
       ro.observe(stage);
     }
     return () => {

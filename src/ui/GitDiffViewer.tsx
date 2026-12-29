@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
@@ -80,6 +80,7 @@ import { DiffCommentProvider } from "./DiffComments";
 import { DiffBlameProvider } from "./DiffBlame";
 import { DiffContextBlock, useDiffContextExpansion } from "./DiffContextBlock";
 import { SplitDiffView, UnifiedDiffRows, type DiffInlineEditProps } from "./DiffRows";
+import { formatDiffSplitLeftCss } from "./diff-split-resize";
 import { FilePicker } from "./FilePicker";
 import { confirmDiscardFileDrafts } from "./file-draft-registry";
 import { FileTypeBadge } from "./FileTypeBadge";
@@ -829,8 +830,13 @@ export function GitDiffViewer({
   fallbackContextSource = null,
   onJumpToTurn,
 }: GitDiffViewerProps) {
-  const { showToast, setReviewDiffMode, setReviewDiffWrap, jumpToChatTurn } =
-    useApp.getState();
+  const {
+    showToast,
+    setReviewDiffMode,
+    setReviewDiffWrap,
+    setReviewDiffSplitRatio,
+    jumpToChatTurn,
+  } = useApp.getState();
 
   const hasBothStages = !readOnlySnapshot && Boolean(stagedFile && unstagedFile);
   const [stageView, setStageView] = useState<"unstaged" | "staged">(
@@ -862,6 +868,7 @@ export function GitDiffViewer({
   );
   const diffMode = useApp((state) => state.workspace.reviewDiffMode);
   const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
+  const diffSplitRatio = useApp((state) => state.workspace.reviewDiffSplitRatio);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [revertingBlockKey, setRevertingBlockKey] = useState<string | null>(null);
@@ -902,6 +909,7 @@ export function GitDiffViewer({
   } | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRunSelection, setActiveRunSelection] = useState<{ start: number; end: number } | null>(null);
+  const [activeRunSelectionSeq, setActiveRunSelectionSeq] = useState(0);
   const [activeEditCaret, setActiveEditCaret] = useState<DiffActiveEditCaret | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [externalConflict, setExternalConflict] = useState(false);
@@ -1665,6 +1673,7 @@ export function GitDiffViewer({
       }
       setActiveRunId(run.runId);
       setActiveRunSelection({ start: initialOffset, end: initialOffset });
+      setActiveRunSelectionSeq((seq) => seq + 1);
       const starts = buildLineStarts(run.text);
       const pos = offsetToLineCol(starts, initialOffset);
       setActiveEditCaret({
@@ -1739,30 +1748,34 @@ export function GitDiffViewer({
       }
 
       setDraftState({ fullText: res.fullText, hunks: res.hunks });
-      setActiveRunSelection({ start: selStart, end: selEnd });
       const starts = buildLineStarts(nextText);
       const sPos = offsetToLineCol(starts, Math.min(selStart, selEnd));
       const ePos = offsetToLineCol(starts, Math.max(selStart, selEnd));
-      setActiveEditCaret({
-        line: run.startLine + sPos.line - 1,
-        col: sPos.col,
-        endLine: run.startLine + ePos.line - 1,
-        endCol: ePos.col,
-      });
+      if (sPos.line !== ePos.line) {
+        setActiveEditCaret((prev) => (prev === null ? prev : null));
+      } else {
+        setActiveEditCaret({
+          line: run.startLine + sPos.line - 1,
+          col: sPos.col,
+          endLine: run.startLine + ePos.line - 1,
+          endCol: ePos.col,
+        });
+      }
     },
     [canInlineEdit, draftState?.fullText, draftState?.hunks, effectiveHunks, workingFile],
   );
 
   const handleRunSelectionChange = useCallback(
     (run: EditableDiffRun, selStart: number, selEnd: number) => {
-      setActiveRunSelection((prev) =>
-        prev && prev.start === selStart && prev.end === selEnd
-          ? prev
-          : { start: selStart, end: selEnd },
-      );
       const starts = buildLineStarts(run.text);
       const sPos = offsetToLineCol(starts, Math.min(selStart, selEnd));
       const ePos = offsetToLineCol(starts, Math.max(selStart, selEnd));
+      // Multi-line selections never produce symbol occurrences or bracket matches;
+      // keeping `activeEditCaret` null avoids full-viewer re-renders on every drag frame.
+      if (sPos.line !== ePos.line) {
+        setActiveEditCaret((prev) => (prev === null ? prev : null));
+        return;
+      }
       const next: DiffActiveEditCaret = {
         line: run.startLine + sPos.line - 1,
         col: sPos.col,
@@ -1791,6 +1804,7 @@ export function GitDiffViewer({
     if (snap.runId) {
       setActiveRunId(snap.runId);
       setActiveRunSelection({ start: snap.selStart, end: snap.selEnd });
+      setActiveRunSelectionSeq((seq) => seq + 1);
     }
   }, []);
 
@@ -1803,6 +1817,7 @@ export function GitDiffViewer({
     if (snap.runId) {
       setActiveRunId(snap.runId);
       setActiveRunSelection({ start: snap.selStart, end: snap.selEnd });
+      setActiveRunSelectionSeq((seq) => seq + 1);
     }
   }, []);
 
@@ -1900,6 +1915,7 @@ export function GitDiffViewer({
     return {
       activeRunId,
       activeSelection: activeRunSelection,
+      activeSelectionSeq: activeRunSelectionSeq,
       language,
       indentStyle,
       onActivateRun: handleActivateRun,
@@ -1918,6 +1934,7 @@ export function GitDiffViewer({
   }, [
     activeRunId,
     activeRunSelection,
+    activeRunSelectionSeq,
     canInlineEdit,
     handleActivateRun,
     handleChangeRun,
@@ -2579,7 +2596,16 @@ export function GitDiffViewer({
                   <span>{msg("当前状态下暂无文本差异（文件可能为空或仅权限变化）。")}</span>
                 </div>
               ) : (
-                <div ref={diffStageRef} className="relative">
+                <div
+                  ref={diffStageRef}
+                  data-diff-split-scope={showSplit ? "true" : undefined}
+                  style={
+                    showSplit
+                      ? ({ "--diff-split-left": formatDiffSplitLeftCss(diffSplitRatio) } as CSSProperties)
+                      : undefined
+                  }
+                  className="relative"
+                >
                   <CodeHighlightLayer rects={symbolHl.overlayRects} zIndexClass="z-[1]" />
                   {error && (
                     <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
@@ -2648,6 +2674,9 @@ export function GitDiffViewer({
                             gutterMode="dual"
                             wrap={diffWrap}
                             onJumpToLine={onJumpToFile}
+                            splitRatio={diffSplitRatio}
+                            onSplitRatioChange={showSplit ? setReviewDiffSplitRatio : undefined}
+                            onSplitVisualResize={showSplit ? symbolHl.bumpMeasure : undefined}
                             canExpand={diffContext.canExpand}
                             gapState={diffContext.getGapState(gap?.key ?? "")}
                             onExpand={diffContext.expandGap}
@@ -2673,6 +2702,9 @@ export function GitDiffViewer({
                                 onJumpToLine={onJumpToFile}
                                 inlineEdit={inlineEditProps}
                                 blockRevert={blockRevert}
+                                splitRatio={diffSplitRatio}
+                                onSplitRatioChange={setReviewDiffSplitRatio}
+                                onSplitVisualResize={symbolHl.bumpMeasure}
                               />
                             ) : (
                               <UnifiedDiffRows

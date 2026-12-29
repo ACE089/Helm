@@ -7,6 +7,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type RefObject,
 } from "react";
 import type { GitDiffLine } from "../bridge/types";
 import type { DiffChangeBlock } from "../git/diff-context";
@@ -33,8 +34,20 @@ import {
 } from "./code-editor-engine";
 import { DiffBlameCell } from "./DiffBlame";
 import { DiffCommentButton } from "./DiffComments";
+import {
+  clampDiffSplitRatio,
+  DEFAULT_DIFF_SPLIT_RATIO,
+  MAX_DIFF_SPLIT_RATIO,
+  MIN_DIFF_SPLIT_RATIO,
+  startDiffSplitResize,
+} from "./diff-split-resize";
+import {
+  findLineElementAtY,
+  startDragSelectionAutoScroll,
+  type DragSelectionEdgeLimits,
+} from "./drag-selection-scroll";
 import { IconUndo } from "./Icons";
-import { caretOffsetAt, plainOffsetInElement } from "./file-navigation";
+import { caretOffsetAt, plainOffsetInElement, textRangeInElement } from "./file-navigation";
 import { isImeComposing, useImeGuard } from "./ime";
 import type { DiffCommentLine } from "../review/comments";
 
@@ -114,6 +127,8 @@ function DiffBlockRevertButton({
 export interface DiffInlineEditProps {
   activeRunId: string | null;
   activeSelection: { start: number; end: number } | null;
+  /** Monotonic sequence incremented on explicit activation / undo / redo to apply `activeSelection`. */
+  activeSelectionSeq?: number;
   language: string | null;
   indentStyle: IndentStyle;
   onActivateRun: (run: EditableDiffRun, initialOffset: number) => void;
@@ -133,6 +148,54 @@ export interface DiffInlineEditProps {
   onOpenRename?: (run: EditableDiffRun, offset: number) => void;
 }
 
+function resolveRunOffsetAtPoint(
+  runContainer: HTMLElement | null,
+  runText: string,
+  clientX: number,
+  clientY: number,
+  limits: DragSelectionEdgeLimits,
+): number | null {
+  if (!runContainer) return null;
+  const lineEls = Array.from(runContainer.querySelectorAll<HTMLElement>("[data-diff-code-line]"));
+  if (lineEls.length === 0) return null;
+
+  const firstRect = lineEls[0].getBoundingClientRect();
+  if (clientY < firstRect.top) return 0;
+  const lastRect = lineEls[lineEls.length - 1].getBoundingClientRect();
+  if (clientY > lastRect.bottom) return runText.length;
+
+  const starts = buildLineStarts(runText);
+  const runLines = runText.split("\n");
+  const targetLineEl = findLineElementAtY(runContainer, "[data-diff-code-line]", clientY);
+  const rowIdx = targetLineEl ? lineEls.indexOf(targetLineEl) : -1;
+  if (rowIdx < 0 || rowIdx >= runLines.length) return null;
+
+  const base = starts[rowIdx] ?? 0;
+  const lineLen = runLines[rowIdx]?.length ?? 0;
+
+  if (limits.atLeftLimit) return base;
+  if (limits.atRightLimit) return base + lineLen;
+
+  const caret = caretOffsetAt(clientX, clientY);
+  if (caret) {
+    const caretEl = (
+      caret.node instanceof Element ? caret.node : caret.node.parentElement
+    )?.closest<HTMLElement>("[data-diff-code-line]");
+    if (caretEl && runContainer.contains(caretEl)) {
+      const hitIdx = lineEls.indexOf(caretEl);
+      if (hitIdx >= 0 && hitIdx < runLines.length) {
+        const col = plainOffsetInElement(caretEl, caret.node, caret.offset);
+        if (col !== null) {
+          return (starts[hitIdx] ?? 0) + Math.min(col, runLines[hitIdx]?.length ?? 0);
+        }
+      }
+    }
+  }
+
+  const rowRect = lineEls[rowIdx].getBoundingClientRect();
+  return clientX <= rowRect.left + 4 ? base : base + lineLen;
+}
+
 /**
  * Transparent IDE `<textarea>` overlaid cleanly on an active contiguous editable run inside a Diff hunk.
  * Shares the exact same `code-editor-engine` shortcuts as `CodeEditorSurface`.
@@ -142,17 +205,22 @@ function DiffRunTextarea({
   wrap,
   paddingClass,
   inlineEdit,
+  hScrollerRef,
+  lockSiblingRef,
 }: {
   run: EditableDiffRun;
   wrap: boolean;
   paddingClass: string;
   inlineEdit: DiffInlineEditProps;
+  hScrollerRef?: RefObject<HTMLDivElement | null>;
+  lockSiblingRef?: RefObject<HTMLDivElement | null>;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imeGuard = useImeGuard();
   const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const rafRef = useRef<number | null>(null);
-  const appliedInitialRef = useRef<string | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const appliedSelectionKeyRef = useRef<string | null>(null);
 
   const syncSelection = useCallback(() => {
     const ta = textareaRef.current;
@@ -168,9 +236,44 @@ function DiffRunTextarea({
     });
   }, [syncSelection]);
 
+  const revealCaretHorizontally = useCallback(
+    (offset: number) => {
+      if (wrap) return;
+      const ta = textareaRef.current;
+      const scroller = hScrollerRef?.current;
+      const container = ta?.parentElement;
+      if (!ta || !scroller || !container) return;
+      if (ta.scrollLeft !== 0) ta.scrollLeft = 0;
+      if (ta.scrollTop !== 0) ta.scrollTop = 0;
+      const starts = buildLineStarts(ta.value);
+      const pos = offsetToLineCol(starts, offset);
+      const lineEls = container.querySelectorAll<HTMLElement>("[data-diff-code-line]");
+      const lineEl = lineEls[pos.line - 1];
+      if (!lineEl) return;
+      const lineText = (ta.value.slice(starts[pos.line - 1] ?? 0).split("\n")[0]) ?? "";
+      const atEnd = pos.col >= lineText.length;
+      const probe = atEnd ? pos.col - 1 : pos.col;
+      const range = probe >= 0 ? textRangeInElement(lineEl, probe, probe + 1) : null;
+      const rect = range?.getBoundingClientRect();
+      if (!rect) return;
+      const x = atEnd ? rect.right : rect.left;
+      const box = scroller.getBoundingClientRect();
+      const gutter = scroller.querySelector<HTMLElement>(".helm-diff-sticky-gutter");
+      const visibleLeft = gutter ? Math.max(box.left, gutter.getBoundingClientRect().right) : box.left;
+      const visibleRight = box.left + scroller.clientWidth;
+      if (x < visibleLeft + 16) {
+        scroller.scrollLeft = Math.max(0, scroller.scrollLeft - (visibleLeft + 40 - x));
+      } else if (x > visibleRight - 24) {
+        scroller.scrollLeft += x - visibleRight + 48;
+      }
+    },
+    [hScrollerRef, wrap],
+  );
+
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      dragCleanupRef.current?.();
     };
   }, []);
 
@@ -178,6 +281,8 @@ function DiffRunTextarea({
   useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
+    if (ta.scrollTop !== 0) ta.scrollTop = 0;
+    if (ta.scrollLeft !== 0) ta.scrollLeft = 0;
     const pending = pendingSelectionRef.current;
     if (pending) {
       pendingSelectionRef.current = null;
@@ -187,8 +292,9 @@ function DiffRunTextarea({
       inlineEdit.onSelectionChange(run, s, e);
       return;
     }
-    if (appliedInitialRef.current !== run.runId) {
-      appliedInitialRef.current = run.runId;
+    const selKey = `${run.runId}:${inlineEdit.activeSelectionSeq ?? 0}`;
+    if (appliedSelectionKeyRef.current !== selKey) {
+      appliedSelectionKeyRef.current = selKey;
       const init = inlineEdit.activeSelection ?? { start: 0, end: 0 };
       const s = Math.max(0, Math.min(ta.value.length, init.start));
       const e = Math.max(s, Math.min(ta.value.length, init.end));
@@ -209,6 +315,46 @@ function DiffRunTextarea({
     document.addEventListener("selectionchange", onSelectionChange);
     return () => document.removeEventListener("selectionchange", onSelectionChange);
   }, [syncSelection]);
+
+  const handleMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLTextAreaElement>) => {
+      scheduleSyncSelection();
+      const ta = event.currentTarget;
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = startDragSelectionAutoScroll(event, {
+        hScroller: hScrollerRef?.current ?? undefined,
+        selectionScope: hScrollerRef?.current ?? ta.parentElement,
+        lockSiblingEl: lockSiblingRef?.current ?? undefined,
+        textareaAdapter: {
+          textarea: ta,
+          resolveOffsetAtPoint: (clientX, clientY, limits) =>
+            resolveRunOffsetAtPoint(ta.parentElement, ta.value, clientX, clientY, limits),
+          onSelectionSync: syncSelection,
+        },
+      });
+    },
+    [hScrollerRef, lockSiblingRef, scheduleSyncSelection, syncSelection],
+  );
+
+  const handleKeyUp = useCallback(
+    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+      syncSelection();
+      if (
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight" ||
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "Home" ||
+        event.key === "End"
+      ) {
+        const ta = event.currentTarget;
+        revealCaretHorizontally(
+          ta.selectionDirection === "backward" ? ta.selectionStart : ta.selectionEnd,
+        );
+      }
+    },
+    [revealCaretHorizontally, syncSelection],
+  );
 
   const commit = useCallback(
     (res: EditResult, forceBreak = false) => {
@@ -404,11 +550,16 @@ function DiffRunTextarea({
         inlineEdit.onChangeRun(run, ta.value, ta.selectionStart, ta.selectionEnd, false);
       }}
       onKeyDown={handleKeyDown}
-      onKeyUp={syncSelection}
+      onKeyUp={handleKeyUp}
       onSelect={syncSelection}
-      onMouseDown={scheduleSyncSelection}
+      onMouseDown={handleMouseDown}
       onMouseUp={syncSelection}
       onFocus={syncSelection}
+      onScroll={(e) => {
+        const ta = e.currentTarget;
+        if (ta.scrollTop !== 0) ta.scrollTop = 0;
+        if (ta.scrollLeft !== 0) ta.scrollLeft = 0;
+      }}
       onCompositionStart={imeGuard.onCompositionStart}
       onCompositionEnd={imeGuard.onCompositionEnd}
       spellCheck={false}
@@ -417,7 +568,7 @@ function DiffRunTextarea({
       autoComplete="off"
       wrap={wrap ? "soft" : "off"}
       aria-label={msg("在 Diff 中编辑代码")}
-      className={`code-editor-textarea absolute inset-0 z-[3] m-0 h-full w-full resize-none overflow-hidden border-0 bg-transparent py-0 font-mono text-code leading-[1.6] text-transparent caret-[var(--ink-strong)] outline-none ${paddingClass} ${
+      className={`code-editor-textarea absolute inset-0 z-[3] m-0 h-full w-full resize-none overflow-hidden border-0 bg-transparent py-0 font-mono text-code leading-[var(--code-line-height)] text-transparent caret-[var(--ink-strong)] outline-none ${paddingClass} ${
         wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"
       }`}
     />
@@ -544,7 +695,7 @@ function SplitCell({
       onMouseEnter={onMouseEnter}
       {...blockAttrs}
       className={`group/diff-line flex items-stretch ${
-        wrap ? "min-w-0" : "h-[calc(var(--code-size)*1.6)] min-h-[1.6em] min-w-full"
+        wrap ? "min-w-0 min-h-[var(--code-line-height)]" : "h-[var(--code-line-height)] min-h-[var(--code-line-height)] min-w-full"
       } ${rowTint} ${className}`}
     >
       <div className={`shrink-0 ${wrap ? "" : `helm-diff-sticky-gutter sticky left-0 ${gutterStickyZ} ${gutterBgClass}`}`}>
@@ -564,7 +715,7 @@ function SplitCell({
                 ? msg("跳转到第 {line} 行", { line: cell.lineNum })
                 : undefined
             }
-            className={`inline-flex h-[calc(var(--code-size)*1.6)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
+            className={`inline-flex h-[var(--code-line-height)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
               onJumpToLine && cell.lineNum !== null
                 ? "hover:text-blue focus-visible:outline-none focus-visible:text-blue"
                 : ""
@@ -572,7 +723,7 @@ function SplitCell({
           >
             {cell.lineNum ?? ""}
           </button>
-          <span className={`w-4 shrink-0 self-start select-none text-center leading-[1.6] ${signColor}`}>
+          <span className={`w-4 shrink-0 self-start select-none text-center leading-[var(--code-line-height)] ${signColor}`}>
             {isDel ? "−" : isAdd ? "+" : " "}
           </span>
         </div>
@@ -642,6 +793,9 @@ export function SplitDiffView({
   onJumpToLine,
   inlineEdit = null,
   blockRevert = null,
+  splitRatio = DEFAULT_DIFF_SPLIT_RATIO,
+  onSplitRatioChange,
+  onSplitVisualResize,
 }: {
   rows: readonly SplitDiffRow[];
   highlighted: { left: (string | null)[]; right: (string | null)[] } | null;
@@ -657,13 +811,25 @@ export function SplitDiffView({
   onJumpToLine?: (line: number) => void;
   inlineEdit?: DiffInlineEditProps | null;
   blockRevert?: DiffBlockRevertProps | null;
+  splitRatio?: number;
+  onSplitRatioChange?: (ratio: number) => void;
+  onSplitVisualResize?: () => void;
 }) {
+  const splitContainerRef = useRef<HTMLDivElement>(null);
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const splitDragCleanupRef = useRef<(() => void) | null>(null);
   const pending = useRef<{ left: number | null; right: number | null }>({
     left: null,
     right: null,
   });
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      splitDragCleanupRef.current?.();
+    };
+  }, []);
   const [hoveredBlockIdx, setHoveredBlockIdx] = useState<number | null>(null);
   const [previewBlockIdx, setPreviewBlockIdx] = useState<number | null>(null);
   const gutterStickyZ = isContext ? "z-[1]" : "z-[4]";
@@ -791,7 +957,7 @@ export function SplitDiffView({
           }
         : null;
     return (
-      <div key={rowIdx} className="grid min-h-[1.6em] grid-cols-2">
+      <div key={rowIdx} className="diff-split-grid min-h-[var(--code-line-height)]">
         <SplitCell
           cell={row.left}
           html={highlighted?.left[rowIdx]}
@@ -831,6 +997,57 @@ export function SplitDiffView({
     );
   };
 
+  const renderSplitDivider = () => {
+    if (!onSplitRatioChange) return null;
+    const clampedPct = Math.round(clampDiffSplitRatio(splitRatio) * 100);
+    return (
+      <div
+        role="separator"
+        tabIndex={0}
+        aria-orientation="vertical"
+        aria-label={msg("调整左右对比宽度")}
+        aria-valuenow={clampedPct}
+        aria-valuemin={Math.round(MIN_DIFF_SPLIT_RATIO * 100)}
+        aria-valuemax={Math.round(MAX_DIFF_SPLIT_RATIO * 100)}
+        onMouseDown={(event) => {
+          const containerEl = splitContainerRef.current;
+          if (!containerEl) return;
+          const scopeEl =
+            containerEl.closest<HTMLElement>("[data-diff-split-scope]") ?? containerEl;
+          splitDragCleanupRef.current?.();
+          splitDragCleanupRef.current = startDiffSplitResize(event, {
+            containerEl,
+            scopeEl,
+            currentRatio: splitRatio,
+            onCommit: onSplitRatioChange,
+            onVisualResize: onSplitVisualResize,
+          });
+        }}
+        onDoubleClick={(event) => {
+          event.stopPropagation();
+          onSplitRatioChange(DEFAULT_DIFF_SPLIT_RATIO);
+          onSplitVisualResize?.();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            onSplitRatioChange(clampDiffSplitRatio(splitRatio - 0.05));
+            onSplitVisualResize?.();
+          } else if (event.key === "ArrowRight") {
+            event.preventDefault();
+            onSplitRatioChange(clampDiffSplitRatio(splitRatio + 0.05));
+            onSplitVisualResize?.();
+          } else if (event.key === "Home" || event.key === "0") {
+            event.preventDefault();
+            onSplitRatioChange(DEFAULT_DIFF_SPLIT_RATIO);
+            onSplitVisualResize?.();
+          }
+        }}
+        className="diff-split-resizer"
+      />
+    );
+  };
+
   if (wrap) {
     const wrapSegments: Array<
       | { kind: "row"; rowIdx: number }
@@ -853,10 +1070,19 @@ export function SplitDiffView({
 
     return (
       <div
+        ref={splitContainerRef}
         {...contextAttr}
         onMouseLeave={blockByRowIdx ? clearBlockHover : undefined}
-        className={`${hlClassName} ${bgClass} font-mono text-code leading-[1.6]`}
+        onMouseDown={(event) => {
+          if (event.target instanceof HTMLTextAreaElement) return;
+          dragCleanupRef.current?.();
+          dragCleanupRef.current = startDragSelectionAutoScroll(event, {
+            selectionScope: splitContainerRef.current,
+          });
+        }}
+        className={`relative ${hlClassName} ${bgClass} font-mono text-code leading-[var(--code-line-height)]`}
       >
+        {renderSplitDivider()}
         {revertibleBlocks.length > 0
           ? wrapSegments.map((seg) =>
               seg.kind === "row" ? (
@@ -864,8 +1090,13 @@ export function SplitDiffView({
               ) : (
                 <div key={`blk-${seg.block.key}`} className="relative">
                   <div
+                    style={
+                      seg.block.marker.kind === "delete"
+                        ? undefined
+                        : { left: "var(--diff-split-left, 50%)" }
+                    }
                     className={`diff-block-rail inset-y-0 ${
-                      seg.block.marker.kind === "delete" ? "left-0" : "left-1/2"
+                      seg.block.marker.kind === "delete" ? "left-0" : ""
                     }`}
                   >
                     {renderBlockButton(seg.block)}
@@ -886,18 +1117,20 @@ export function SplitDiffView({
 
   return (
     <div
+      ref={splitContainerRef}
       {...contextAttr}
       onMouseLeave={blockByRowIdx ? clearBlockHover : undefined}
-      className={`${hlClassName} ${bgClass} grid grid-cols-2 font-mono text-code leading-[1.6]`}
+      className={`relative ${hlClassName} ${bgClass} diff-split-grid font-mono text-code leading-[var(--code-line-height)]`}
     >
+      {renderSplitDivider()}
       <div className="relative min-w-0 border-r border-line">
         {leftBlocks.map((block) => (
           <div
             key={`rail-l-${block.key}`}
             className="diff-block-rail left-0"
             style={{
-              top: `calc(${block.splitRowStart} * var(--code-size) * 1.6)`,
-              height: `calc(${block.splitRowEnd - block.splitRowStart} * var(--code-size) * 1.6)`,
+              top: `calc(${block.splitRowStart} * var(--code-line-height))`,
+              height: `calc(${block.splitRowEnd - block.splitRowStart} * var(--code-line-height))`,
             }}
           >
             {renderBlockButton(block)}
@@ -907,6 +1140,15 @@ export function SplitDiffView({
           ref={leftRef}
           className="overflow-x-auto"
           onScroll={(event) => syncScroll("left", event.currentTarget)}
+          onMouseDown={(event) => {
+            if (event.target instanceof HTMLTextAreaElement) return;
+            dragCleanupRef.current?.();
+            dragCleanupRef.current = startDragSelectionAutoScroll(event, {
+              hScroller: leftRef.current,
+              selectionScope: leftRef.current,
+              lockSiblingEl: rightRef.current,
+            });
+          }}
         >
           <div className="w-max min-w-full">
             {rows.map((row, index) => (
@@ -937,8 +1179,8 @@ export function SplitDiffView({
             key={`rail-r-${block.key}`}
             className="diff-block-rail left-0"
             style={{
-              top: `calc(${block.splitRowStart} * var(--code-size) * 1.6)`,
-              height: `calc(${block.splitRowEnd - block.splitRowStart} * var(--code-size) * 1.6)`,
+              top: `calc(${block.splitRowStart} * var(--code-line-height))`,
+              height: `calc(${block.splitRowEnd - block.splitRowStart} * var(--code-line-height))`,
             }}
           >
             {renderBlockButton(block)}
@@ -948,6 +1190,15 @@ export function SplitDiffView({
           ref={rightRef}
           className="min-w-0 overflow-x-auto"
           onScroll={(event) => syncScroll("right", event.currentTarget)}
+          onMouseDown={(event) => {
+            if (event.target instanceof HTMLTextAreaElement) return;
+            dragCleanupRef.current?.();
+            dragCleanupRef.current = startDragSelectionAutoScroll(event, {
+              hScroller: rightRef.current,
+              selectionScope: rightRef.current,
+              lockSiblingEl: leftRef.current,
+            });
+          }}
         >
           <div className="w-max min-w-full">
             {rightSegments && inlineEdit ? (
@@ -994,7 +1245,7 @@ export function SplitDiffView({
                             key={offsetIdx}
                             onMouseEnter={blockByRowIdx ? () => handleRowHover(rowIdx) : undefined}
                             {...cellBlockAttrs}
-                            className={`group/diff-line flex h-[calc(var(--code-size)*1.6)] items-start ${rowTint}`}
+                            className={`group/diff-line flex h-[var(--code-line-height)] items-start ${rowTint}`}
                           >
                             <span aria-hidden="true" className="diff-gutter-rail-spacer shrink-0" />
                             <DiffCommentButton line={commentLine} />
@@ -1011,7 +1262,7 @@ export function SplitDiffView({
                                   ? msg("跳转到第 {line} 行", { line: cell.lineNum })
                                   : undefined
                               }
-                              className={`inline-flex h-[calc(var(--code-size)*1.6)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
+                              className={`inline-flex h-[var(--code-line-height)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
                                 onJumpToLine && cell.lineNum !== null
                                   ? "hover:text-blue focus-visible:outline-none focus-visible:text-blue"
                                   : ""
@@ -1019,7 +1270,7 @@ export function SplitDiffView({
                             >
                               {cell.lineNum ?? ""}
                             </button>
-                            <span className={`w-4 shrink-0 self-start select-none text-center leading-[1.6] ${signColor}`}>
+                            <span className={`w-4 shrink-0 self-start select-none text-center leading-[var(--code-line-height)] ${signColor}`}>
                               {isAdd ? "+" : " "}
                             </span>
                           </div>
@@ -1059,7 +1310,7 @@ export function SplitDiffView({
                               );
                               inlineEdit.onActivateRun(run, offset);
                             }}
-                            className={`flex h-[calc(var(--code-size)*1.6)] min-w-full items-stretch ${rowTint}`}
+                            className={`flex h-[var(--code-line-height)] min-w-full items-stretch ${rowTint}`}
                           >
                             {renderedHtml !== null ? (
                               <span
@@ -1092,6 +1343,8 @@ export function SplitDiffView({
                           wrap={false}
                           paddingClass="pl-1 pr-2.5"
                           inlineEdit={inlineEdit}
+                          hScrollerRef={rightRef}
+                          lockSiblingRef={leftRef}
                         />
                       )}
                     </div>
@@ -1165,8 +1418,12 @@ export function UnifiedDiffRows({
 }) {
   const contextAttr = isContext ? { "data-diff-context-lines": "" } : {};
   const stickyZ = gutterMode === "single" || isContext ? "z-[1]" : "z-[4]";
+  const unifiedScrollRef = useRef<HTMLDivElement>(null);
+  const unifiedWrapRef = useRef<HTMLDivElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const [hoveredBlockIdx, setHoveredBlockIdx] = useState<number | null>(null);
   const [previewBlockIdx, setPreviewBlockIdx] = useState<number | null>(null);
+  useEffect(() => () => { dragCleanupRef.current?.(); }, []);
 
   const revertibleBlocks = useMemo(
     () => (blockRevert ? blockRevert.blocks.filter((b) => !b.marker.truncated) : []),
@@ -1273,7 +1530,7 @@ export function UnifiedDiffRows({
         <span aria-hidden="true" className={`w-[2.5px] shrink-0 self-stretch ${barClass}`} />
         {gutterMode === "dual" ? (
           <>
-            <span className="inline-flex h-[calc(var(--code-size)*1.6)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle">
+            <span className="inline-flex h-[var(--code-line-height)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle">
               {line.oldLine ?? ""}
             </span>
             <button
@@ -1287,7 +1544,7 @@ export function UnifiedDiffRows({
                   ? msg("跳转到第 {line} 行", { line: jumpLine })
                   : undefined
               }
-              className={`inline-flex h-[calc(var(--code-size)*1.6)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
+              className={`inline-flex h-[var(--code-line-height)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
                 onJumpToLine && jumpLine !== null
                   ? "hover:text-blue focus-visible:outline-none focus-visible:text-blue"
                   : ""
@@ -1308,7 +1565,7 @@ export function UnifiedDiffRows({
                 ? msg("跳转到第 {line} 行", { line: jumpLine })
                 : undefined
             }
-            className={`inline-flex h-[calc(var(--code-size)*1.6)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
+            className={`inline-flex h-[var(--code-line-height)] min-w-[2.75rem] shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
               onJumpToLine && jumpLine !== null
                 ? "hover:text-blue focus-visible:outline-none focus-visible:text-blue"
                 : ""
@@ -1317,7 +1574,7 @@ export function UnifiedDiffRows({
             {jumpLine ?? ""}
           </button>
         )}
-        <span className={`w-4 shrink-0 self-start select-none text-center leading-[1.6] ${signColor}`}>
+        <span className={`w-4 shrink-0 self-start select-none text-center leading-[var(--code-line-height)] ${signColor}`}>
           {sign}
         </span>
       </>
@@ -1374,7 +1631,7 @@ export function UnifiedDiffRows({
         onMouseEnter={blockByLineIdx ? () => handleLineHover(lineIdx) : undefined}
         {...lineBlockAttrs}
         className={`group/diff-line flex ${
-          wrap ? "min-h-[1.6em]" : "h-[calc(var(--code-size)*1.6)] min-h-[1.6em]"
+          wrap ? "min-h-[var(--code-line-height)]" : "h-[var(--code-line-height)] min-h-[var(--code-line-height)]"
         } min-w-full items-stretch ${rowTint}`}
       >
         <div className={`shrink-0 ${wrap ? "" : `helm-diff-sticky-gutter sticky left-0 ${stickyZ} ${gutterBgClass}`}`}>
@@ -1457,9 +1714,17 @@ export function UnifiedDiffRows({
 
     return (
       <div
+        ref={unifiedWrapRef}
         {...contextAttr}
         onMouseLeave={blockByLineIdx ? clearBlockHover : undefined}
-        className={`${hlClassName} ${bgClass} font-mono text-code leading-[1.6]`}
+        onMouseDown={(event) => {
+          if (event.target instanceof HTMLTextAreaElement) return;
+          dragCleanupRef.current?.();
+          dragCleanupRef.current = startDragSelectionAutoScroll(event, {
+            selectionScope: unifiedWrapRef.current,
+          });
+        }}
+        className={`${hlClassName} ${bgClass} font-mono text-code leading-[var(--code-line-height)]`}
       >
         <div className="min-w-0">
           {revertibleBlocks.length > 0
@@ -1493,16 +1758,25 @@ export function UnifiedDiffRows({
           key={`rail-${block.key}`}
           className="diff-block-rail left-0"
           style={{
-            top: `calc(${block.lineStart} * var(--code-size) * 1.6)`,
-            height: `calc(${block.lineEnd - block.lineStart} * var(--code-size) * 1.6)`,
+            top: `calc(${block.lineStart} * var(--code-line-height))`,
+            height: `calc(${block.lineEnd - block.lineStart} * var(--code-line-height))`,
           }}
         >
           {renderBlockButton(block)}
         </div>
       ))}
       <div
+        ref={unifiedScrollRef}
         {...contextAttr}
-        className={`${hlClassName} overflow-x-auto ${bgClass} font-mono text-code leading-[1.6]`}
+        onMouseDown={(event) => {
+          if (event.target instanceof HTMLTextAreaElement) return;
+          dragCleanupRef.current?.();
+          dragCleanupRef.current = startDragSelectionAutoScroll(event, {
+            hScroller: unifiedScrollRef.current,
+            selectionScope: unifiedScrollRef.current,
+          });
+        }}
+        className={`${hlClassName} overflow-x-auto ${bgClass} font-mono text-code leading-[var(--code-line-height)]`}
       >
         <div className="w-max min-w-full">
           {unifiedSegments && inlineEdit
@@ -1524,7 +1798,7 @@ export function UnifiedDiffRows({
                             key={offsetIdx}
                             onMouseEnter={blockByLineIdx ? () => handleLineHover(lineIdx) : undefined}
                             {...lineBlockAttrs}
-                            className={`group/diff-line flex h-[calc(var(--code-size)*1.6)] items-start ${rowTint}`}
+                            className={`group/diff-line flex h-[var(--code-line-height)] items-start ${rowTint}`}
                           >
                             {renderGutterInner(line)}
                           </div>
@@ -1564,7 +1838,7 @@ export function UnifiedDiffRows({
                               );
                               inlineEdit.onActivateRun(run, offset);
                             }}
-                            className={`flex h-[calc(var(--code-size)*1.6)] min-w-full items-stretch ${rowTint}`}
+                            className={`flex h-[var(--code-line-height)] min-w-full items-stretch ${rowTint}`}
                           >
                             {htmlLine !== null ? (
                               <span
@@ -1597,6 +1871,7 @@ export function UnifiedDiffRows({
                           wrap={false}
                           paddingClass="pl-1 pr-4"
                           inlineEdit={inlineEdit}
+                          hScrollerRef={unifiedScrollRef}
                         />
                       )}
                     </div>

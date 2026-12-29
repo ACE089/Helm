@@ -1,3 +1,8 @@
+mod search;
+
+pub use search::{search_external_dependencies, ExternalDependencyEntry};
+pub(crate) use search::matches_camel_case;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};

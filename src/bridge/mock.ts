@@ -19,6 +19,7 @@ import type {
   BuiltinSkillId,
   SkillTargetHost,
   ExtensionsSnapshot,
+  ExternalDependencyEntry,
   ExternalDependencyQuery,
   FileChange,
   FileMeta,
@@ -56,6 +57,7 @@ import type {
   RepoFileChange,
   RepoSummary,
   ResolvedExternalDependency,
+  SearchWorkspaceTextOpts,
   SessionEvent,
   SessionEventPayload,
   SessionSummary,
@@ -77,6 +79,8 @@ import type {
   WorkspaceFileEntry,
   WorkspaceFileWriteResult,
   WorkspaceSymbolMatch,
+  WorkspaceTextMatch,
+  WorkspaceTextSearchResult,
   WorkspaceGitFileStatuses,
   WorkspaceGitSnapshot,
   WorkspaceTreeCapture,
@@ -949,6 +953,29 @@ const MOCK_EXTERNAL_DEPS: Record<string, WorkspaceFileContent> = {
     originLabel: "demo-lib-1.2.0-sources.jar",
     isDecompiled: false,
   },
+  "jar:/Users/demo/.m2/repository/com/example/domain/demo-domain/1.0-SNAPSHOT/demo-domain-1.0-SNAPSHOT.jar!com/example/domain/model/TaskPayloadDTO.class": {
+    path: "jar:/Users/demo/.m2/repository/com/example/domain/demo-domain/1.0-SNAPSHOT/demo-domain-1.0-SNAPSHOT.jar!com/example/domain/model/TaskPayloadDTO.class",
+    name: "TaskPayloadDTO.class",
+    size: 214,
+    isBinary: false,
+    isImage: false,
+    truncated: false,
+    content: [
+      "// Decompiled from demo-domain-1.0-SNAPSHOT.jar (com.example.domain.model.TaskPayloadDTO.class)",
+      "package com.example.domain.model;",
+      "",
+      "public class TaskPayloadDTO {",
+      "    private Long id;",
+      "    private String name;",
+      "}",
+    ].join("\n"),
+    mediaType: null,
+    imageData: null,
+    language: "java",
+    stamp: "virtual",
+    originLabel: "demo-domain-1.0-SNAPSHOT.jar",
+    isDecompiled: true,
+  },
   "external:/Users/demo/.cargo/registry/src/index.example/serde-1.0.229/src/de/mod.rs": {
     path: "external:/Users/demo/.cargo/registry/src/index.example/serde-1.0.229/src/de/mod.rs",
     name: "mod.rs",
@@ -1003,6 +1030,127 @@ const MOCK_EXTERNAL_DEPS: Record<string, WorkspaceFileContent> = {
     originLabel: "zustand@5.0.0",
   },
 };
+
+function mockSearchExternalDependencies(query: string): ExternalDependencyEntry[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const entries: ExternalDependencyEntry[] = [
+    {
+      name: "WidgetParam.java",
+      path: "jar:/Users/demo/.m2/repository/com/example/dep/demo-lib/1.2.0/demo-lib-1.2.0-sources.jar!com/example/dep/WidgetParam.java",
+      displayPath: "com/example/dep/WidgetParam.java",
+      origin: "com.example.dep:demo-lib:1.2.0",
+      ecosystem: "jvm",
+      isDecompiled: false,
+    },
+    {
+      name: "TaskPayloadDTO.class",
+      path: "jar:/Users/demo/.m2/repository/com/example/domain/demo-domain/1.0-SNAPSHOT/demo-domain-1.0-SNAPSHOT.jar!com/example/domain/model/TaskPayloadDTO.class",
+      displayPath: "com/example/domain/model/TaskPayloadDTO.class",
+      origin: "com.example.domain:demo-domain:1.0-SNAPSHOT",
+      ecosystem: "jvm",
+      isDecompiled: true,
+    },
+    {
+      name: "mod.rs",
+      path: "external:/Users/demo/.cargo/registry/src/index.example/serde-1.0.229/src/de/mod.rs",
+      displayPath: "serde/de/mod.rs",
+      origin: "serde 1.0.229",
+      ecosystem: "rust",
+      isDecompiled: false,
+    },
+    {
+      name: "sessions.py",
+      path: "external:/Users/demo/app/.venv/lib/python3.12/site-packages/requests/sessions.py",
+      displayPath: "requests/sessions.py",
+      origin: "site-packages · requests",
+      ecosystem: "python",
+      isDecompiled: false,
+    },
+    {
+      name: "index.d.ts",
+      path: "node_modules/zustand/esm/index.d.ts",
+      displayPath: "zustand/esm/index.d.ts",
+      origin: "zustand@5.0.0",
+      ecosystem: "node",
+      isDecompiled: false,
+    },
+  ];
+  const slashNeedle = needle.replaceAll(".", "/");
+  return entries.filter((entry) => {
+    const nameLower = entry.name.toLowerCase();
+    const pathLower = entry.displayPath.toLowerCase();
+    return nameLower.includes(needle) || pathLower.includes(needle) || pathLower.includes(slashNeedle);
+  });
+}
+
+function mockSearchWorkspaceText(
+  getContent: (path: string, fallback?: string) => string | undefined,
+  query: string,
+  opts?: SearchWorkspaceTextOpts,
+): WorkspaceTextSearchResult {
+  const trimmed = query.trim();
+  if (!trimmed) return { matches: [], truncated: false };
+  const caseSensitive = Boolean(opts?.caseSensitive);
+  const wholeWord = Boolean(opts?.wholeWord);
+  const showHidden = Boolean(opts?.showHidden);
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const isWordChar = (ch: string | undefined) => Boolean(ch && /[\p{L}\p{N}_]/u.test(ch));
+  const matches: WorkspaceTextMatch[] = [];
+  let truncated = false;
+
+  for (const file of MOCK_WORKSPACE_FILES) {
+    if (file.isBinary || file.isImage) continue;
+    const isHidden = file.path.split("/").some((seg) => seg.startsWith("."));
+    if (!showHidden && isHidden) continue;
+    const content = getContent(file.path, file.content);
+    if (!content) continue;
+    const name = file.path.split("/").pop() ?? file.path;
+    const lines = content.split("\n");
+    let perFile = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+      const rawLine = lines[i];
+      const hay = caseSensitive ? rawLine : rawLine.toLowerCase();
+      let from = 0;
+      let hitIdx = -1;
+      while (from <= hay.length - needle.length) {
+        const idx = hay.indexOf(needle, from);
+        if (idx < 0) break;
+        if (
+          !wholeWord ||
+          (!isWordChar(rawLine[idx - 1]) && !isWordChar(rawLine[idx + query.length]))
+        ) {
+          hitIdx = idx;
+          break;
+        }
+        from = idx + 1;
+      }
+      if (hitIdx < 0) continue;
+      if (perFile >= 20) {
+        truncated = true;
+        break;
+      }
+      const trimmedStart = rawLine.length - rawLine.trimStart().length;
+      const lineText = rawLine.trim();
+      const matchStart = Math.max(0, hitIdx - trimmedStart);
+      const matchEnd = Math.min(lineText.length, matchStart + query.length);
+      matches.push({
+        path: file.path,
+        name,
+        line: i + 1,
+        lineText,
+        matchStart,
+        matchEnd,
+      });
+      perFile += 1;
+      if (matches.length >= 200) {
+        truncated = true;
+        return { matches, truncated };
+      }
+    }
+  }
+  return { matches, truncated };
+}
 
 function mockResolveExternalDependency(
   query: ExternalDependencyQuery,
@@ -4407,6 +4555,13 @@ export function createMockBridge(scenario: string): Bridge {
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),
     listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
+    searchWorkspaceText: async (cwd, query, opts) =>
+      mockSearchWorkspaceText(
+        (path, fallback) => mockFileOverrides.get(mockFileKey(cwd, path))?.content ?? fallback,
+        query,
+        opts,
+      ),
+    searchExternalDependencies: async (_cwd, query) => mockSearchExternalDependencies(query),
     searchWorkspaceSymbol: async (cwd, symbol, mode, opts) => {
       if (opts?.callKind !== "constant" || !symbol) return [];
       const { referenceAt } = await import("../ui/file-navigation");

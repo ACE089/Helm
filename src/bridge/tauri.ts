@@ -14,6 +14,7 @@ import type {
   BuiltinSkillId,
   AcpGenerateCommitMessageParams,
   ExtensionsSnapshot,
+  ExternalDependencyEntry,
   ExternalDependencyQuery,
   SkillInstallation,
   SkillTargetHost,
@@ -85,6 +86,7 @@ import type {
   WorkspaceGitFileStatuses,
   WorkspaceGitSnapshot,
   WorkspaceSymbolMatch,
+  WorkspaceTextSearchResult,
   WorkspaceTreeCapture,
 } from "./types";
 
@@ -340,6 +342,16 @@ export function createTauriBridge(): Bridge {
       invoke<WorkspaceFileEntry[]>("list_workspace_dir", { cwd, relDir, showHidden }),
     searchWorkspaceFiles: (cwd, query, showHidden, exactType) =>
       invoke<WorkspaceFileEntry[]>("search_workspace_files", { cwd, query, showHidden, exactType }),
+    searchWorkspaceText: (cwd, query, opts) =>
+      invoke<WorkspaceTextSearchResult>("search_workspace_text", {
+        cwd,
+        query,
+        caseSensitive: opts?.caseSensitive ?? false,
+        wholeWord: opts?.wholeWord ?? false,
+        showHidden: opts?.showHidden ?? false,
+      }),
+    searchExternalDependencies: (cwd, query) =>
+      invoke<ExternalDependencyEntry[]>("search_external_dependencies", { cwd, query }),
     searchWorkspaceSymbol: (cwd, symbol, mode, opts) =>
       invoke<WorkspaceSymbolMatch[]>("search_workspace_symbol", {
         cwd,

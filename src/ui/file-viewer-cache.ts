@@ -48,22 +48,36 @@ export function estimateEntryBytes(
   return bytes;
 }
 
+function isWideDisplayCodePoint(code: number): boolean {
+  return (
+    code >= 0x1100 &&
+    (code <= 0x115f ||
+      code === 0x2329 ||
+      code === 0x232a ||
+      (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
+      (code >= 0xfe30 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6))
+  );
+}
+
 export function computeMaxLineChars(lines: readonly string[]): number {
   let max = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (line.length === 0 || line.length * 4 <= max) continue;
-    let tabIdx = line.indexOf("\t");
-    if (tabIdx === -1) {
-      if (line.length > max) max = line.length;
-      continue;
+    let width = line.length;
+    for (let j = 0; j < line.length; j += 1) {
+      const code = line.charCodeAt(j);
+      if (code === 9) {
+        width += 3;
+      } else if (code >= 0x1100 && isWideDisplayCodePoint(code)) {
+        width += 1;
+      }
     }
-    let tabs = 0;
-    while (tabIdx !== -1) {
-      tabs += 1;
-      tabIdx = line.indexOf("\t", tabIdx + 1);
-    }
-    const width = line.length + tabs * 3;
     if (width > max) max = width;
   }
   return max;

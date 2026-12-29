@@ -21,6 +21,11 @@ import { createPortal } from "react-dom";
 import type { FileGutterDiffModel, FileGutterMarker } from "../git/hunk-revert";
 import type { BlameLineEntry } from "./file-blame";
 import { caretOffsetAt, plainOffsetInElement, textRangeInElement } from "./file-navigation";
+import {
+  findLineElementAtY,
+  startDragSelectionAutoScroll,
+  type DragSelectionEdgeLimits,
+} from "./drag-selection-scroll";
 import { fileViewStateStore } from "./file-viewer-cache";
 import {
   buildLineStarts,
@@ -464,6 +469,7 @@ export const CodeEditorSurface = memo(
     const pendingSelectionRef = useRef<{ start: number; end: number; scroll?: boolean } | null>(null);
     const pendingRevealRef = useRef<number | null>(null);
     const selectionSyncRafRef = useRef<number | null>(null);
+    const dragScrollCleanupRef = useRef<(() => void) | null>(null);
     const renameInputRef = useRef<HTMLInputElement>(null);
     const renamePopoverRef = useRef<HTMLDivElement>(null);
 
@@ -998,6 +1004,7 @@ export const CodeEditorSurface = memo(
           cancelAnimationFrame(selectionSyncRafRef.current);
           selectionSyncRafRef.current = null;
         }
+        dragScrollCleanupRef.current?.();
       };
     }, []);
 
@@ -1476,14 +1483,95 @@ export const CodeEditorSurface = memo(
         : undefined;
     }, [editable, maxLineChars, virtualRange.virtualized, wrapLines]);
 
+    const resolveEditorOffsetAtPoint = useCallback(
+      (clientX: number, clientY: number, limits: DragSelectionEdgeLimits): number | null => {
+        const container = codeContainerRef.current;
+        const pre = codeSelectionRef.current;
+        const stage = stageRef.current;
+        if (!container || !pre || !stage) return null;
+
+        if (limits.atTopLimit && limits.atLeftLimit) return 0;
+        if (limits.atBottomLimit && limits.atRightLimit) return rawText.length;
+
+        const caret = caretOffsetAt(clientX, clientY);
+        if (caret && !limits.atLeftLimit && !limits.atRightLimit) {
+          const lineEl = (
+            caret.node instanceof Element ? caret.node : caret.node.parentElement
+          )?.closest<HTMLElement>("[data-code-line]");
+          if (lineEl && pre.contains(lineEl)) {
+            const lineNo = Number(lineEl.dataset.codeLine);
+            const col = plainOffsetInElement(lineEl, caret.node, caret.offset);
+            if (lineNo > 0 && col !== null) {
+              return lineColToOffset(lineStarts, rawText.length, lineNo, col);
+            }
+          }
+        }
+
+        // Resolve target line via mounted DOM lines first, then virtualized stage geometry.
+        const lineEl = findLineElementAtY(pre, "[data-code-line]", clientY);
+        let lineNo = lineEl ? Number(lineEl.dataset.codeLine) : 0;
+        if (!(lineNo > 0) && !wrapLines && rowHeight > 0) {
+          const stageTop = stage.getBoundingClientRect().top;
+          lineNo = Math.max(
+            1,
+            Math.min(codeLines.length, Math.floor((clientY - stageTop) / rowHeight) + 1),
+          );
+        }
+        if (!(lineNo > 0) || lineNo > codeLines.length) return null;
+        const lineText = codeLines[lineNo - 1] ?? "";
+        if (limits.atLeftLimit) {
+          return lineColToOffset(lineStarts, rawText.length, lineNo, 0);
+        }
+        if (limits.atRightLimit) {
+          return lineColToOffset(lineStarts, rawText.length, lineNo, lineText.length);
+        }
+        const refLeft = lineEl ? lineEl.getBoundingClientRect().left : stage.getBoundingClientRect().left + 12;
+        const col = clientX <= refLeft + 4 ? 0 : lineText.length;
+        return lineColToOffset(lineStarts, rawText.length, lineNo, col);
+      },
+      [codeContainerRef, codeLines, codeSelectionRef, lineStarts, rawText.length, rowHeight, wrapLines],
+    );
+
+    const handleTextareaMouseDown = useCallback(
+      (event: ReactMouseEvent<HTMLTextAreaElement>) => {
+        scheduleTextareaSelectionSync();
+        const ta = event.currentTarget;
+        const container = codeContainerRef.current;
+        dragScrollCleanupRef.current?.();
+        dragScrollCleanupRef.current = startDragSelectionAutoScroll(event, {
+          hScroller: wrapLines ? null : container,
+          vScroller: container,
+          selectionScope: container,
+          textareaAdapter: {
+            textarea: ta,
+            resolveOffsetAtPoint: resolveEditorOffsetAtPoint,
+            onSelectionSync: syncTextareaSelection,
+          },
+        });
+      },
+      [
+        codeContainerRef,
+        resolveEditorOffsetAtPoint,
+        scheduleTextareaSelectionSync,
+        syncTextareaSelection,
+        wrapLines,
+      ],
+    );
+
     const handleContainerMouseDown = useCallback(
       (event: ReactMouseEvent) => {
         onSelectAllClear?.();
         onCodeMouseDown(event);
         if (!editable && event.button === 0 && !(IS_MAC ? event.metaKey : event.ctrlKey)) {
+          const container = codeContainerRef.current;
+          dragScrollCleanupRef.current?.();
+          dragScrollCleanupRef.current = startDragSelectionAutoScroll(event, {
+            hScroller: wrapLines ? null : container,
+            vScroller: container,
+            selectionScope: container,
+          });
           // Immediately reflect the new click point on mousedown so old highlights vanish without waiting for mouseup.
           const caret = caretOffsetAt(event.clientX, event.clientY);
-          const container = codeContainerRef.current;
           const lineEl = caret
             ? (caret.node instanceof Element ? caret.node : caret.node.parentElement)?.closest<HTMLElement>(
                 "[data-code-line]",
@@ -1501,7 +1589,7 @@ export const CodeEditorSurface = memo(
           setCaretState(null);
         }
       },
-      [codeContainerRef, editable, lineStarts, onCodeMouseDown, onSelectAllClear, rawText.length],
+      [codeContainerRef, editable, lineStarts, onCodeMouseDown, onSelectAllClear, rawText.length, wrapLines],
     );
 
     const handleContainerMouseUp = useCallback(
@@ -1721,9 +1809,14 @@ export const CodeEditorSurface = memo(
                       onCut={handleTextareaCut}
                       onSelect={syncTextareaSelection}
                       onKeyUp={handleTextareaKeyUp}
-                      onMouseDown={scheduleTextareaSelectionSync}
+                      onMouseDown={handleTextareaMouseDown}
                       onMouseUp={syncTextareaSelection}
                       onFocus={syncTextareaSelection}
+                      onScroll={(e) => {
+                        const ta = e.currentTarget;
+                        if (ta.scrollTop !== 0) ta.scrollTop = 0;
+                        if (ta.scrollLeft !== 0) ta.scrollLeft = 0;
+                      }}
                       onCompositionStart={imeGuard.onCompositionStart}
                       onCompositionEnd={imeGuard.onCompositionEnd}
                       spellCheck={false}

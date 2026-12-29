@@ -870,6 +870,7 @@ export interface AppState {
   setSidebarHarnessFilter: (filter: "all" | HarnessId) => void;
   setReviewDiffMode: (mode: "unified" | "split") => void;
   setReviewDiffWrap: (wrap: boolean) => void;
+  setReviewDiffSplitRatio: (ratio: number) => void;
   insertTextIntoMainDraft: (text: string, tabId?: string) => void;
   insertQuoteIntoDraft: (text: string, tabId?: string) => void;
   generateCommitMessage: (params: GenerateCommitMessageParams) => Promise<string>;
@@ -9839,6 +9840,12 @@ export const useApp = create<AppState>((set, get) => {
 
     setReviewDiffWrap: (wrap) => {
       updateWorkspace((w) => ({ ...w, reviewDiffWrap: wrap }));
+    },
+
+    setReviewDiffSplitRatio: (ratio) => {
+      if (!Number.isFinite(ratio)) return;
+      const clamped = Math.round(Math.max(0.12, Math.min(0.88, ratio)) * 1000) / 1000;
+      updateWorkspace((w) => ({ ...w, reviewDiffSplitRatio: clamped }));
     },
 
     insertTextIntoMainDraft: (text, tabId) => {

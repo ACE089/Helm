@@ -323,6 +323,7 @@ export interface WorkspaceMeta {
   reviewListWidth: number;
   reviewDiffMode: "unified" | "split";
   reviewDiffWrap: boolean;
+  reviewDiffSplitRatio: number;
   worktreeSpaces: WorktreeSpace[];
   worktreeDefaults: Record<string, WorktreeDefaults>;
 }
@@ -348,6 +349,7 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   reviewListWidth: 300,
   reviewDiffMode: "unified",
   reviewDiffWrap: true,
+  reviewDiffSplitRatio: 0.5,
   worktreeSpaces: [],
   worktreeDefaults: {},
 };
@@ -561,6 +563,10 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
         typeof parsed.reviewDiffWrap === "boolean"
           ? parsed.reviewDiffWrap
           : DEFAULT_WORKSPACE_META.reviewDiffWrap,
+      reviewDiffSplitRatio:
+        typeof parsed.reviewDiffSplitRatio === "number" && Number.isFinite(parsed.reviewDiffSplitRatio)
+          ? Math.max(0.12, Math.min(0.88, parsed.reviewDiffSplitRatio))
+          : DEFAULT_WORKSPACE_META.reviewDiffSplitRatio,
       worktreeSpaces: sanitizeWorktreeSpaces(parsed.worktreeSpaces),
       worktreeDefaults: sanitizeWorktreeDefaults(parsed.worktreeDefaults),
     };

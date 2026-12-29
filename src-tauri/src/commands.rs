@@ -1987,6 +1987,41 @@ pub async fn search_workspace_files(
 }
 
 #[tauri::command]
+pub async fn search_workspace_text(
+    cwd: String,
+    query: String,
+    case_sensitive: Option<bool>,
+    whole_word: Option<bool>,
+    show_hidden: Option<bool>,
+) -> Result<project_files::WorkspaceTextSearchResult, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::search_workspace_text(
+            Path::new(&cwd),
+            &query,
+            case_sensitive.unwrap_or(false),
+            whole_word.unwrap_or(false),
+            show_hidden.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn search_external_dependencies(
+    cwd: String,
+    query: String,
+) -> Result<Vec<crate::external_deps::ExternalDependencyEntry>, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        crate::external_deps::search_external_dependencies(Path::new(&cwd), &query)
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn search_workspace_symbol(
     cwd: String,
     symbol: String,

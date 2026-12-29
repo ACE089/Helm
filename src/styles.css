@@ -760,7 +760,7 @@
     align-items: center;
     justify-content: center;
     width: 20px;
-    height: min(20px, calc(var(--code-size) * 1.6));
+    height: min(20px, var(--code-line-height));
     margin: 0 0 0 2px;
     border: 0;
     border-radius: 5px;
@@ -798,7 +798,7 @@
     align-items: center;
     justify-content: center;
     width: 20px;
-    height: min(20px, calc(var(--code-size) * 1.6));
+    height: min(20px, var(--code-line-height));
     margin: 0 auto;
     border: 0;
     border-radius: 5px;
@@ -1527,6 +1527,63 @@
     background-color: var(--code-word-match-active-bg);
   }
 
+  .diff-viewer {
+    tab-size: 4;
+    letter-spacing: 0;
+    font-variant-ligatures: var(--code-ligatures, normal);
+    font-feature-settings: var(--code-font-features, normal);
+  }
+
+  .diff-viewer ::selection,
+  .diff-viewer::selection {
+    background: var(--code-selection);
+    color: inherit;
+  }
+
+  .helm-diff-sticky-gutter {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .diff-split-grid {
+    display: grid;
+    grid-template-columns: minmax(0, var(--diff-split-left, 50%)) minmax(0, 1fr);
+  }
+
+  .diff-split-resizer {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--diff-split-left, 50%);
+    z-index: 5;
+    width: 10px;
+    transform: translateX(-50%);
+    cursor: col-resize;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+
+  .diff-split-resizer::after {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 50%;
+    width: 2px;
+    transform: translateX(-50%);
+    background: transparent;
+    transition: background-color 120ms ease;
+  }
+
+  .diff-split-resizer:hover::after,
+  .diff-split-resizer:focus-visible::after,
+  [data-split-resizing="true"] .diff-split-resizer::after {
+    background: color-mix(in srgb, var(--blue) 68%, transparent);
+  }
+
+  .diff-split-resizer:focus-visible {
+    outline: none;
+  }
+
   .code-viewer {
     overscroll-behavior: contain;
     overflow-anchor: none;
@@ -1561,6 +1618,7 @@
   .code-viewer-pre {
     line-height: var(--code-line-height);
     tab-size: 4;
+    letter-spacing: 0;
   }
 
   .code-editor-textarea {
@@ -1571,7 +1629,9 @@
     font-feature-settings: var(--code-font-features, normal);
   }
 
-  .code-editor-textarea::selection {
+  .code-editor-textarea::selection,
+  .code-viewer .code-editor-textarea::selection,
+  .diff-viewer .code-editor-textarea::selection {
     background: var(--code-selection);
     color: transparent;
   }

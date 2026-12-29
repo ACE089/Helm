@@ -567,6 +567,35 @@ export interface SearchWorkspaceSymbolOpts {
   callKind?: SymbolCallKind;
 }
 
+export interface WorkspaceTextMatch {
+  path: string;
+  name: string;
+  line: number;
+  lineText: string;
+  matchStart: number;
+  matchEnd: number;
+}
+
+export interface WorkspaceTextSearchResult {
+  matches: WorkspaceTextMatch[];
+  truncated: boolean;
+}
+
+export interface SearchWorkspaceTextOpts {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  showHidden?: boolean;
+}
+
+export interface ExternalDependencyEntry {
+  name: string;
+  path: string;
+  displayPath: string;
+  origin: string;
+  ecosystem: ExternalDependencyEcosystem;
+  isDecompiled: boolean;
+}
+
 export interface WorkspaceFileWriteResult {
   path: string;
   size: number;
@@ -1253,6 +1282,15 @@ export interface Bridge {
   copyImageToClipboard?(input: { path?: string; data?: string; mediaType?: string }): Promise<void>;
   listWorkspaceDir(cwd: string, relDir: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
   searchWorkspaceFiles(cwd: string, query: string, showHidden: boolean, exactType?: boolean): Promise<WorkspaceFileEntry[]>;
+  searchWorkspaceText?(
+    cwd: string,
+    query: string,
+    opts?: SearchWorkspaceTextOpts,
+  ): Promise<WorkspaceTextSearchResult>;
+  searchExternalDependencies?(
+    cwd: string,
+    query: string,
+  ): Promise<ExternalDependencyEntry[]>;
   searchWorkspaceSymbol?(
     cwd: string,
     symbol: string,

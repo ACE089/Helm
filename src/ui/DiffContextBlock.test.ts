@@ -143,7 +143,7 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
     expect(splitHtml).not.toContain("diff-separator");
     expect(splitHtml).toContain("diff-context-collapse-rail");
     expect(splitHtml).toContain('aria-label="收起 1 行未改动代码"');
-    expect(splitHtml).toContain("grid-cols-2");
+    expect(splitHtml).toContain("diff-split-grid");
     expect(splitHtml).toContain("whitespace-pre-wrap");
     expect(splitHtml).toContain("unchanged");
   });
@@ -388,7 +388,7 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
       expect(splitHtml).toContain('data-change-kind="add"');
       if (wrap) {
         expect(splitHtml).toContain("diff-block-rail inset-y-0 left-0");
-        expect(splitHtml).toContain("diff-block-rail inset-y-0 left-1/2");
+        expect(splitHtml).toContain('style="left:var(--diff-split-left, 50%)"');
       }
     }
 

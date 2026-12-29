@@ -256,5 +256,21 @@
   "跳转": ["Go","移動","이동"],
   "过滤文件、类型或代码片段…": ["Filter by file, type, or snippet…","ファイル・型・コードで絞り込み…","파일, 타입 또는 코드로 필터링…"],
   "过滤符号匹配结果": ["Filter symbol matches","シンボル一致結果を絞り込み","심볼 일치 결과 필터링"],
-  "无匹配结果": ["No matching items","一致する項目がありません","일치하는 항목이 없습니다"]
+  "无匹配结果": ["No matching items","一致する項目がありません","일치하는 항목이 없습니다"],
+  "外部依赖": ["External libraries","外部ライブラリ","외부 라이브러리"],
+  "所有位置": ["All places","すべての場所","모든 위치"],
+  "仅项目": ["Project only","プロジェクトのみ","프로젝트만"],
+  "切换搜索范围（当前：含外部依赖）": ["Toggle search scope (currently: project and external libraries)","検索範囲を切替（現在：外部ライブラリを含む）","검색 범위 전환(현재: 외부 라이브러리 포함)"],
+  "切换搜索范围（当前：仅项目文件）": ["Toggle search scope (currently: project files only)","検索範囲を切替（現在：プロジェクトのみ）","검색 범위 전환(현재: 프로젝트 파일만)"],
+  "按文件名、路径或外部类名搜索": ["Search by file name, path, or external class","ファイル名・パス・外部クラス名で検索","파일 이름, 경로 또는 외부 클래스 이름으로 검색"],
+  "在工作区文件中搜索文本": ["Search text in workspace files","ワークスペース内のテキストを検索","작업 공간 파일에서 텍스트 검색"],
+  "输入文件名、路径或外部类名": ["Enter a file name, path, or external class","ファイル名・パス・外部クラス名を入力","파일 이름, 경로 또는 외부 클래스 이름 입력"],
+  "输入要搜索的文本": ["Enter text to search","検索するテキストを入力","검색할 텍스트 입력"],
+  "没有匹配的文本": ["No matching text","一致するテキストがありません","일치하는 텍스트가 없습니다"],
+  "正在搜索外部依赖…": ["Searching external libraries…","外部ライブラリを検索中…","외부 라이브러리 검색 중…"],
+  "索引外部依赖…": ["Indexing libraries…","ライブラリを解析中…","라이브러리 인덱싱 중…"],
+  "显示前 {count} 条": ["Showing first {count}","先頭 {count} 件を表示","상위 {count}개 표시"],
+  "{count} 条结果": ["{count} results","{count} 件の結果","결과 {count}개"],
+  "搜索模式": ["Search mode","検索モード","검색 모드"],
+  "搜索文本": ["Search text","テキストを検索","텍스트 검색"]
 }

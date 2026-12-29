@@ -15,6 +15,7 @@
   "Diff 内容超过截断上限，仅展示前段内容。": ["Diff exceeds the truncation limit; showing only the beginning.","Diff が上限を超えたため、先頭部分のみ表示しています。","Diff가 잘림 한도를 초과하여 앞부분만 표시합니다."],
   "Diff 内容超过预览上限，已截断": ["Diff exceeds the preview limit and was truncated","Diff がプレビュー上限を超えたため省略されました","Diff가 미리보기 한도를 초과하여 잘렸습니다"],
   "Diff 视图模式": ["Diff view mode","Diff 表示モード","Diff 보기 모드"],
+  "调整左右对比宽度": ["Resize split diff panes","左右比較の幅を調整","분할 비교 너비 조정"],
   "Edit、Write、MultiEdit 修改过的文件会汇总显示在这里": ["Files modified by Edit, Write, and MultiEdit are summarized here.","Edit、Write、MultiEdit で変更されたファイルがここにまとまります。","Edit, Write, MultiEdit로 수정한 파일이 여기에 요약됩니다."],
   "HEAD 处于分离状态，无法推送": ["HEAD is detached and cannot be pushed","HEAD が分離状態のためプッシュできません","HEAD가 분리된 상태여서 푸시할 수 없습니다"],
   "{branchTitle} · 合并进行中，暂不能切换分支": ["{branchTitle} · Merge in progress; cannot switch branches","{branchTitle} · マージ中のためブランチを切り替えられません","{branchTitle} · 병합 진행 중이라 브랜치를 전환할 수 없습니다"],

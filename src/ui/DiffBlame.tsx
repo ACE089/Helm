@@ -25,7 +25,7 @@ export function DiffBlameCell({ side, line }: { side: "old" | "new"; line: numbe
   return <button type="button" disabled={!entry} data-diff-blame-side={side} data-diff-blame-line={line ?? undefined}
     onClick={event => { if (entry) columns.open(entry, event.currentTarget); }}
     style={{ background: entry ? blameCellBackground(entry.heatLevel, false) : undefined }}
-    className="inline-flex w-[168px] shrink-0 select-none items-start gap-2 overflow-hidden px-2 text-left text-code-sm leading-[1.6] text-muted hover:text-ink disabled:opacity-100"
+    className="inline-flex h-[var(--code-line-height)] w-[168px] shrink-0 select-none items-start gap-2 overflow-hidden px-2 text-left text-code-sm leading-[var(--code-line-height)] text-muted hover:text-ink disabled:opacity-100"
     title={entry?.committed ? `${entry.range.hash.slice(0, 8)} · ${entry.authorLabel} · ${entry.range.summary}` : undefined}>
     {entry ? entry.committed ? <><span className="shrink-0">{entry.dateLabel}</span><span className="truncate">{entry.authorLabel}</span></> : msg("未提交") : columns.loading && line !== null ? "…" : ""}
   </button>;
@@ -118,8 +118,17 @@ export function DiffBlameProvider({ cwd, repoRelPath, filePath, oldPath, diff, s
     const side = cell?.dataset.diffBlameSide ?? (row?.dataset.diffNewLine ? "new" : "old");
     const line = Number(cell?.dataset.diffBlameLine ?? (side === "new" ? row?.dataset.diffNewLine : row?.dataset.diffOldLine));
     const entry = columns?.[side === "old" ? "old" : "new"][line - 1] ?? null;
-    const selection = window.getSelection();
-    const selected = selection?.anchorNode && root.current?.contains(selection.anchorNode) ? selection.toString() : "";
+    const activeEl = document.activeElement;
+    let selected = "";
+    if (activeEl instanceof HTMLTextAreaElement && root.current?.contains(activeEl)) {
+      const start = Math.min(activeEl.selectionStart, activeEl.selectionEnd);
+      const end = Math.max(activeEl.selectionStart, activeEl.selectionEnd);
+      selected = end > start ? activeEl.value.slice(start, end) : "";
+    }
+    if (!selected) {
+      const selection = window.getSelection();
+      selected = selection?.anchorNode && root.current?.contains(selection.anchorNode) ? selection.toString() : "";
+    }
     setDetail(null);
     setMenu({ ...position(event.clientX, event.clientY, 208, 240), selection: selected, entry });
   };

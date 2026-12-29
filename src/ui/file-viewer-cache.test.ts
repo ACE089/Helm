@@ -29,11 +29,12 @@ function makeTextFile(path: string, text: string, stamp = "s1"): WorkspaceFileCo
 }
 
 describe("file-viewer-cache", () => {
-  it("computes max line display chars expanding tabs to 4 spaces", () => {
+  it("computes max line display chars expanding tabs to 4 spaces and CJK to 2 columns", () => {
     expect(computeMaxLineChars([])).toBe(0);
     expect(computeMaxLineChars(["", "abc", "12345"])).toBe(5);
     expect(computeMaxLineChars(["\t\tabc", "1234567890"])).toBe(11);
     expect(computeMaxLineChars(["a\tb"])).toBe(6);
+    expect(computeMaxLineChars(["-- 注释文本", "short"])).toBe(11);
   });
 
   it("estimates entry byte footprint from content, imageData, and highlighted lines", () => {

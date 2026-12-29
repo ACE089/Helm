@@ -1,11 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
-import type { WorkspaceFileEntry } from "../bridge/types";
+import type {
+  ExternalDependencyEntry,
+  WorkspaceFileEntry,
+  WorkspaceTextMatch,
+} from "../bridge/types";
 import { useImeGuard } from "./ime";
-import { IconSearch } from "./Icons";
+import { IconSearch, IconX } from "./Icons";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { msg } from "../locale";
+
+export type FilePickerMode = "files" | "text";
 
 export type PickerProps = {
   cwd: string;
@@ -15,103 +21,350 @@ export type PickerProps = {
   onClose: () => void;
 };
 
-const SEARCH_DEBOUNCE_MS = 160;
+export interface ParsedQuickOpenQuery {
+  query: string;
+  line?: number;
+  endLine?: number;
+}
+
+export type QuickOpenItem =
+  | { kind: "workspace"; entry: WorkspaceFileEntry }
+  | { kind: "external"; entry: ExternalDependencyEntry }
+  | { kind: "text"; match: WorkspaceTextMatch };
+
+const FILE_SEARCH_DEBOUNCE_MS = 140;
+const TEXT_SEARCH_DEBOUNCE_MS = 180;
+
+export function parseQuickOpenQuery(raw: string): ParsedQuickOpenQuery {
+  const trimmed = raw.trim();
+  if (!trimmed) return { query: "" };
+  const lineSuffix = trimmed.match(/^(.*?):(\d+)(?:(?::\d+)|(?:-(\d+)))?$/);
+  if (lineSuffix && lineSuffix[1].trim().length > 0) {
+    const line = Number.parseInt(lineSuffix[2], 10);
+    const endLine = lineSuffix[3] ? Number.parseInt(lineSuffix[3], 10) : undefined;
+    if (Number.isFinite(line) && line > 0) {
+      return {
+        query: lineSuffix[1].trim(),
+        line,
+        endLine: endLine && endLine >= line ? endLine : undefined,
+      };
+    }
+  }
+  return { query: trimmed };
+}
+
+export function shouldIncludeHiddenForQuery(query: string): boolean {
+  return query.startsWith(".") || query.includes("/.");
+}
+
+export function formatExternalEntryLocation(entry: ExternalDependencyEntry): string {
+  const lastSlash = entry.displayPath.lastIndexOf("/");
+  if (lastSlash <= 0) return "";
+  const parent = entry.displayPath.slice(0, lastSlash);
+  return entry.ecosystem === "jvm" ? parent.replaceAll("/", ".") : parent;
+}
+
+export function formatExternalEntryFooter(entry: ExternalDependencyEntry): string {
+  return `${entry.origin} · ${entry.displayPath}`;
+}
 
 export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerProps) {
+  const [mode, setMode] = useState<FilePickerMode>("files");
+  const [includeExternal, setIncludeExternal] = useState(true);
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<WorkspaceFileEntry[]>([]);
-  const [loading, setLoading] = useState(false);
+
+  const [workspaceResults, setWorkspaceResults] = useState<WorkspaceFileEntry[]>([]);
+  const [externalResults, setExternalResults] = useState<ExternalDependencyEntry[]>([]);
+  const [textResults, setTextResults] = useState<WorkspaceTextMatch[]>([]);
+  const [textTruncated, setTextTruncated] = useState(false);
+
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [externalLoading, setExternalLoading] = useState(false);
+  const [textLoading, setTextLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState(0);
+
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const searchSeqRef = useRef(0);
+  const workspaceSeqRef = useRef(0);
+  const externalSeqRef = useRef(0);
+  const textSeqRef = useRef(0);
   const imeGuard = useImeGuard();
   const [composing, setComposing] = useState(false);
 
   const trimmed = query.trim();
-  const items = choices ?? results;
+  const parsedFileQuery = useMemo(() => parseQuickOpenQuery(query), [query]);
+  const fileSearchTerm = parsedFileQuery.query;
+
+  const items: QuickOpenItem[] = useMemo(() => {
+    if (choices) {
+      return choices.map((entry) => ({ kind: "workspace", entry }));
+    }
+    if (mode === "text") {
+      return textResults.map((match) => ({ kind: "text", match }));
+    }
+    const merged: QuickOpenItem[] = workspaceResults.map((entry) => ({ kind: "workspace", entry }));
+    if (includeExternal) {
+      for (const entry of externalResults) {
+        merged.push({ kind: "external", entry });
+      }
+    }
+    return merged;
+  }, [choices, externalResults, includeExternal, mode, textResults, workspaceResults]);
+
+  const clampedSelected = items.length === 0 ? 0 : Math.min(selected, items.length - 1);
+  const activeItem = items[clampedSelected];
 
   useEffect(() => {
     (inputRef.current ?? listRef.current)?.focus();
   }, []);
 
+  // Workspace file search
   useEffect(() => {
-    if (choices) return;
-    const seq = ++searchSeqRef.current;
-    setResults([]);
+    if (choices || mode !== "files") return;
+    const seq = ++workspaceSeqRef.current;
+    setWorkspaceResults([]);
     setSelected(0);
     setError(null);
-    if (!trimmed) {
-      setLoading(false);
+    if (!fileSearchTerm) {
+      setWorkspaceLoading(false);
       return;
     }
     if (composing) return;
-    setLoading(true);
+
+    const searchFiles = bridge?.searchWorkspaceFiles;
+    if (typeof searchFiles !== "function") {
+      setWorkspaceLoading(false);
+      return;
+    }
+
+    setWorkspaceLoading(true);
     const timer = setTimeout(() => {
-      bridge
-        .searchWorkspaceFiles(cwd, trimmed, false)
+      searchFiles(cwd, fileSearchTerm, shouldIncludeHiddenForQuery(fileSearchTerm))
         .then((entries) => {
-          if (searchSeqRef.current !== seq) return;
-          setResults(entries.filter((entry) => !entry.isDir));
-          setLoading(false);
+          if (workspaceSeqRef.current !== seq) return;
+          setWorkspaceResults(entries.filter((entry) => !entry.isDir));
+          setWorkspaceLoading(false);
         })
         .catch((err: unknown) => {
-          if (searchSeqRef.current !== seq) return;
+          if (workspaceSeqRef.current !== seq) return;
           setError(err instanceof Error ? err.message : String(err));
-          setLoading(false);
+          setWorkspaceLoading(false);
         });
-    }, SEARCH_DEBOUNCE_MS);
+    }, FILE_SEARCH_DEBOUNCE_MS);
+
     return () => {
       clearTimeout(timer);
     };
-  }, [choices, composing, cwd, trimmed]);
+  }, [choices, composing, cwd, fileSearchTerm, mode]);
+
+  // External dependency search (independent so toggling scope never flashes workspace results)
+  useEffect(() => {
+    if (choices || mode !== "files") return;
+    const seq = ++externalSeqRef.current;
+    const searchExternal = bridge?.searchExternalDependencies;
+    if (!includeExternal || !fileSearchTerm || typeof searchExternal !== "function") {
+      setExternalResults([]);
+      setExternalLoading(false);
+      return;
+    }
+    if (composing) return;
+
+    setExternalResults([]);
+    setExternalLoading(true);
+    const timer = setTimeout(() => {
+      searchExternal(cwd, fileSearchTerm)
+        .then((entries) => {
+          if (externalSeqRef.current !== seq) return;
+          setExternalResults(entries);
+          setExternalLoading(false);
+        })
+        .catch(() => {
+          if (externalSeqRef.current !== seq) return;
+          setExternalResults([]);
+          setExternalLoading(false);
+        });
+    }, FILE_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [choices, composing, cwd, fileSearchTerm, includeExternal, mode]);
+
+  // Workspace text search
+  useEffect(() => {
+    if (choices || mode !== "text") return;
+    const seq = ++textSeqRef.current;
+    setTextResults([]);
+    setTextTruncated(false);
+    setSelected(0);
+    setError(null);
+    if (!trimmed) {
+      setTextLoading(false);
+      return;
+    }
+    if (composing) return;
+
+    const searchFn = bridge?.searchWorkspaceText;
+    if (typeof searchFn !== "function") {
+      setTextLoading(false);
+      return;
+    }
+
+    setTextLoading(true);
+    const timer = setTimeout(() => {
+      searchFn(cwd, query, { caseSensitive, wholeWord, showHidden: false })
+        .then((res) => {
+          if (textSeqRef.current !== seq) return;
+          setTextResults(res.matches);
+          setTextTruncated(res.truncated);
+          setTextLoading(false);
+        })
+        .catch((err: unknown) => {
+          if (textSeqRef.current !== seq) return;
+          setError(err instanceof Error ? err.message : String(err));
+          setTextLoading(false);
+        });
+    }, TEXT_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [caseSensitive, choices, composing, cwd, mode, query, trimmed, wholeWord]);
 
   useEffect(() => {
-    listRef.current?.querySelector<HTMLElement>(`[data-index="${selected}"]`)?.scrollIntoView({ block: "nearest" });
-  }, [selected, items]);
+    listRef.current
+      ?.querySelector<HTMLElement>(`[data-index="${clampedSelected}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [clampedSelected, items]);
 
-  const open = (entry: WorkspaceFileEntry | undefined) => {
-    if (!entry) return;
+  const openItem = (item: QuickOpenItem | undefined) => {
+    if (!item) return;
     onClose();
-    if (onChoose) onChoose(entry);
-    else void useApp.getState().openFileInWorkbench(entry.path, { tabId, knownRelative: true, newTab: true });
+    if (choices && onChoose && item.kind === "workspace") {
+      onChoose(item.entry);
+      return;
+    }
+    if (item.kind === "workspace") {
+      void useApp.getState().openFileInWorkbench(item.entry.path, {
+        tabId,
+        knownRelative: true,
+        newTab: true,
+        line: parsedFileQuery.line,
+        endLine: parsedFileQuery.endLine,
+      });
+    } else if (item.kind === "external") {
+      void useApp.getState().openFileInWorkbench(item.entry.path, {
+        tabId,
+        knownRelative: true,
+        newTab: true,
+        line: parsedFileQuery.line,
+        endLine: parsedFileQuery.endLine,
+      });
+    } else {
+      void useApp.getState().openFileInWorkbench(item.match.path, {
+        tabId,
+        knownRelative: true,
+        newTab: true,
+        line: item.match.line,
+      });
+    }
+  };
+
+  const switchMode = (nextMode: FilePickerMode) => {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    setSelected(0);
+    setError(null);
+    inputRef.current?.focus();
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (imeGuard.isImeEvent(event)) return;
-    if (["Escape", "ArrowDown", "ArrowUp", "Enter"].includes(event.key)) event.stopPropagation();
+    if (["Escape", "ArrowDown", "ArrowUp", "PageDown", "PageUp", "Enter"].includes(event.key)) {
+      event.stopPropagation();
+    }
+    if (!choices && event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      switchMode(mode === "files" ? "text" : "files");
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
-      if (items.length > 0) setSelected((index) => (index + 1) % items.length);
+      if (items.length > 0) setSelected((index) => (Math.min(index, items.length - 1) + 1) % items.length);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      if (items.length > 0) setSelected((index) => (index - 1 + items.length) % items.length);
+      if (items.length > 0) {
+        setSelected((index) => (Math.min(index, items.length - 1) - 1 + items.length) % items.length);
+      }
+    } else if (event.key === "PageDown") {
+      event.preventDefault();
+      if (items.length > 0) setSelected((index) => Math.min(items.length - 1, index + 8));
+    } else if (event.key === "PageUp") {
+      event.preventDefault();
+      if (items.length > 0) setSelected((index) => Math.max(0, index - 8));
     } else if (event.key === "Enter") {
       event.preventDefault();
-      open(items[selected]);
+      openItem(items[clampedSelected]);
     }
   };
 
+  const isFilesMode = !choices && mode === "files";
+  const isTextMode = !choices && mode === "text";
+
   const emptyText = choices
     ? null
-    : !trimmed
-      ? msg("输入文件名或路径")
-      : error
-        ? msg("搜索失败：{error}", { error })
-        : loading
-          ? msg("搜索中…")
-          : items.length === 0
-            ? msg("没有匹配的文件")
-            : null;
+    : isFilesMode
+      ? !fileSearchTerm
+        ? msg("输入文件名、路径或外部类名")
+        : error && items.length === 0
+          ? msg("搜索失败：{error}", { error })
+          : items.length === 0 && workspaceLoading
+            ? msg("搜索中…")
+            : items.length === 0 && externalLoading
+              ? msg("正在搜索外部依赖…")
+              : items.length === 0
+                ? msg("没有匹配的文件")
+                : null
+      : !trimmed
+        ? msg("输入要搜索的文本")
+        : error
+          ? msg("搜索失败：{error}", { error })
+          : textLoading
+            ? msg("搜索中…")
+            : items.length === 0
+              ? msg("没有匹配的文本")
+              : null;
+
+  const firstExternalIndex = isFilesMode
+    ? items.findIndex((item) => item.kind === "external")
+    : -1;
+
+  const footerPath = activeItem
+    ? activeItem.kind === "workspace"
+      ? activeItem.entry.path
+      : activeItem.kind === "external"
+        ? formatExternalEntryFooter(activeItem.entry)
+        : `${activeItem.match.path}:${activeItem.match.line}`
+    : "";
+
+  const footerCount =
+    !choices && items.length > 0
+      ? isTextMode && textTruncated
+        ? msg("显示前 {count} 条", { count: items.length })
+        : msg("{count} 条结果", { count: items.length })
+      : "";
 
   return (
     <div
       data-modal-overlay="true"
-      className="fixed inset-0 z-[100] flex items-start justify-center bg-black/20 px-4 pt-[14vh]"
+      className="fixed inset-0 z-[100] flex items-start justify-center bg-black/20 px-4 pt-[12vh]"
       onMouseDown={onClose}
     >
       <div
@@ -120,35 +373,153 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
         aria-label={choices ? msg("选择文件") : msg("快速打开文件")}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={onKeyDown}
-        className="popover-panel flex max-h-[min(420px,70vh)] w-[min(560px,92vw)] flex-col overflow-hidden"
+        className={`popover-panel flex flex-col overflow-hidden ${
+          choices
+            ? "max-h-[min(420px,70vh)] w-[min(560px,92vw)]"
+            : "max-h-[min(480px,74vh)] w-[min(680px,92vw)]"
+        }`}
       >
         {choices ? (
-          <div className="shrink-0 px-3.5 pb-1.5 pt-3 text-[12px] text-muted">{msg("找到多个匹配的文件，请选择")}</div>
-        ) : (
-          <div className="flex shrink-0 items-center gap-2 border-b border-line/70 px-3.5 py-2.5">
-            <IconSearch size={14} className="shrink-0 text-muted" />
-            <input
-              autoCorrect="off"
-              autoCapitalize="off"
-              ref={inputRef}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              onCompositionStart={() => {
-                imeGuard.onCompositionStart();
-                setComposing(true);
-              }}
-              onCompositionEnd={() => {
-                imeGuard.onCompositionEnd();
-                setComposing(false);
-              }}
-              placeholder={msg("按文件名或路径搜索")}
-              aria-label={msg("搜索文件")}
-              spellCheck={false}
-              autoComplete="off"
-              className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-muted"
-            />
+          <div className="shrink-0 px-3.5 pb-1.5 pt-3 text-[12px] text-muted">
+            {msg("找到多个匹配的文件，请选择")}
           </div>
+        ) : (
+          <>
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line/60 px-3 py-1.5">
+              <div role="tablist" aria-label={msg("搜索模式")} className="flex items-center gap-1">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "files"}
+                  onClick={() => switchMode("files")}
+                  className={`rounded-[7px] px-2.5 py-1 text-[12px] transition-colors ${
+                    mode === "files"
+                      ? "bg-active font-medium text-ink-strong"
+                      : "text-muted hover:bg-hover hover:text-ink"
+                  }`}
+                >
+                  {msg("文件")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "text"}
+                  onClick={() => switchMode("text")}
+                  className={`rounded-[7px] px-2.5 py-1 text-[12px] transition-colors ${
+                    mode === "text"
+                      ? "bg-active font-medium text-ink-strong"
+                      : "text-muted hover:bg-hover hover:text-ink"
+                  }`}
+                >
+                  {msg("文本")}
+                </button>
+              </div>
+              {isFilesMode && typeof bridge?.searchExternalDependencies === "function" && (
+                <button
+                  type="button"
+                  aria-pressed={includeExternal}
+                  title={
+                    includeExternal
+                      ? msg("切换搜索范围（当前：含外部依赖）")
+                      : msg("切换搜索范围（当前：仅项目文件）")
+                  }
+                  onClick={() => {
+                    setIncludeExternal((prev) => !prev);
+                    inputRef.current?.focus();
+                  }}
+                  className={`rounded-[7px] px-2 py-1 text-[11.5px] transition-colors ${
+                    includeExternal
+                      ? "bg-active/80 text-ink hover:bg-active"
+                      : "text-muted hover:bg-hover hover:text-ink"
+                  }`}
+                >
+                  {includeExternal ? msg("所有位置") : msg("仅项目")}
+                </button>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2 border-b border-line/70 px-3.5 py-2.5">
+              <IconSearch size={14} className="shrink-0 text-muted" />
+              <input
+                autoCorrect="off"
+                autoCapitalize="off"
+                ref={inputRef}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onCompositionStart={() => {
+                  imeGuard.onCompositionStart();
+                  setComposing(true);
+                }}
+                onCompositionEnd={() => {
+                  imeGuard.onCompositionEnd();
+                  setComposing(false);
+                }}
+                placeholder={
+                  isFilesMode
+                    ? msg("按文件名、路径或外部类名搜索")
+                    : msg("在工作区文件中搜索文本")
+                }
+                aria-label={isFilesMode ? msg("搜索文件") : msg("搜索文本")}
+                spellCheck={false}
+                autoComplete="off"
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-muted"
+              />
+              {isFilesMode && externalLoading && items.length > 0 && (
+                <span className="shrink-0 text-[11px] text-subtle">{msg("索引外部依赖…")}</span>
+              )}
+              {isTextMode && (
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCaseSensitive((prev) => !prev);
+                      inputRef.current?.focus();
+                    }}
+                    aria-pressed={caseSensitive}
+                    title={msg("区分大小写")}
+                    aria-label={msg("区分大小写")}
+                    className={`flex h-6 w-6 items-center justify-center rounded-md font-mono text-[11px] font-medium transition-colors hover:bg-hover hover:text-ink ${
+                      caseSensitive ? "bg-active text-ink" : "text-muted"
+                    }`}
+                  >
+                    Aa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWholeWord((prev) => !prev);
+                      inputRef.current?.focus();
+                    }}
+                    aria-pressed={wholeWord}
+                    title={msg("全词匹配")}
+                    aria-label={msg("全词匹配")}
+                    className={`flex h-6 w-6 items-center justify-center rounded-md font-mono text-[11px] font-medium transition-colors hover:bg-hover hover:text-ink ${
+                      wholeWord ? "bg-active text-ink" : "text-muted"
+                    }`}
+                  >
+                    W
+                  </button>
+                </div>
+              )}
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setSelected(0);
+                    inputRef.current?.focus();
+                  }}
+                  title={msg("清空搜索")}
+                  aria-label={msg("清空搜索")}
+                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink"
+                >
+                  <IconX size={12} />
+                </button>
+              )}
+            </div>
+          </>
         )}
+
         <div
           ref={listRef}
           role="listbox"
@@ -158,29 +529,138 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
           {emptyText ? (
             <div className="px-2.5 py-3 text-[12.5px] text-muted">{emptyText}</div>
           ) : (
-            items.map((entry, index) => {
-              const dir = entry.path.slice(0, Math.max(0, entry.path.length - entry.name.length - 1));
+            items.map((item, index) => {
+              const isSelected = index === clampedSelected;
+              const showExternalHeader = index === firstExternalIndex && firstExternalIndex >= 0;
+
+              if (item.kind === "workspace") {
+                const { entry } = item;
+                const dir = entry.path.slice(0, Math.max(0, entry.path.length - entry.name.length - 1));
+                return (
+                  <button
+                    key={`ws:${entry.path}`}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-index={index}
+                    onClick={() => openItem(item)}
+                    onMouseMove={() => {
+                      if (selected !== index) setSelected(index);
+                    }}
+                    className={`flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                      isSelected ? "bg-active text-ink" : "text-ink hover:bg-hover"
+                    }`}
+                  >
+                    <FileTypeBadge fileName={entry.name} />
+                    <span className="shrink-0 font-medium text-ink-strong">{entry.name}</span>
+                    {dir && (
+                      <span
+                        className="min-w-0 truncate font-mono text-[11.5px] text-subtle"
+                        title={entry.path}
+                      >
+                        {dir}
+                      </span>
+                    )}
+                  </button>
+                );
+              }
+
+              if (item.kind === "external") {
+                const { entry } = item;
+                const loc = formatExternalEntryLocation(entry);
+                return (
+                  <div key={`ext:${entry.path}`}>
+                    {showExternalHeader && (
+                      <div
+                        className={`px-2.5 pb-1 text-[11px] font-medium text-subtle ${
+                          index === 0 ? "pt-1" : "mt-1 border-t border-line/50 pt-2"
+                        }`}
+                      >
+                        {msg("外部依赖")}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      data-index={index}
+                      data-external="true"
+                      onClick={() => openItem(item)}
+                      onMouseMove={() => {
+                        if (selected !== index) setSelected(index);
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
+                        isSelected ? "bg-active text-ink" : "text-ink hover:bg-hover"
+                      }`}
+                    >
+                      <FileTypeBadge fileName={entry.name} />
+                      <span className="shrink-0 font-medium text-ink-strong">{entry.name}</span>
+                      {loc && (
+                        <span
+                          className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-subtle"
+                          title={entry.displayPath}
+                        >
+                          {loc}
+                        </span>
+                      )}
+                      <span
+                        className="ml-auto max-w-[240px] shrink-0 truncate font-mono text-[11px] text-muted"
+                        title={entry.origin}
+                      >
+                        {entry.origin}
+                      </span>
+                    </button>
+                  </div>
+                );
+              }
+
+              const { match } = item;
+              const before = match.lineText.slice(0, match.matchStart);
+              const hit = match.lineText.slice(match.matchStart, match.matchEnd);
+              const after = match.lineText.slice(match.matchEnd);
               return (
                 <button
-                  key={entry.path}
+                  key={`txt:${match.path}:${match.line}:${index}`}
                   type="button"
                   role="option"
-                  aria-selected={index === selected}
+                  aria-selected={isSelected}
                   data-index={index}
-                  onClick={() => open(entry)}
-                  onMouseMove={() => setSelected(index)}
+                  onClick={() => openItem(item)}
+                  onMouseMove={() => {
+                    if (selected !== index) setSelected(index);
+                  }}
                   className={`flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
-                    index === selected ? "bg-active text-ink" : "text-ink hover:bg-hover"
+                    isSelected ? "bg-active text-ink" : "text-ink hover:bg-hover"
                   }`}
                 >
-                  <FileTypeBadge fileName={entry.name} />
-                  <span className="shrink-0 font-medium">{entry.name}</span>
-                  {dir && <span className="min-w-0 truncate font-mono text-[11.5px] text-subtle" title={entry.path}>{dir}</span>}
+                  <FileTypeBadge fileName={match.name} />
+                  <span className="max-w-[180px] shrink-0 truncate font-medium text-ink-strong">
+                    {match.name}
+                  </span>
+                  <span className="w-9 shrink-0 text-right font-mono text-[11.5px] tabular-nums text-subtle">
+                    {match.line}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted">
+                    {before}
+                    <span className="rounded-[3px] bg-accent/15 px-0.5 font-semibold text-ink-strong">
+                      {hit}
+                    </span>
+                    {after}
+                  </span>
                 </button>
               );
             })
           )}
         </div>
+
+        {!choices && (footerPath || footerCount) && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line/70 bg-surface/60 px-3.5 py-1.5 text-[11px] text-muted">
+            <span className="min-w-0 truncate font-mono" title={footerPath}>
+              {footerPath}
+            </span>
+            {footerCount && <span className="shrink-0 tabular-nums text-subtle">{footerCount}</span>}
+          </div>
+        )}
       </div>
     </div>
   );
