@@ -2106,7 +2106,7 @@ export function GitDiffViewer({
             {displayDirMeta && (
               <span
                 title={activeFile.workspaceRelPath}
-                className="hidden min-w-0 flex-1 truncate text-ui-xs text-subtle @[440px]:inline"
+                className="hidden min-w-0 shrink truncate text-ui-xs text-subtle @[440px]:inline"
               >
                 {displayDirMeta}
               </span>

@@ -23,8 +23,8 @@ import {
 } from "./GitControls";
 import { GitDiffViewer } from "./GitDiffViewer";
 import {
-  IconAlertCircle, IconCheck, IconChevronDown, IconChevronRight, IconCloud, IconCopy,
-  IconFolder, IconGitBranch, IconGitCommit, IconGitGraph, IconSearch, IconX,
+  IconAlertCircle, IconArrowLeftRight, IconArrowRight, IconCheck, IconChevronDown, IconChevronRight,
+  IconCloud, IconCopy, IconFolder, IconGitBranch, IconGitCommit, IconGitGraph, IconSearch, IconX,
 } from "./Icons";
 import { isImeComposing } from "./ime";
 import { REVIEW_ESCAPE_OVERLAY_SELECTOR, shouldConsumeReviewEscape } from "./review-selection";
@@ -60,9 +60,10 @@ function isPinnedCommitRef(value: string | null | undefined): value is string {
   return Boolean(value && !value.startsWith("refs/") && value !== "HEAD");
 }
 
-function Picker({ label, value, title, icon, options, onSelect, search, className }: {
+function Picker({ label, value, title, icon, options, onSelect, search, className, footer }: {
   label: string; value: string; title?: string; icon: ReactNode; options: RefOption[];
   onSelect: (key: string) => void; search?: string; className?: string;
+  footer?: (close: () => void) => ReactNode;
 }) {
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const [query, setQuery] = useState("");
@@ -88,6 +89,7 @@ function Picker({ label, value, title, icon, options, onSelect, search, classNam
         <AnchoredMenu anchor={anchor} width={336} onClose={close} ariaLabel={label}>
           <MenuSearch value={query} onChange={setQuery} onKeyDown={keys.onKeyDown} placeholder={search} />
           <RefOptionList options={matches} activeIndex={keys.activeIndex} onPick={pick} onHover={keys.setActiveIndex} />
+          {footer && <div className="git-menu-foot">{footer(close)}</div>}
         </AnchoredMenu>
       )}
     </>
@@ -185,6 +187,16 @@ export function GitBranchReview(props: BranchReviewProps) {
     });
   }
 
+  const selectTarget = (next: string) => {
+    if (next === target) return;
+    const nextTarget = next === current ? undefined : next;
+    if (next === base) {
+      // Picking the current baseline as target swaps the pair cleanly instead of comparing a branch to itself.
+      update({ target: nextTarget, base: target, baseNote: undefined });
+    } else {
+      update({ ...choice, target: nextTarget });
+    }
+  };
   const selectBase = (next: string, note?: string) => {
     update({
       ...choice,
@@ -201,7 +213,18 @@ export function GitBranchReview(props: BranchReviewProps) {
       baseNote: undefined,
     });
   };
+  const canSwap = Boolean(base && !pinned && base !== target);
+  const swapBranches = () => {
+    if (!canSwap || !base) return;
+    update({
+      target: base === current ? undefined : base,
+      base: target,
+      baseNote: undefined,
+    });
+  };
+
   const compare = mode === "comparison";
+  const isCheckoutTarget = target === current;
   const baseTitle = pinned
     ? choice.baseNote
       ? `${msg("基线提交")} · ${base.slice(0, 10)} · ${choice.baseNote}`
@@ -213,7 +236,7 @@ export function GitBranchReview(props: BranchReviewProps) {
   return (
     <div className="branch-review">
       <div className="branch-toolbar">
-        <div className="branch-sources">
+        <div className="branch-header">
           {repos.length > 1 ? (
             <Picker
               label={msg("仓库")}
@@ -234,19 +257,6 @@ export function GitBranchReview(props: BranchReviewProps) {
               {repo.name}
             </span>
           )}
-          <Picker
-            label={msg("审查分支")}
-            value={displayRef(target)}
-            icon={<RefIcon value={target} />}
-            search={msg("搜索分支…")}
-            className="branch-picker-target"
-            options={refOptions(refs, target, current)}
-            onSelect={next => {
-              if (next !== target) update({ target: next === current ? undefined : next });
-            }}
-          />
-        </div>
-        <div className="branch-modes">
           <div role="tablist" aria-label={msg("分支审查")} className="branch-tabs">
             <button type="button" role="tab" aria-selected={!compare} onClick={() => setMode("history")}>
               {msg("提交记录")}
@@ -255,34 +265,98 @@ export function GitBranchReview(props: BranchReviewProps) {
               {msg("基线对比")}
             </button>
           </div>
-          {compare && (
-            <div className="branch-baseline">
-              <span className="branch-baseline-label">{msg("基线")}</span>
-              <Picker
-                label={msg("基线分支")}
-                title={baseTitle}
-                icon={<RefIcon value={base} />}
-                search={msg("搜索基线…")}
-                className={pinned ? "branch-picker-pinned" : undefined}
-                options={baseOptions}
-                value={base ? (pinned ? base.slice(0, 7) : displayRef(base)) : msg("选择基线")}
-                onSelect={next => selectBase(next, next === base ? choice.baseNote : undefined)}
-              />
-              {pinned && defaultBase && (
+        </div>
+
+        <div className="branch-context-bar">
+          {compare ? (
+            <div className="branch-compare-bar" role="group" aria-label={msg("基线对比分支选择")}>
+              <div className="branch-compare-side">
+                <span className="branch-role-label">{msg("基线")}</span>
+                <Picker
+                  label={msg("基线分支")}
+                  title={baseTitle}
+                  icon={<RefIcon value={base} />}
+                  search={msg("搜索基线…")}
+                  className={pinned ? "branch-picker-ref branch-picker-pinned" : "branch-picker-ref"}
+                  options={baseOptions}
+                  value={base ? (pinned ? base.slice(0, 7) : displayRef(base)) : msg("选择基线")}
+                  onSelect={next => selectBase(next, next === base ? choice.baseNote : undefined)}
+                  footer={repo.hasHead ? (close) => (
+                    <button
+                      type="button"
+                      className="git-menu-item"
+                      onClick={() => {
+                        close();
+                        setMode("history");
+                      }}
+                    >
+                      <span className="git-menu-tick"><IconGitCommit size={12} /></span>
+                      <span className="git-menu-label">{msg("从提交记录选择指定提交…")}</span>
+                    </button>
+                  ) : undefined}
+                />
+                {pinned && defaultBase && (
+                  <button
+                    type="button"
+                    onClick={clearPinnedBase}
+                    title={msg("恢复默认基线")}
+                    aria-label={msg("恢复默认基线")}
+                    className="branch-icon-btn"
+                  >
+                    <IconX size={11.5} />
+                  </button>
+                )}
+              </div>
+
+              <IconArrowRight size={13} className="branch-compare-arrow" />
+
+              <div className="branch-compare-side">
+                <span className="branch-role-label">{msg("对比")}</span>
+                <Picker
+                  label={msg("对比分支")}
+                  value={displayRef(target)}
+                  icon={<RefIcon value={target} />}
+                  search={msg("搜索分支…")}
+                  className="branch-picker-ref"
+                  options={refOptions(refs, target, current)}
+                  onSelect={selectTarget}
+                />
+              </div>
+
+              {canSwap && (
                 <button
                   type="button"
-                  onClick={clearPinnedBase}
-                  title={msg("恢复默认基线")}
-                  aria-label={msg("恢复默认基线")}
-                  className="branch-icon-btn"
+                  onClick={swapBranches}
+                  title={msg("互换基线与对比分支")}
+                  aria-label={msg("互换基线与对比分支")}
+                  className="branch-icon-btn branch-swap-btn"
                 >
-                  <IconX size={11.5} />
+                  <IconArrowLeftRight size={12.5} />
                 </button>
+              )}
+            </div>
+          ) : (
+            <div className="branch-single-ref">
+              <span className="branch-role-label">{msg("分支")}</span>
+              <Picker
+                label={msg("审查分支")}
+                value={displayRef(target)}
+                icon={<RefIcon value={target} />}
+                search={msg("搜索分支…")}
+                className="branch-picker-ref"
+                options={refOptions(refs, target, current)}
+                onSelect={selectTarget}
+              />
+              {!isCheckoutTarget && (
+                <span className="branch-readonly-tag" title={msg("仅查看该分支历史，不会切换当前工作区分支")}>
+                  {msg("只读")}
+                </span>
               )}
             </div>
           )}
         </div>
       </div>
+
       {branchError ? (
         <Notice error retry={() => setRetry(n => n + 1)}>{branchError}</Notice>
       ) : !info ? (
@@ -392,7 +466,7 @@ function CommitInfo({ commit, onPin, children }: {
           onClick={copy}
         >
           <IconCopy size={12} />
-          <span className="font-mono">{commit.shortHash}</span>
+          <span>{msg("复制哈希")}</span>
         </button>
         {commit.body && (
           <button type="button" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
@@ -523,7 +597,6 @@ function BranchBody({
     const cache = diffCache.current;
     const hit = cache.get(key);
     if (hit) {
-      // Refresh LRU recency.
       cache.delete(key);
       cache.set(key, hit);
       return hit;
@@ -689,12 +762,13 @@ function BranchBody({
               {!!log?.unpushedCommits && (
                 <button
                   type="button" aria-pressed={history.scope === "unpushed"} className="branch-unpushed"
+                  title={msg("只显示尚未推送到远程的提交")}
                   onClick={() => {
                     history.setScope(history.scope === "all" ? "unpushed" : "all");
                     setCollapsed(false);
                   }}
                 >
-                  <span>{msg("未推送")}</span>
+                  <span>{msg("仅未推送")}</span>
                   <span className="font-mono tabular-nums">{log.unpushedCommits}</span>
                 </button>
               )}
@@ -712,7 +786,7 @@ function BranchBody({
               : comparison.error ? <Notice error retry={comparison.reload}>{comparison.error}</Notice>
               : !comparison.data ? <Notice>{msg("正在对比分支…")}</Notice>
               : !comparison.data.files.length ? (
-                <Notice>
+                <Notice action={repo.hasHead ? { label: msg("从提交记录选择基线"), onClick: onSwitchToHistory } : undefined}>
                   {comparison.data.commitCount > 0
                     ? msg("{count} 次提交，相对基线没有净文件改动", { count: comparison.data.commitCount })
                     : msg("所选分支相对基线没有文件改动")}
