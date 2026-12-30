@@ -47,7 +47,8 @@ export interface Settings extends Typography {
   defaultEffort: string | null;
   theme: ThemeMode;
   liquidGlass: boolean;
-  sessionFold: { mode: "off" | "days" | "count"; days: number; count: number };
+  autoArchiveEnabled: boolean;
+  autoArchiveDays: number;
   composerWeather: ComposerWeatherMode;
   composerMascot: boolean;
   translation: TranslationSettings;
@@ -306,6 +307,7 @@ export interface WorktreeDefaults {
 export interface WorkspaceMeta {
   pinnedIds: string[];
   archivedIds: string[];
+  unarchivedAt?: Record<string, number>;
   managedProjects: string[];
   sessionAliases: Record<string, string>;
   routerTitleAt?: Record<string, number>;
@@ -377,7 +379,8 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultEffort: null,
   theme: "system",
   liquidGlass: false,
-  sessionFold: { mode: "off", days: 7, count: 10 },
+  autoArchiveEnabled: false,
+  autoArchiveDays: 7,
   composerWeather: "snow",
   composerMascot: true,
   translation: defaultTranslation,
@@ -397,18 +400,19 @@ export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<Omit<Settings, "theme">> & { theme?: unknown };
+    // A previous display preference can supply the interval, but never opt in to archiving.
+    const { sessionFold, ...parsed } = JSON.parse(raw) as Partial<Omit<Settings, "theme">> & {
+      theme?: unknown;
+      sessionFold?: { days?: unknown };
+    };
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
       ...readTypography(parsed),
       theme: THEMES.find(({ value }) => value === parsed.theme)?.value ?? DEFAULT_SETTINGS.theme,
       liquidGlass: parsed.liquidGlass === true || parsed.theme === "glass",
-      sessionFold: {
-        mode: parsed.sessionFold?.mode === "days" || parsed.sessionFold?.mode === "count" ? parsed.sessionFold.mode : "off",
-        days: positiveInteger(parsed.sessionFold?.days, DEFAULT_SETTINGS.sessionFold.days),
-        count: positiveInteger(parsed.sessionFold?.count, DEFAULT_SETTINGS.sessionFold.count),
-      },
+      autoArchiveEnabled: parsed.autoArchiveEnabled === true,
+      autoArchiveDays: positiveInteger(parsed.autoArchiveDays ?? sessionFold?.days, DEFAULT_SETTINGS.autoArchiveDays),
       translation: readTranslation(parsed.translation),
       maxLiveProcesses: positiveInteger(parsed.maxLiveProcesses, DEFAULT_SETTINGS.maxLiveProcesses),
       composerWeather: COMPOSER_WEATHER.find(({ value }) => value === parsed.composerWeather)?.value
@@ -526,6 +530,9 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
     return {
       pinnedIds: Array.isArray(parsed.pinnedIds) ? parsed.pinnedIds : [],
       archivedIds: Array.isArray(parsed.archivedIds) ? parsed.archivedIds : [],
+      unarchivedAt: parsed.unarchivedAt && typeof parsed.unarchivedAt === "object"
+        ? Object.fromEntries(Object.entries(parsed.unarchivedAt).filter(([, at]) => Number.isFinite(at) && at > 0))
+        : undefined,
       managedProjects: Array.isArray(parsed.managedProjects) ? parsed.managedProjects : [],
       sessionAliases: parsed.sessionAliases && typeof parsed.sessionAliases === "object" ? parsed.sessionAliases : {},
       routerTitleAt: parsed.routerTitleAt && typeof parsed.routerTitleAt === "object" ? parsed.routerTitleAt : undefined,

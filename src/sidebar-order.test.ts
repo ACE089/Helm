@@ -14,7 +14,6 @@ import {
   collectSidebarProjects,
   groupEntriesByProject,
   mergeMissingOrder,
-  olderProjectSessions,
   reorderManualList,
   sliceVisibleSessions,
   sortEntries,
@@ -35,9 +34,19 @@ vi.mock("./bridge", () => ({
   }),
 }));
 
+// Server rendering normally reads the initial Zustand snapshot.
+vi.mock("./app-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./app-store")>();
+  const useApp = Object.assign(
+    <T>(selector: (state: ReturnType<typeof actual.useApp.getState>) => T) => selector(actual.useApp.getState()),
+    actual.useApp,
+  );
+  return { ...actual, useApp };
+});
+
 import { isBlankNewChatTab, useApp, type TabState } from "./app-store";
 import { Header } from "./ui/Header";
-import { ProjectGroupHeader } from "./ui/Sidebar";
+import { ProjectGroupHeader, Sidebar } from "./ui/Sidebar";
 
 const makeSummary = (
   id: string,
@@ -333,45 +342,31 @@ describe("project card layout", () => {
   });
 });
 
-describe("automatic session folding", () => {
-  const day = 86_400_000;
-  const now = 100 * day;
-  const rule = { mode: "days" as const, days: 7, count: 2 };
-
-  it("uses a rolling window without a count limit and keeps the cutoff inclusive", () => {
-    const rows = Array.from({ length: 16 }, (_, i) => makeEntry(String(i), "/project", now - i * day));
-    const visible = (days: number) => {
-      const older = olderProjectSessions(rows, [], null, { ...rule, days }, now);
-      return rows.filter(row => !older.has(row));
-    };
-    expect(visible(7)).toEqual(rows.slice(0, 8));
-    expect(visible(14)).toEqual(rows.slice(0, 15));
-    expect(olderProjectSessions(rows, [], null, { ...rule, mode: "off" }, now).size).toBe(0);
-    expect(olderProjectSessions(rows, [], null, rule, now + 1).has(rows[7])).toBe(true);
+describe("grouped session lists", () => {
+  const initial = useApp.getInitialState();
+  afterEach(() => {
+    useApp.setState(initial, true);
+    vi.unstubAllGlobals();
   });
 
-  it("keeps the most recent sessions per project across spaces and respects manual display order", () => {
-    const rows = [
-      makeEntry("old", "/project", 1), makeEntry("other", "/other", 1),
-      makeEntry("space", "/feature/sub", 2), makeEntry("latest", "/project", 3),
-    ];
-    const older = olderProjectSessions(rows, [{ path: "/feature", parentCwd: "/project" }], null, { ...rule, mode: "count" }, now);
-    expect([...older].map(row => row.key)).toEqual(["old"]);
-    expect(rows.map(row => row.key)).toEqual(["old", "other", "space", "latest"]);
-  });
-
-  it("preserves active, pinned, unread and actionable sessions in both modes", () => {
-    const rows: Entry[] = [
-      { ...makeEntry("active", "/project", 0), tabId: "selected" },
-      { ...makeEntry("pinned", "/project", 1), pinned: true },
-      { ...makeEntry("archive", "/project", 1), archived: true },
-      ...(["pending", "running", "error", "unread"] as const).map(status => ({ ...makeEntry(status, "/project", now - 10 * day), status })),
-      makeEntry("old", "/project", 5), makeEntry("recent", "/project", now), makeEntry("second", "/project", now - day),
-    ];
-    for (const mode of ["days", "count"] as const) {
-      const older = olderProjectSessions(rows, [], "selected", { ...rule, mode }, now);
-      expect([...older].map(row => row.key)).toEqual(["old"]);
-    }
+  it.each([false, true])("offers each long project its own toggle with auto-archive enabled=%s", (enabled) => {
+    stubBrowserGlobals();
+    const now = Date.now();
+    const recent = Array.from({ length: 17 }, (_, i) => makeSummary(`recent-${i}`, "/project", now - 6 * 86_400_000 - i));
+    const other = Array.from({ length: 8 }, (_, i) => makeSummary(`other-${i}`, "/other", now - i));
+    const active = { ...initial.welcomeTab, id: "selected", harness: other[7].harness, cwd: other[7].cwd,
+      chat: { ...initial.welcomeTab.chat, sessionId: other[7].id } };
+    useApp.setState({
+      sessions: [...recent, ...other], tabs: { selected: active }, activeTabId: active.id,
+      settings: { ...DEFAULT_SETTINGS, autoArchiveEnabled: enabled, autoArchiveDays: 7 },
+      workspace: { ...DEFAULT_WORKSPACE_META, sidebarView: "grouped" },
+    });
+    const html = renderToStaticMarkup(createElement(Sidebar));
+    expect(html).toContain("展开其余 12 个会话");
+    expect(html).not.toContain('data-session-key="recent-5"');
+    expect(html).toContain('data-session-key="other-7"');
+    expect(html).toContain("收起会话");
+    expect(useApp.getState().workspace.archivedIds).toEqual([]);
   });
 });
 
@@ -472,13 +467,17 @@ describe("app-store manual project ordering", () => {
     vi.unstubAllGlobals();
   });
 
-  it("persists both folding values and rejects invalid settings independently", () => {
-    expect(loadSettings().sessionFold.mode).toBe("off");
-    const sessionFold = { mode: "count" as const, days: 14, count: 27 };
-    saveSettings({ ...DEFAULT_SETTINGS, sessionFold });
-    expect(loadSettings().sessionFold).toEqual(sessionFold);
-    saveSettings({ ...DEFAULT_SETTINGS, sessionFold: { ...sessionFold, count: -1 } });
-    expect(loadSettings().sessionFold).toEqual({ ...sessionFold, count: DEFAULT_SETTINGS.sessionFold.count });
+  it("keeps the old day interval without turning a display preference into automatic archiving", () => {
+    expect(loadSettings()).toMatchObject({ autoArchiveEnabled: false, autoArchiveDays: 7 });
+    for (const mode of ["off", "days", "count"]) {
+      localStorage.setItem("claude-helm.settings", JSON.stringify({ sessionFold: { mode, days: 14, count: 27 } }));
+      expect(loadSettings()).toMatchObject({ autoArchiveEnabled: false, autoArchiveDays: 14 });
+      expect(loadSettings()).not.toHaveProperty("sessionFold");
+    }
+    saveSettings({ ...DEFAULT_SETTINGS, autoArchiveEnabled: true, autoArchiveDays: 30 });
+    expect(loadSettings()).toMatchObject({ autoArchiveEnabled: true, autoArchiveDays: 30 });
+    saveSettings({ ...DEFAULT_SETTINGS, autoArchiveDays: -1 });
+    expect(loadSettings().autoArchiveDays).toBe(DEFAULT_SETTINGS.autoArchiveDays);
   });
 
   it("removes recent and managed projects persistently without touching archived history", async () => {

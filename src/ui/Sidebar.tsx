@@ -19,7 +19,6 @@ import {
   applyPreviewOrder,
   buildEntries,
   groupEntriesByProject,
-  olderProjectSessions,
   projectNameOf,
   resolveTopLevelProjectCwd,
   sliceVisibleSessions,
@@ -106,7 +105,7 @@ interface RowMenuAnchor {
 
 type DeleteConfirm =
   | { kind: "single"; key: string; title: string; localOnly: boolean }
-  | { kind: "bulk"; count: number };
+  | { kind: "bulk"; keys: string[] };
 
 type ArchiveConfirm =
   | { kind: "mixed"; projectName: string; busyCount: number; idleKeys: string[] }
@@ -669,7 +668,6 @@ export function shouldHandleSidebarMenuEscape(
 export function Sidebar() {
   const lang = useUiLanguage();
   const shortcuts = useApp((state) => state.settings.shortcuts);
-  const sessionFold = useApp(state => state.settings.sessionFold);
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
   const tasksOpen = useApp(state => state.tasksOpen);
@@ -886,8 +884,8 @@ export function Sidebar() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [allEntries, filter, harnessFilter],
   );
-  const totalArchivedCount = useMemo(
-    () => entries.filter((entry) => entry.archived).length,
+  const archivedKeys = useMemo(
+    () => entries.filter((entry) => entry.archived).map((entry) => entry.key),
     [entries],
   );
 
@@ -919,14 +917,6 @@ export function Sidebar() {
     () => selectedProject ? flatActiveEntries.filter(inSelectedProject) : flatActiveEntries,
     [flatActiveEntries, selectedProject, workspace.worktreeSpaces],
   );
-  const older = useMemo(
-    () => sessionFold.mode !== "off" && !filter && workspace.sidebarTab === "active"
-      ? olderProjectSessions(scopedEntries, workspace.worktreeSpaces, currentTab, sessionFold, now)
-      : null,
-    [sessionFold, filter, workspace.sidebarTab, scopedEntries, workspace.worktreeSpaces, currentTab, now],
-  );
-  const cardScope = `recent:cards:${selectedProject ?? ""}`;
-  useEffect(() => setExpandedScopes({}), [sessionFold]);
   const sections = useMemo(
     () => cardsView ? cardSections(scopedEntries, now) : [],
     [cardsView, scopedEntries, now, lang],
@@ -1229,7 +1219,7 @@ export function Sidebar() {
       if (deleteConfirm.kind === "single") {
         await deleteArchivedSession(deleteConfirm.key);
       } else {
-        await deleteAllArchivedSessions();
+        await deleteAllArchivedSessions(deleteConfirm.keys);
       }
       setDeleteConfirm(null);
     } finally {
@@ -1508,24 +1498,16 @@ export function Sidebar() {
     scopeKey: string,
     options?: { collapsible?: boolean; showProject?: boolean },
   ) => {
-    const scope = older ? (cardsView ? cardScope : `recent:${scopeKey}`) : scopeKey;
-    const expanded = expandedScopes[scope];
-    const recent = older ? entries.filter(entry => !older.has(entry)) : entries;
-    const sliced = options?.collapsible && !older
+    const sliced = options?.collapsible
       ? sliceVisibleSessions(entries, {
-          expandedState: expanded,
+          expandedState: expandedScopes[scopeKey],
           forceExpand: Boolean(filter),
           activeIndex: activeTabId ? entries.findIndex(entry => entry.tabId === activeTabId) : -1,
         })
-      : {
-          visible: expanded ? entries : recent,
-          hiddenCount: entries.length - recent.length,
-          expanded: Boolean(expanded),
-          canToggle: !cardsView && recent.length < entries.length,
-        };
+      : null;
     // Drag indices refer to visible rows. Seed the manual order with the full list
     // so a move doesn't discard the ordering of collapsed sessions.
-    const siblings = sliced.visible;
+    const siblings = sliced?.visible ?? entries;
     const isDraggingThisScope = dragState?.kind === "session" && dragState.scopeKey === scopeKey;
     const displayEntries = isDraggingThisScope
       ? applyPreviewOrder(siblings, dragState.sourceIndex, dragState.targetIndex)
@@ -1609,7 +1591,7 @@ export function Sidebar() {
             />
           );
         })}
-        {sliced.canToggle && renderFoldToggle(scope, sliced.expanded, sliced.hiddenCount)}
+        {sliced?.canToggle && renderFoldToggle(scopeKey, sliced.expanded, sliced.hiddenCount)}
       </>
     );
   };
@@ -2183,11 +2165,11 @@ export function Sidebar() {
             <>
               <div className="sidebar-caption mb-1.5 flex items-center justify-between gap-2 px-1.5 py-0.5 text-muted">
                 <span>{msg("共 {count} 个已归档会话", { count: archivedEntries.length })}</span>
-                {!filter && totalArchivedCount > 0 && (
+                {!filter && archivedKeys.length > 0 && (
                   <button
                     type="button"
                     onClick={() =>
-                      setDeleteConfirm({ kind: "bulk", count: totalArchivedCount })
+                      setDeleteConfirm({ kind: "bulk", keys: archivedKeys })
                     }
                     className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted transition-colors hover:bg-danger-soft hover:text-danger"
                   >
@@ -2281,20 +2263,14 @@ export function Sidebar() {
               {filter ? msg("没有匹配的会话") : harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : msg("暂无会话")}
             </div>
           ) : (
-            <>
-              {sections.map(([id, section]) => {
-                if (older && !expandedScopes[cardScope] && section.entries.every(entry => older.has(entry))) return null;
-                return (
-                  <section key={id} className="mb-4">
-                    <h3 className="sidebar-section-title px-2 pb-1.5">{section.label}</h3>
-                    <div className="flex flex-col gap-0.5">
-                      {renderSessionList(section.entries, `cards:${id}`, { showProject: !selectedProject })}
-                    </div>
-                  </section>
-                );
-              })}
-              {!!older?.size && renderFoldToggle(cardScope, !!expandedScopes[cardScope], older.size)}
-            </>
+            sections.map(([id, section]) => (
+              <section key={id} className="mb-4">
+                <h3 className="sidebar-section-title px-2 pb-1.5">{section.label}</h3>
+                <div className="flex flex-col gap-0.5">
+                  {renderSessionList(section.entries, `cards:${id}`, { showProject: !selectedProject })}
+                </div>
+              </section>
+            ))
           )
         ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
           <div className="px-3 py-8 text-center text-ui-sm text-subtle">
@@ -2863,7 +2839,7 @@ export function Sidebar() {
                 ? deleteConfirm.localOnly
                   ? msg("原会话会保留在对应的 CLI 中。")
                   : msg("确定永久删除「{title}」吗？将同时删除本地会话记录文件，此操作无法恢复。", { title: deleteConfirm.title })
-                : msg("确定清空 {count} 个已归档会话吗？Pi、OpenCode 和 Kimi Code 只会从 Helm 移除，Claude、Codex 和 Antigravity 的本地记录将永久删除。", { count: deleteConfirm.count })}
+                : msg("确定清空 {count} 个已归档会话吗？Pi、OpenCode 和 Kimi Code 只会从 Helm 移除，Claude、Codex 和 Antigravity 的本地记录将永久删除。", { count: deleteConfirm.keys.length })}
             </p>
             <div className="mt-1 flex items-center justify-end gap-2">
               <button

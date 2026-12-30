@@ -119,6 +119,7 @@ import {
   filterRestorableFileTabs,
   flushPendingPersistence,
   listSideChatDraftsForSession,
+  loadDraftStore,
   loadMainDraft,
   loadSessionWorkspace,
   loadWorkspaceState,
@@ -898,8 +899,9 @@ export interface AppState {
   togglePin: (key: string) => void;
   toggleArchive: (key: string) => void;
   archiveSessions: (keys: string[]) => void;
+  archiveInactiveSessions: (plans: readonly ScheduledMessage[]) => void;
   deleteArchivedSession: (key: string) => Promise<boolean>;
-  deleteAllArchivedSessions: () => Promise<number>;
+  deleteAllArchivedSessions: (confirmedKeys?: readonly string[]) => Promise<number>;
   addProject: (cwd: string) => void;
   removeProject: (cwd: string) => void;
   renameSession: (key: string, title: string) => void;
@@ -3779,9 +3781,11 @@ export const useApp = create<AppState>((set, get) => {
 
       const nextAliases = { ...state.workspace.sessionAliases };
       const routerTitleAt = { ...state.workspace.routerTitleAt };
+      const unarchivedAt = { ...state.workspace.unarchivedAt };
       for (const removeKey of keysToRemove) {
         delete routerTitleAt[removeKey];
         delete nextAliases[removeKey];
+        delete unarchivedAt[removeKey];
       }
       const nextWorkspace: WorkspaceMeta = {
         ...state.workspace,
@@ -3790,6 +3794,7 @@ export const useApp = create<AppState>((set, get) => {
         manualOrder: state.workspace.manualOrder.filter((k) => !keysToRemove.has(k)),
         sessionAliases: nextAliases,
         routerTitleAt,
+        unarchivedAt,
       };
       saveWorkspaceMeta(nextWorkspace);
 
@@ -3882,6 +3887,7 @@ export const useApp = create<AppState>((set, get) => {
 
   const initialSettings = previewAgy ? { ...loadSettings(), defaultHarness: "recent" as const } : loadSettings();
   const initialWorkspace = loadWorkspaceMeta();
+  let pendingAcpRestore: PersistedSessionRef | null = null;
   const restoredTabs: Record<string, TabState> = {};
   const restoredSides: Record<string, SideChatPanelState> = {};
   const restoredPanels: Record<string, RightPanelState> = {};
@@ -4332,7 +4338,7 @@ export const useApp = create<AppState>((set, get) => {
           return true;
         };
 
-        let pendingAcpRestore: PersistedSessionRef | null = null;
+        pendingAcpRestore = null;
         if (get().activeTabId === null && !get().tasksOpen) {
           const activeRef = savedWorkspace.activeSession;
           if (activeRef) {
@@ -4363,11 +4369,13 @@ export const useApp = create<AppState>((set, get) => {
         void harnessInitPromise.then(async () => {
           chooseWelcomeHarness();
           await Promise.allSettled([codexSyncInFlight, ...pendingBuiltinLists()]);
-          if (pendingAcpRestore && get().activeTabId === null && !get().tasksOpen) {
+          const pending = pendingAcpRestore;
+          pendingAcpRestore = null;
+          if (pending && get().activeTabId === null && !get().tasksOpen) {
             const prevSuppress = suppressWorkspaceSave;
             suppressWorkspaceSave = true;
             try {
-              await tryRestoreSession(pendingAcpRestore);
+              await tryRestoreSession(pending);
             } finally {
               suppressWorkspaceSave = prevSuppress;
             }
@@ -10691,7 +10699,64 @@ export const useApp = create<AppState>((set, get) => {
 
     togglePin: (key) => updateWorkspace((w) => ({ ...w, pinnedIds: toggleInList(w.pinnedIds, key) })),
 
-    toggleArchive: (key) => updateWorkspace((w) => ({ ...w, archivedIds: toggleInList(w.archivedIds, key) })),
+    toggleArchive: (key) => updateWorkspace((w) => ({
+      ...w,
+      archivedIds: toggleInList(w.archivedIds, key),
+      // Give a restored session a fresh interval without changing its conversation date.
+      ...(w.archivedIds.includes(key) && { unarchivedAt: { ...w.unarchivedAt, [key]: Date.now() } }),
+    })),
+
+    archiveInactiveSessions: (plans) => {
+      const state = get();
+      const { settings, workspace } = state;
+      const days = settings.autoArchiveDays;
+      if (!state.booted || state.settingsOpen || !settings.autoArchiveEnabled || !Number.isSafeInteger(days) || days < 1) return;
+      const cutoff = Date.now() - days * 86_400_000;
+      const keep = new Set([...workspace.archivedIds, ...workspace.pinnedIds]);
+      if (pendingAcpRestore) keep.add(pendingAcpRestore.sessionId);
+      for (const plan of plans) {
+        if (isSessionSchedule(plan) && (plan.status === "active" || plan.runs[0]?.status === "running")) {
+          keep.add(plan.target.sessionId);
+        }
+      }
+
+      const drafts = loadDraftStore();
+      const draftKeys = new Set([...Object.keys(drafts.main), ...Object.keys(drafts.side).map(key => key.split("\n")[0])]);
+      // Archive membership is keyed by session ID. Check every matching tab and history
+      // record, including those outside the current view, before making a single write.
+      const activity = new Map<string, number>();
+      const record = (id: string, harness: HarnessId, cwd: string, time: number) => {
+        if (!id || keep.has(id)) return;
+        if (draftKeys.has(draftSessionKey(harness, id)) || routerPath(cwd) ||
+            routerPath(resolveTopLevelProjectCwd(cwd, workspace.worktreeSpaces))) {
+          keep.add(id);
+          return;
+        }
+        activity.set(id, Math.max(activity.get(id) ?? 0, time));
+      };
+      for (const session of state.sessions) {
+        record(session.id, session.harness, session.cwd, session.modifiedAtMs);
+      }
+      for (const tab of Object.values(state.tabs)) {
+        const id = tab.chat.sessionId;
+        if (!id) continue;
+        const hasSideWork = state.sideChats[tab.id]?.threads.some(thread =>
+          isSideChatThreadBusy(thread) || hasSideChatThreadDraft(thread) ||
+          thread.chat.pending.length || thread.queuedPrompts?.length || thread.chat.shellTasks.some(task => task.backgrounded)
+        );
+        if (tab.id === state.activeTabId || keep.has(tab.id) || groupOf(tab) || isTabBusyForSchedule(state, tab) ||
+            tabHasDraftContent(tab) || tab.chat.shellTasks.some(task => task.backgrounded) || hasSideWork) {
+          keep.add(id);
+          continue;
+        }
+        record(id, tab.harness, tab.cwd, Math.max(tab.updatedAt ?? 0, tab.task?.finished ?? 0, tab.task?.activity ?? 0));
+      }
+      const keys: string[] = [];
+      for (const [id, time] of activity) {
+        if (!keep.has(id) && time > 0 && Math.max(time, workspace.unarchivedAt?.[id] ?? 0) < cutoff) keys.push(id);
+      }
+      state.archiveSessions(keys);
+    },
 
     archiveSessions: (keys) => {
       if (keys.length === 0) return;
@@ -10730,8 +10795,9 @@ export const useApp = create<AppState>((set, get) => {
 
     deleteArchivedSession: (key) => deleteArchivedOne(key, false),
 
-    deleteAllArchivedSessions: async () => {
-      const archived = [...get().workspace.archivedIds];
+    deleteAllArchivedSessions: async (confirmedKeys) => {
+      // Automatic archiving can add sessions while the confirmation dialog is open.
+      const archived = confirmedKeys ?? get().workspace.archivedIds;
       if (archived.length === 0) return 0;
       let deleted = 0;
       let failed = 0;

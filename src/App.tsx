@@ -5,7 +5,7 @@ import { applyTheme } from "./settings";
 import { bindFileDrag } from "./ui/file-drag";
 import { TaskCenter } from "./ui/TaskCenter";
 import { SchedulesPage } from "./ui/SchedulesPage";
-import { installSchedules } from "./scheduled-messages";
+import { installSchedules, useSchedules } from "./scheduled-messages";
 import { installSleepPrevention } from "./power-guard";
 import { UsageDashboard } from "./ui/UsageDashboard";
 import { AutomationsPage } from "./ui/AutomationsPage";
@@ -157,6 +157,24 @@ export default function App() {
   useEffect(() => {
     if (booted) return installSchedules();
   }, [booted]);
+
+  useEffect(() => {
+    // The day field saves on each keystroke. Apply only the final value after Settings closes.
+    if (!booted || settingsOpen || !settings.autoArchiveEnabled) return;
+    const check = () => {
+      const { plans, ready, storageError } = useSchedules.getState();
+      if (ready && !storageError) useApp.getState().archiveInactiveSessions(plans);
+    };
+    check();
+    const off = useApp.subscribe((state, prev) => {
+      if (state.sessions !== prev.sessions) check();
+    });
+    const interval = setInterval(check, 60_000);
+    return () => {
+      clearInterval(interval);
+      off();
+    };
+  }, [booted, settingsOpen, settings.autoArchiveEnabled, settings.autoArchiveDays]);
 
   useEffect(() => installSleepPrevention(), []);
 

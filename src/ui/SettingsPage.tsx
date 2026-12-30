@@ -599,7 +599,7 @@ function buildSettingsSections(): {
       label: msg("通用"),
       subtitle: msg("配置运行环境、改动审查视图与快捷键"),
       keywords:
-        "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 自动收起 较早的会话 归档 按天数 按数量 最近活动天数 每个项目显示的会话数 防休眠 休眠 唤醒 保持唤醒 运行任务 定时任务 定时消息 sleep wake awake caffeinate schedule process collapse older sessions days count start end general harness keyboard shortcut",
+        "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 自动归档 会话 按天数 未活动天数 防休眠 休眠 唤醒 保持唤醒 运行任务 定时任务 定时消息 sleep wake awake caffeinate schedule process auto archive older sessions days start end general harness keyboard shortcut",
       icon: <IconSettings size={15} />,
     },
     {
@@ -710,7 +710,7 @@ function filterSettingsSections<
       item.subtitle.toLowerCase().includes(q) ||
       item.keywords.toLowerCase().includes(q) ||
       (item.id === "general" &&
-        `${msg("界面语言")} ${msg("自动收起较早的会话")} ${msg("最近活动天数")} ${msg("每个项目显示的会话数")} ${msg("按天数")} ${msg("按数量")} ${msg("运行任务时防止系统休眠")} ${msg("有定时任务时防止系统休眠")}`
+        `${msg("界面语言")} ${msg("自动归档会话")} ${msg("未活动天数")} ${msg("运行任务时防止系统休眠")} ${msg("有定时任务时防止系统休眠")}`
           .toLowerCase()
           .includes(q)) ||
       (item.id === "claude" &&
@@ -794,7 +794,6 @@ export function SettingsPage() {
   const SECTIONS = useMemo(buildSettingsSections, [language]);
 
   const settings = useApp((state) => state.settings);
-  const { sessionFold } = settings;
   const routerPath = useRouter(s=>s.prefs.path);
   const routerBusy = useRouter(s=>!!s.busy);
   const lastInit = useApp((state) => state.lastInit);
@@ -1326,40 +1325,25 @@ export function SettingsPage() {
                 </SettingCard>
                 <SettingCard>
                   <SettingRow
-                    title={msg("自动收起较早的会话")}
-                    description={msg("收起不会归档，仍可展开或搜索。当前、置顶、未读和需要关注的会话始终显示。")}
+                    title={msg("自动归档会话")}
+                    description={msg("将超过 {days} 天没有活动的会话移到「已归档」，可随时取消归档。", { days: settings.autoArchiveDays })}
                     control={
-                      <div role="group" aria-label={msg("自动收起较早的会话")} className="seg-track flex flex-wrap">
-                        <SelectionThumb value={sessionFold.mode} />
-                        {([["off", msg("关闭")], ["days", msg("按天数")], ["count", msg("按数量")]] as const).map(([mode, label]) => (
-                          <button
-                            key={mode}
-                            type="button"
-                            aria-pressed={sessionFold.mode === mode}
-                            onClick={() => updateSettings({ sessionFold: { ...sessionFold, mode } })}
-                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${FOCUS_RING} ${
-                              sessionFold.mode === mode
-                                ? "seg-thumb text-ink"
-                                : "text-muted hover:text-ink"
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
+                      <SettingSwitch
+                        ariaLabel={msg("自动归档会话")}
+                        checked={settings.autoArchiveEnabled}
+                        onToggle={() => updateSettings({ autoArchiveEnabled: !settings.autoArchiveEnabled })}
+                      />
                     }
                   />
-                  {sessionFold.mode !== "off" && (
+                  {settings.autoArchiveEnabled && (
                     <SettingRow
-                      title={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
-                      description={sessionFold.mode === "days"
-                        ? msg("收起超过 {days} 天没有活动的会话。", { days: sessionFold.days })
-                        : msg("按最近活动时间保留前 {count} 个会话，置顶和需要关注的会话不占名额。", { count: sessionFold.count })}
+                      title={msg("未活动天数")}
+                      description={msg("当前、置顶、未读、运行中、待确认或异常的会话不会自动归档。")}
                       control={
-                        <PositiveIntegerControl key={sessionFold.mode}
-                          label={sessionFold.mode === "days" ? msg("最近活动天数") : msg("每个项目显示的会话数")}
-                          value={sessionFold[sessionFold.mode]}
-                          onCommit={value => updateSettings({ sessionFold: { ...sessionFold, [sessionFold.mode]: value } })}
+                        <PositiveIntegerControl
+                          label={msg("未活动天数")}
+                          value={settings.autoArchiveDays}
+                          onCommit={(autoArchiveDays) => updateSettings({ autoArchiveDays })}
                         />
                       }
                     />

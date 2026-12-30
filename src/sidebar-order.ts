@@ -1,7 +1,7 @@
 import type { TabState } from "./app-store";
 import type { SessionSummary } from "./bridge/types";
 import type { HarnessId } from "./harness";
-import type { Settings, SidebarSort, WorkspaceMeta } from "./settings";
+import type { SidebarSort, WorkspaceMeta } from "./settings";
 import { msg } from "./locale";
 import { groupOf } from "./tasks";
 import { nestWorktreeSpaces, validateSpaceName } from "./worktree/worktree-form";
@@ -483,36 +483,6 @@ export function sortProjectsTabList(
 }
 
 export const DEFAULT_VISIBLE_SESSIONS = 5;
-
-/** Choose by activity across the whole project, before splitting into dates or spaces.
- * Keep the user's display order intact and always surface sessions needing attention. */
-export function olderProjectSessions(
-  entries: readonly Entry[],
-  spaces: readonly SpacePath[],
-  activeTabId: string | null,
-  rule: Settings["sessionFold"],
-  now: number,
-): Set<Entry> {
-  const counts = new Map<string, number>();
-  const older = new Set<Entry>();
-  if (rule.mode === "off") return older;
-  const candidates = entries.filter(entry => !entry.archived && !entry.pinned &&
-    (entry.status === "idle" || entry.status === "live"));
-  if (rule.mode === "days") {
-    const cutoff = now - rule.days * 86_400_000;
-    for (const entry of candidates) {
-      if (entry.time < cutoff && !(activeTabId && entry.tabId === activeTabId)) older.add(entry);
-    }
-    return older;
-  }
-  for (const entry of candidates.sort((a, b) => b.time - a.time)) {
-    const cwd = resolveTopLevelProjectCwd(entry.cwd, spaces);
-    const count = (counts.get(cwd) ?? 0) + 1;
-    counts.set(cwd, count);
-    if (count > rule.count && !(activeTabId && entry.tabId === activeTabId)) older.add(entry);
-  }
-  return older;
-}
 
 export interface VisibleSessionsResult<T> {
   visible: T[];
