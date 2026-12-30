@@ -55,7 +55,7 @@ const CODEX_RELEASES_API_URL: &str =
 const CODEX_RELEASE_URL: &str = "https://github.com/openai/codex/releases";
 
 const ANTIGRAVITY_CHANGELOG_RAW_URL: &str = "https://antigravity.google/docs/changelog.md";
-const ANTIGRAVITY_RELEASE_URL: &str = "https://antigravity.google/docs/changelog";
+const ANTIGRAVITY_RELEASE_URL: &str = "https://antigravity.google/docs/changelog/?tab=cli";
 
 const PI_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@mariozechner/pi-coding-agent/latest";
 const PI_RELEASES_API_URL: &str = "https://api.github.com/repos/badlogic/pi-mono/releases/latest";
@@ -3999,6 +3999,7 @@ mod tests {
         };
         let v = serde_json::to_value(&log).unwrap();
         assert_eq!(v["releaseUrl"], ANTIGRAVITY_RELEASE_URL);
+        assert_eq!(v["releaseUrl"], "https://antigravity.google/docs/changelog/?tab=cli");
     }
 
     #[tokio::test]

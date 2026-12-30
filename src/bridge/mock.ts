@@ -112,7 +112,7 @@ const MOCK_HARNESS_UPDATE_META: Record<
   antigravity: {
     name: "Google Antigravity",
     latest: "1.5.31",
-    releaseUrl: "https://antigravity.google/docs/changelog",
+    releaseUrl: "https://antigravity.google/docs/changelog/?tab=cli",
     notes:
       "### Antigravity CLI\n- 优化 ACP 流式会话恢复与工具权限交互\n- 提升代码检索与多步规划稳定性\n\n### 修复\n- 修复部分工作区文件监听延迟",
   },
@@ -5363,17 +5363,52 @@ ${">>>>>>> incoming"}
       limit = 50,
       skip = 0,
       targetRef = "HEAD",
+      options?: { excludeRefs?: readonly string[]; firstParent?: boolean },
     ): Promise<GitCommitLogPage> => {
       const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
       const repo = repos.find((r) => r.relPath === repoRelPath);
       if (!repo) throw { code: "bad_request", message: "无法读取提交历史" };
       const safeSkip = Math.max(0, skip);
       const safeLimit = Math.max(1, limit);
-      const history = mockBranchHistory(repo, targetRef);
+      const fullHistory = mockBranchHistory(repo, targetRef);
+      const excluded = new Set<string>();
+      for (const ref of options?.excludeRefs ?? []) {
+        try {
+          for (const commit of mockBranchHistory(repo, ref)) {
+            excluded.add(commit.hash);
+          }
+        } catch {
+          // Ignore missing optional exclude refs in mock preview.
+        }
+      }
+      let history: MockGitCommit[];
+      if (options?.firstParent && fullHistory[0]) {
+        const byHash = new Map(fullHistory.map((c) => [c.hash, c]));
+        const walked: MockGitCommit[] = [];
+        const seen = new Set<string>();
+        let cursor: MockGitCommit | undefined = fullHistory[0];
+        while (cursor && !seen.has(cursor.hash) && !excluded.has(cursor.hash)) {
+          seen.add(cursor.hash);
+          walked.push(cursor);
+          const firstParentHash: string | undefined = cursor.parents[0];
+          cursor = firstParentHash ? byHash.get(firstParentHash) : undefined;
+        }
+        history = walked;
+      } else {
+        history = excluded.size > 0
+          ? fullHistory.filter((c) => !excluded.has(c.hash))
+          : fullHistory;
+      }
       const slice = history.slice(safeSkip, safeSkip + safeLimit);
       const head = repo.commits[0]?.hash ?? null;
+      const mockCurrentUser = "Alex";
+      const hasEarlier = excluded.size > 0 && (
+        history.length === 0
+        || (history[history.length - 1]?.parents.length ?? 0) > 0
+        || Boolean(options?.firstParent && history.some((c) => c.parents.length > 1))
+      );
       return {
-        tip: history[0]?.hash ?? null,
+        tip: fullHistory[0]?.hash ?? null,
         head,
         branch: repo.branch,
         detached: repo.detached,
@@ -5390,8 +5425,11 @@ ${">>>>>>> incoming"}
           refs: c.refs.map((r) => ({ ...r })),
           pushed: c.pushed,
           isHead: c.hash === head,
+          isMine: c.authorName.trim().toLowerCase() === mockCurrentUser.toLowerCase(),
         })),
         hasMore: safeSkip + slice.length < history.length,
+        hasEarlier,
+        hasCurrentUser: true,
         hasUncommittedChanges: repo.entries.length > 0,
         operationInProgress: Boolean(repo.mergeHead),
       };

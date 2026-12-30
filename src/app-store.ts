@@ -109,7 +109,7 @@ import {
 } from "./chat/acp-thought";
 import { recordFinishedTask, removeShellTask } from "./chat/shell-tasks";
 import type { ChatState, Item, LocalAction, HarnessQuota, UserImage } from "./chat/types";
-import { extractLatestUsageTurnReply, harnessUsageToWindows, parseAcpUsageMarkdown } from "./chat/acp-usage";
+import { extractLatestUsageTurnReply, harnessUsageToInfoGroups, harnessUsageToWindows, parseAcpUsageMarkdown } from "./chat/acp-usage";
 import {
   clearMainDraft,
   clearSideChatDraft,
@@ -2306,10 +2306,12 @@ function flushEvents() {
               }
             }
             if (parsed.usage) {
+              const infoGroups = harnessUsageToInfoGroups(parsed.usage);
               harnessUsage = {
                 ...harnessUsage,
                 [tab.harness]: {
                   windows: harnessUsageToWindows(tab.harness, parsed.usage, now),
+                  ...(infoGroups.length ? { infoGroups } : {}),
                   fetchedAtMs: now,
                 },
               };
@@ -4410,7 +4412,14 @@ export const useApp = create<AppState>((set, get) => {
         const usage = await bridge.harnessUsage(harness, reason === "force");
         if (usageEpoch.get(harness) !== epoch) return;
         const fetchedAtMs = Date.now();
-        update({ windows: harnessUsageToWindows(harness, usage, fetchedAtMs), fetchedAtMs, loading: false, error: undefined });
+        const infoGroups = harnessUsageToInfoGroups(usage);
+        update({
+          windows: harnessUsageToWindows(harness, usage, fetchedAtMs),
+          infoGroups: infoGroups.length ? infoGroups : undefined,
+          fetchedAtMs,
+          loading: false,
+          error: undefined,
+        });
         saveHarnessUsage(get().harnessUsage);
       } catch (error) {
         if (usageEpoch.get(harness) !== epoch) return;

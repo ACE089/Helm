@@ -428,7 +428,9 @@
 .branch-picker:focus-visible,
 .branch-icon-btn:focus-visible,
 .branch-tabs > button:focus-visible,
+.branch-filter-pill:focus-visible,
 .branch-unpushed:focus-visible,
+.branch-history-divider-btn:focus-visible,
 .branch-commit-more:focus-visible,
 .branch-commit-copy:focus-visible,
 .branch-compare-tip-copy:focus-visible,
@@ -703,6 +705,7 @@
 }
 
 .branch-sidebar-collapse-btn {
+  align-self: flex-start;
   height: 30px;
   width: 30px;
 }
@@ -712,16 +715,25 @@
 .branch-filter-row {
   display: flex;
   flex-shrink: 0;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   padding: 10px 12px 6px;
+}
+
+.branch-filter-controls {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .branch-filter {
   display: flex;
   height: 30px;
-  min-width: 0;
-  flex: 1;
+  min-width: 150px;
+  flex: 1 1 150px;
   align-items: center;
   gap: 7px;
   border-radius: 8px;
@@ -772,6 +784,7 @@
   color: var(--ink);
 }
 
+.branch-filter-pill,
 .branch-unpushed {
   display: inline-flex;
   height: 30px;
@@ -789,13 +802,20 @@
   transition: background 110ms var(--ease-out), color 110ms var(--ease-out);
 }
 
+[data-theme="dark"] .branch-filter-pill,
 [data-theme="dark"] .branch-unpushed {
   background: color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
+.branch-filter-pill:hover,
 .branch-unpushed:hover {
   background: var(--hover);
   color: var(--ink);
+}
+
+.branch-filter-pill[aria-pressed="true"] {
+  background: var(--blue-soft);
+  color: var(--blue);
 }
 
 .branch-unpushed[aria-pressed="true"] {
@@ -822,7 +842,7 @@
   transition: background 140ms var(--ease-out);
 }
 
-.branch-commit + .branch-commit:not([data-expanded="true"])::before {
+.branch-commit-item + .branch-commit-item > .branch-commit:not([data-expanded="true"])::before {
   content: "";
   display: block;
   margin: 0 10px;
@@ -830,8 +850,47 @@
   background: var(--line);
 }
 
-.branch-commit[data-expanded="true"] + .branch-commit::before {
+.branch-commit-item:has(> .branch-commit[data-expanded="true"]) + .branch-commit-item > .branch-commit::before,
+.branch-commit-item:has(> .branch-history-divider) > .branch-commit::before {
   display: none;
+}
+
+.branch-history-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 10px 6px;
+  font-size: calc(var(--ui-size) - 2px);
+  color: var(--subtle);
+}
+
+.branch-history-divider::before,
+.branch-history-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.branch-history-divider-btn {
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  padding: 1px 6px;
+  font-size: calc(var(--ui-size) - 2px);
+  color: var(--blue);
+  cursor: pointer;
+  transition: background 100ms ease;
+}
+
+.branch-history-divider-btn:hover {
+  background: var(--blue-soft);
+}
+
+.branch-earlier-wrap {
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+  padding-top: 2px;
 }
 
 .branch-commit[data-expanded="true"] {
@@ -1395,7 +1454,9 @@
   .branch-icon-btn,
   .branch-compare-tip-copy,
   .branch-filter,
+  .branch-filter-pill,
   .branch-unpushed,
+  .branch-history-divider-btn,
   .branch-commit,
   .branch-commit-row,
   .branch-commit-more,

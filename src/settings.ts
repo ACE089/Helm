@@ -604,7 +604,18 @@ export function loadHarnessUsage(): Partial<Record<HarnessId, HarnessQuota>> {
           const label = normalizeQuotaWindowLabel(w.label);
           return label === w.label ? w : { ...w, label };
         });
-      if (windows.length) out[harness] = { windows, fetchedAtMs: saved.fetchedAtMs };
+      const infoGroups = Array.isArray(saved.infoGroups)
+        ? saved.infoGroups
+            .filter((g) => g && typeof g.name === "string" && g.name.trim() && typeof g.description === "string")
+            .map((g) => ({ name: g.name.trim(), description: g.description.trim() }))
+        : [];
+      if (windows.length || infoGroups.length) {
+        out[harness] = {
+          windows,
+          ...(infoGroups.length ? { infoGroups } : {}),
+          fetchedAtMs: saved.fetchedAtMs,
+        };
+      }
     }
     return out;
   } catch {
@@ -615,8 +626,14 @@ export function loadHarnessUsage(): Partial<Record<HarnessId, HarnessQuota>> {
 export function saveHarnessUsage(usage: Partial<Record<HarnessId, HarnessQuota>>): void {
   try {
     localStorage.setItem(HARNESS_USAGE_KEY, JSON.stringify(Object.fromEntries(
-      Object.entries(usage).flatMap(([harness, quota]) => quota?.windows.length
-        ? [[harness, { windows: quota.windows, fetchedAtMs: quota.fetchedAtMs }]] : []),
+      Object.entries(usage).flatMap(([harness, quota]) =>
+        quota && (quota.windows.length || quota.infoGroups?.length)
+          ? [[harness, {
+              windows: quota.windows,
+              ...(quota.infoGroups?.length ? { infoGroups: quota.infoGroups } : {}),
+              fetchedAtMs: quota.fetchedAtMs,
+            }]]
+          : []),
     )));
   } catch {
     // ignore storage quota errors

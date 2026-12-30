@@ -174,6 +174,18 @@ describe("filterCommits", () => {
     ]);
     expect(filterCommits(interleaved, "", "all")).toHaveLength(4);
   });
+
+  it("composes onlyMine, onlyUnpushed, and text query independently", () => {
+    const items: GitCommitItem[] = [
+      makeCommit({ hash: "a".repeat(40), shortHash: "aaaaaaa", subject: "feat: mine unpushed", authorName: "Alex", pushed: false, isMine: true }),
+      makeCommit({ hash: "b".repeat(40), shortHash: "bbbbbbb", subject: "fix: teammate unpushed", authorName: "Sam", pushed: false, isMine: false }),
+      makeCommit({ hash: "c".repeat(40), shortHash: "ccccccc", subject: "chore: mine pushed", authorName: "Alex", pushed: true, isMine: true }),
+    ];
+    expect(filterCommits(items, "", { onlyMine: true }).map((c) => c.shortHash)).toEqual(["aaaaaaa", "ccccccc"]);
+    expect(filterCommits(items, "", { onlyMine: true, onlyUnpushed: true }).map((c) => c.shortHash)).toEqual(["aaaaaaa"]);
+    expect(filterCommits(items, "pushed", { onlyMine: true }).map((c) => c.shortHash)).toEqual(["aaaaaaa", "ccccccc"]);
+    expect(filterCommits(items, "chore", { onlyMine: true }).map((c) => c.shortHash)).toEqual(["ccccccc"]);
+  });
 });
 
 describe("resolveCommitDisplayRef", () => {

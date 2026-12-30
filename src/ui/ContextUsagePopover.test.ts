@@ -275,6 +275,52 @@ describe("buildContextMeterModel", () => {
     expect(model.usedSegments.map((s) => [s.id, s.tokens])).toEqual([["used", 63_970]]);
     expect(model.tailSegment).toMatchObject({ id: "available", tokens: 194_430 });
   });
+
+  it("resolves ACP auto-compaction thresholds from AGY_CLI_AUTO_COMPACT_OVERRIDE and usage_update without leaking Claude profile caps", () => {
+    const percentModel = buildContextMeterModel({
+      contextUsage: {
+        inputTokens: 100_000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        contextWindow: 1_000_000,
+      },
+      isAcp: true,
+      profileAutoCompactWindow: 150_000,
+      acpAutoCompactOverride: { kind: "percent", value: 80 },
+    });
+    expect(percentModel.autoCompactTokens).toBe(800_000);
+    expect(percentModel.autoCompactRatio).toBeCloseTo(0.8, 5);
+
+    const clampedTokensModel = buildContextMeterModel({
+      contextUsage: {
+        inputTokens: 40_000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        contextWindow: 200_000,
+        autoCompactWindow: 160_000,
+      },
+      isAcp: true,
+      acpAutoCompactOverride: { kind: "tokens", value: 800_000 },
+    });
+    expect(clampedTokensModel.autoCompactTokens).toBe(200_000);
+    expect(clampedTokensModel.autoCompactRatio).toBeCloseTo(1, 5);
+
+    const reportedModel = buildContextMeterModel({
+      contextUsage: {
+        inputTokens: 40_000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        contextWindow: 200_000,
+        autoCompactWindow: 150_000,
+      },
+      isAcp: true,
+    });
+    expect(reportedModel.autoCompactTokens).toBe(150_000);
+    expect(reportedModel.autoCompactRatio).toBeCloseTo(0.75, 5);
+  });
 });
 
 describe("allocateMeterTicks", () => {

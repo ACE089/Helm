@@ -286,10 +286,15 @@ export interface HistoryPreviewMessage {
   text: string;
 }
 
+export interface AutoCompactOverride {
+  kind: "tokens" | "percent";
+  value: number;
+}
+
 export type SessionEvent =
   | { kind: "acp_preview"; sessionId: string; messages: HistoryPreviewMessage[] }
   | { kind: "external_subagent"; update: ExternalSubagentUpdate }
-  | { kind: "acp_ready"; sessionId: string; loaded: boolean; agentName: string | null; agentVersion: string | null; configOptions: AcpConfigOption[]; supportsImages: boolean }
+  | { kind: "acp_ready"; sessionId: string; loaded: boolean; agentName: string | null; agentVersion: string | null; configOptions: AcpConfigOption[]; supportsImages: boolean; autoCompactOverride?: AutoCompactOverride | null }
   | { kind: "acp_update"; update: unknown }
   | { kind: "acp_config"; configOptions: AcpConfigOption[] }
   | { kind: "acp_permission"; requestId: string; toolCall: unknown; options: unknown }
@@ -805,6 +810,12 @@ export interface GitCommitItem {
   refs: GitCommitRef[];
   pushed: boolean;
   isHead: boolean;
+  isMine?: boolean;
+}
+
+export interface GitCommitLogOptions {
+  excludeRefs?: readonly string[];
+  firstParent?: boolean;
 }
 
 export interface GitCommitLogPage {
@@ -817,6 +828,8 @@ export interface GitCommitLogPage {
   unpushedCommits: number;
   commits: GitCommitItem[];
   hasMore: boolean;
+  hasEarlier?: boolean;
+  hasCurrentUser?: boolean;
   hasUncommittedChanges: boolean;
   operationInProgress: boolean;
 }
@@ -1395,7 +1408,14 @@ export interface Bridge {
   gitMergeBranch(cwd: string, repoRelPath: string, plan: GitMergePlan): Promise<GitSyncResult>;
   gitPushPreview(cwd: string, repoRelPath: string, target: GitPushTarget): Promise<GitPushPreview>;
   gitPushTarget(cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string): Promise<GitSyncResult>;
-  gitCommitLog(cwd: string, repoRelPath: string, limit?: number, skip?: number, targetRef?: string): Promise<GitCommitLogPage>;
+  gitCommitLog(
+    cwd: string,
+    repoRelPath: string,
+    limit?: number,
+    skip?: number,
+    targetRef?: string,
+    options?: GitCommitLogOptions,
+  ): Promise<GitCommitLogPage>;
   gitCompareBranch(cwd: string, repoRelPath: string, baseRef: string, targetRef: string): Promise<GitBranchComparison>;
   gitCommitDetail(cwd: string, repoRelPath: string, hash: string): Promise<GitCommitDetail>;
   gitResetCommit(

@@ -498,13 +498,15 @@ export function createTauriBridge(): Bridge {
     gitPushTarget: (cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string) =>
       invoke<GitSyncResult>("git_push_target", { cwd, repoRelPath, target, expectedHead })
         .then(result => ({ ...result, output: localizeBackendMessage(result.output) })),
-    gitCommitLog: (cwd, repoRelPath, limit, skip, targetRef) =>
+    gitCommitLog: (cwd, repoRelPath, limit, skip, targetRef, options) =>
       invoke<GitCommitLogPage>("git_commit_log", {
         cwd,
         repoRelPath,
         targetRef: targetRef ?? null,
         limit: limit ?? null,
         skip: skip ?? null,
+        excludeRefs: options?.excludeRefs?.length ? [...options.excludeRefs] : null,
+        firstParent: options?.firstParent ?? false,
       }),
     gitCompareBranch: (cwd, repoRelPath, baseRef, targetRef) =>
       invoke<GitBranchComparison>("git_compare_branch", { cwd, repoRelPath, baseRef, targetRef }),

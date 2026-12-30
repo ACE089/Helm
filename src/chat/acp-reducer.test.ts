@@ -153,6 +153,29 @@ describe("ACP reducer", () => {
     expect(state).toMatchObject({ status: "idle", contextUsage: { inputTokens: 20, contextWindow: 1000 }, sessionUsage: { turns: 1, inputTokens: 10, cacheTokens: 2, outputTokens: 5 } });
   });
 
+  it("captures autoCompactOverride from acp_ready and optional autoCompactTokens from usage_update", () => {
+    let state = createChatState({ harness: "antigravity" });
+    state = reduce(state, {
+      ...ready,
+      autoCompactOverride: { kind: "percent", value: 80 },
+    });
+    expect(state.acp?.autoCompactOverride).toEqual({ kind: "percent", value: 80 });
+    state = reduce(
+      state,
+      update({
+        sessionUpdate: "usage_update",
+        used: 120_000,
+        size: 1_000_000,
+        _meta: { antigravity: { autoCompactTokens: 750_000 } },
+      }),
+    );
+    expect(state.contextUsage).toMatchObject({
+      inputTokens: 120_000,
+      contextWindow: 1_000_000,
+      autoCompactWindow: 750_000,
+    });
+  });
+
   it("adds permission options and mapped diff, then clears cancellation", () => {
     let state = createChatState({ harness: "antigravity" });
     state = reduce(state, { kind: "acp_permission", requestId: "p", toolCall: { ...tool, content: [{ type: "diff", path: "/tmp/p/hello.txt", newText: "hi" }] }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] });

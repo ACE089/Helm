@@ -6,7 +6,7 @@ import type {
 } from "../bridge/types";
 import { relativeTime } from "../format";
 import { formatGitError, orderedSwitchRefs } from "../git/branch-actions";
-import { checkoutRef, defaultReviewBase, reviewBases, reviewingCheckout } from "../git/branch-review";
+import { branchHistoryExcludes, checkoutRef, defaultReviewBase, reviewBases, reviewingCheckout } from "../git/branch-review";
 import { resolveCommitDiffBase, resolveCommitDisplayRef } from "../git/commit-history";
 import { formatDisplayPath } from "../git/path-format";
 import { msg, useUiLanguage } from "../locale";
@@ -408,6 +408,7 @@ export function GitBranchReview(props: BranchReviewProps) {
 
   const availableBases = info ? reviewBases(info, target) : [];
   const defaultBase = info ? defaultReviewBase(info, target) : null;
+  const branchExcludes = info ? branchHistoryExcludes(info, target) : [];
   const chosenBaseValid = choice.base && (isPinnedCommitRef(choice.base) || !info || availableBases.includes(choice.base));
   const base = chosenBaseValid ? choice.base! : defaultBase;
   const compare = mode === "comparison";
@@ -563,6 +564,7 @@ export function GitBranchReview(props: BranchReviewProps) {
           repo={repo}
           target={target}
           base={base}
+          branchExcludes={branchExcludes}
           compare={compare}
           comparison={comparison}
           sidebarCollapsed={sidebarCollapsed}
@@ -833,11 +835,11 @@ interface StreamSnapshot {
 }
 
 function BranchBody({
-  cwd, tabId, repo, target, base, compare, comparison, sidebarCollapsed, onToggleSidebar,
+  cwd, tabId, repo, target, base, branchExcludes, compare, comparison, sidebarCollapsed, onToggleSidebar,
   onSetSidebarCollapsed, selectBase, onSwitchToHistory, isWide, revision, aiBusy,
   onOpenFullscreen, onJumpToFile, onChanged,
 }: BranchReviewProps & {
-  repo: RepoSummary; target: string; base: string | null; compare: boolean;
+  repo: RepoSummary; target: string; base: string | null; branchExcludes: readonly string[]; compare: boolean;
   comparison: BranchComparisonState;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
@@ -845,7 +847,7 @@ function BranchBody({
   onSwitchToHistory: () => void;
   selectBase: (value: string, note?: string) => void;
 }) {
-  const history = useBranchHistory(cwd, repo.relPath, target, revision, !compare);
+  const history = useBranchHistory(cwd, repo.relPath, target, branchExcludes, revision, !compare);
   const { log, commit, detail } = history;
   const [filter, setFilter] = useState("");
   const [opened, setOpened] = useState<{ range: string; path: string } | null>(null);
@@ -1112,27 +1114,40 @@ function BranchBody({
         inert={effectiveSidebarCollapsed || undefined}
       >
         <div className="branch-filter-row">
-          {compare ? (
-            <Filter value={filter} onChange={setFilter} placeholder={msg("过滤文件")} />
-          ) : (
-            <>
-              <Filter
-                value={history.query}
-                onChange={value => history.setQuery(value)}
-                placeholder={msg("筛选提交信息、哈希或作者…")}
-              />
-              {!!log?.unpushedCommits && (
-                <button
-                  type="button" aria-pressed={history.scope === "unpushed"} className="branch-unpushed"
-                  title={msg("只显示尚未推送到远程的提交")}
-                  onClick={() => history.setScope(history.scope === "all" ? "unpushed" : "all")}
-                >
-                  <span>{msg("仅未推送")}</span>
-                  <span className="font-mono tabular-nums">{log.unpushedCommits}</span>
-                </button>
-              )}
-            </>
-          )}
+          <div className="branch-filter-controls">
+            {compare ? (
+              <Filter value={filter} onChange={setFilter} placeholder={msg("过滤文件")} />
+            ) : (
+              <>
+                <Filter
+                  value={history.query}
+                  onChange={value => history.setQuery(value)}
+                  placeholder={msg("筛选提交信息、哈希或作者…")}
+                />
+                {log?.hasCurrentUser && (
+                  <button
+                    type="button"
+                    aria-pressed={history.onlyMine}
+                    className="branch-filter-pill"
+                    title={msg("只显示当前 Git 用户的提交")}
+                    onClick={() => history.setOnlyMine(!history.onlyMine)}
+                  >
+                    <span>{msg("仅看我")}</span>
+                  </button>
+                )}
+                {!!log?.unpushedCommits && (
+                  <button
+                    type="button" aria-pressed={history.onlyUnpushed} className="branch-unpushed"
+                    title={msg("只显示尚未推送到远程的提交")}
+                    onClick={() => history.setOnlyUnpushed(!history.onlyUnpushed)}
+                  >
+                    <span>{msg("仅未推送")}</span>
+                    <span className="font-mono tabular-nums">{log.unpushedCommits}</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
           {showSidebarCollapseBtn && (
             <button
               type="button"
@@ -1168,22 +1183,61 @@ function BranchBody({
               {history.error && <Notice error retry={log ? history.loadMore : history.reload}>{history.error}</Notice>}
               {!log && !history.error && <Notice>{msg("正在读取提交历史…")}</Notice>}
               {log && !history.commits.length && (
-                <Notice>
-                  {log.commits.length ? msg("没有匹配的提交记录") : msg("当前分支还没有提交记录")}
-                </Notice>
+                log.hasEarlier ? (
+                  <Notice
+                    action={{
+                      label: history.expandingEarlier ? msg("正在读取提交历史…") : msg("查看更早历史"),
+                      onClick: history.expandEarlier,
+                    }}
+                  >
+                    {log.commits.length ? msg("当前分支没有匹配的提交记录") : msg("当前分支暂无新增提交")}
+                  </Notice>
+                ) : (
+                  <Notice>
+                    {log.commits.length ? msg("没有匹配的提交记录") : msg("当前分支还没有提交记录")}
+                  </Notice>
+                )
               )}
-              {log && history.commits.map(item => (
-                <CommitRow
-                  key={item.hash} commit={item} target={target}
-                  expanded={commit === item}
-                  select={() => selectCommit(item)}
-                >
-                  {commit === item && (
-                    history.detailError ? <Notice error retry={history.retryDetail}>{history.detailError}</Notice>
-                      : !detail ? <Notice>{msg("正在读取提交详情…")}</Notice> : fileList
-                  )}
-                </CommitRow>
-              ))}
+              {log && (() => {
+                const branchHashes = history.showEarlier ? history.branchCommitHashes : null;
+                let earlierBoundary = -1;
+                if (branchHashes && branchHashes.size > 0) {
+                  let sawBranchCommit = false;
+                  for (let i = 0; i < history.commits.length; i += 1) {
+                    if (branchHashes.has(history.commits[i].hash)) sawBranchCommit = true;
+                    else if (sawBranchCommit) {
+                      earlierBoundary = i;
+                      break;
+                    }
+                  }
+                }
+                return history.commits.map((item, idx) => (
+                  <div key={item.hash} className="branch-commit-item">
+                    {idx === earlierBoundary && (
+                      <div className="branch-history-divider">
+                        <span>{msg("以下为更早历史")}</span>
+                        <button
+                          type="button"
+                          className="branch-history-divider-btn"
+                          onClick={history.collapseEarlier}
+                        >
+                          {msg("仅看本分支")}
+                        </button>
+                      </div>
+                    )}
+                    <CommitRow
+                      commit={item} target={target}
+                      expanded={commit === item}
+                      select={() => selectCommit(item)}
+                    >
+                      {commit === item && (
+                        history.detailError ? <Notice error retry={history.retryDetail}>{history.detailError}</Notice>
+                          : !detail ? <Notice>{msg("正在读取提交详情…")}</Notice> : fileList
+                      )}
+                    </CommitRow>
+                  </div>
+                ));
+              })()}
               {history.canLoadMore && !history.error && (
                 <button
                   type="button"
@@ -1193,6 +1247,18 @@ function BranchBody({
                 >
                   {history.more ? msg("正在读取提交历史…") : msg("加载更多提交")}
                 </button>
+              )}
+              {!history.canLoadMore && log?.hasEarlier && log.commits.length > 0 && !history.error && (
+                <div className="branch-earlier-wrap">
+                  <button
+                    type="button"
+                    className="branch-load-more"
+                    disabled={history.expandingEarlier}
+                    onClick={history.expandEarlier}
+                  >
+                    {history.expandingEarlier ? msg("正在读取提交历史…") : msg("查看更早历史")}
+                  </button>
+                </div>
               )}
             </>
           )}

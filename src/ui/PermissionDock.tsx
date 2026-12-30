@@ -217,6 +217,120 @@ function handleLocalDockKey(
   }
 }
 
+const GENERIC_ACP_OPTION_NAMES: Record<string, RegExp> = {
+  allow_once: /^(?:allow(?:\s+once)?|approve|yes|permit|允许(?:一次)?)$/i,
+  allow_always: /^(?:always\s+allow|allow\s+always|始终允许)$/i,
+  reject_once: /^(?:reject(?:\s+once)?|deny|no|cancel|decline|拒绝(?:一次)?)$/i,
+  reject_always: /^(?:always\s+(?:reject|deny)|(?:reject|deny)\s+always|始终拒绝)$/i,
+};
+
+const SESSION_ALLOW_ALWAYS_NAME =
+  /^(?:(?:always\s+)?allow\s+(?:for\s+|in\s+)?(?:this\s+)?session|本会话(?:内)?(?:始终)?允许)$/i;
+
+const ACP_URL_INPUT_KEYS = [
+  "url",
+  "Url",
+  "URL",
+  "target_url",
+  "targetUrl",
+  "execute_url",
+  "executeUrl",
+  "page_url",
+  "pageUrl",
+  "navigate_url",
+  "navigateUrl",
+  "href",
+  "uri",
+  "URI",
+] as const;
+
+const MAX_ACP_PREVIEW_JSON_CHARS = 2400;
+
+export function formatAcpOptionLabel(
+  option: { optionId: string; name: string; kind: string },
+  allOptions: readonly { optionId: string; name: string; kind: string }[],
+  isTask = false,
+): string {
+  const labels: Record<string, string> = {
+    allow_once: msg("允许"),
+    allow_always: msg("始终允许"),
+    reject_once: msg("拒绝"),
+    reject_always: msg("始终拒绝"),
+  };
+  const trimmedName = option.name.trim();
+  const sameKindCount = allOptions.filter((candidate) => candidate.kind === option.kind).length;
+  if (isTask && option.kind === "allow_always" && sameKindCount === 1) {
+    return msg("本会话始终允许");
+  }
+  if (sameKindCount > 1 && trimmedName) {
+    return SESSION_ALLOW_ALWAYS_NAME.test(trimmedName) && option.kind === "allow_always"
+      ? msg("本会话始终允许")
+      : trimmedName;
+  }
+  if (option.kind === "allow_always" && SESSION_ALLOW_ALWAYS_NAME.test(trimmedName)) {
+    return msg("本会话始终允许");
+  }
+  const generic = GENERIC_ACP_OPTION_NAMES[option.kind];
+  if (!trimmedName || (generic && generic.test(trimmedName))) {
+    return labels[option.kind] ?? (trimmedName || option.optionId);
+  }
+  return trimmedName;
+}
+
+export type AcpPermissionPreview =
+  | { kind: "urls"; urls: string[] }
+  | { kind: "code"; text: string }
+  | { kind: "json"; text: string };
+
+export function extractAcpPermissionPreview(
+  request: Pick<PermissionRequest, "toolName" | "input" | "description">,
+): AcpPermissionPreview | null {
+  const input = request.input ?? {};
+  const description = request.description?.trim() ?? "";
+
+  const urls: string[] = [];
+  const pushUrl = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed || urls.includes(trimmed)) return;
+    urls.push(trimmed);
+  };
+  for (const key of ACP_URL_INPUT_KEYS) {
+    pushUrl(input[key]);
+  }
+  if (Array.isArray(input.urls)) {
+    for (const item of input.urls) pushUrl(item);
+  }
+  if (urls.length > 0) {
+    return { kind: "urls", urls };
+  }
+
+  if (request.toolName === "Read") {
+    const filePath = typeof input.file_path === "string" ? input.file_path.trim() : "";
+    if (filePath && filePath !== description) return { kind: "code", text: filePath };
+    return null;
+  }
+  if (request.toolName === "Grep") {
+    const pattern = typeof input.pattern === "string" ? input.pattern.trim() : "";
+    if (pattern && pattern !== description) return { kind: "code", text: pattern };
+    return null;
+  }
+
+  const entries = Object.entries(input).filter(([key, value]) => {
+    if (value === undefined || value === null || value === "") return false;
+    if (key === "title" && typeof value === "string" && value.trim() === description) return false;
+    return true;
+  });
+  if (entries.length === 0) return null;
+  const serialized = JSON.stringify(Object.fromEntries(entries), null, 2);
+  if (!serialized || serialized === "{}") return null;
+  const text =
+    serialized.length > MAX_ACP_PREVIEW_JSON_CHARS
+      ? `${serialized.slice(0, MAX_ACP_PREVIEW_JSON_CHARS)}…`
+      : serialized;
+  return { kind: "json", text };
+}
+
 function AcpDock({ request }: { request: PermissionRequest }) {
   const target = useContext(DockTargetContext);
   const isTask = Boolean(target.task);
@@ -231,14 +345,12 @@ function AcpDock({ request }: { request: PermissionRequest }) {
   const approve = () => { if (allow) void respond(request.requestId, allow.optionId); };
   const deny = () => { if (reject) void respond(request.requestId, reject.optionId); };
   useDockKeys(approve, deny, !isSideChat);
-  const labels: Record<string, string> = {
-    allow_once: msg("允许"),
-    allow_always: msg("始终允许"),
-    reject_once: msg("拒绝"),
-    reject_always: msg("始终拒绝"),
-  };
   const ordered = [...options].sort((a, b) => Number(!a.kind.startsWith("reject")) - Number(!b.kind.startsWith("reject")));
   const input = request.input;
+  const extraPreview =
+    request.toolName === "Bash" || request.toolName === "Edit" || request.toolName === "Write"
+      ? null
+      : extractAcpPermissionPreview(request);
   return (
     <Frame
       title={msg("需要确认 · {tool}", { tool: request.toolName })}
@@ -251,18 +363,40 @@ function AcpDock({ request }: { request: PermissionRequest }) {
         <div className="rounded-[10px] border border-line bg-code-block px-3 py-2 whitespace-pre-wrap break-all font-mono text-code text-ink">$ {String(input.command ?? "")}</div>
       ) : request.toolName === "Edit" || request.toolName === "Write" ? (
         <DiffPreview oldText={String(input.old_string ?? "")} newText={String(input.new_string ?? input.content ?? "")} file={String(input.file_path ?? "")} />
-      ) : request.description ? <div className="text-ui text-muted">{request.description}</div> : null}
+      ) : (
+        <>
+          {request.description && <div className="text-ui text-muted">{request.description}</div>}
+          {extraPreview?.kind === "urls" ? (
+            <div className="space-y-1 rounded-[10px] border border-line bg-code-block px-3 py-2 font-mono text-code text-ink">
+              {extraPreview.urls.map((url) => (
+                <div key={url} className="whitespace-pre-wrap break-all">
+                  {url}
+                </div>
+              ))}
+            </div>
+          ) : extraPreview?.kind === "code" ? (
+            <div className="rounded-[10px] border border-line bg-code-block px-3 py-2 whitespace-pre-wrap break-all font-mono text-code text-ink">
+              {extraPreview.text}
+            </div>
+          ) : extraPreview?.kind === "json" ? (
+            <pre className="max-h-36 overflow-auto rounded-[10px] border border-line bg-code-block p-2.5 font-mono text-code text-ink">
+              {extraPreview.text}
+            </pre>
+          ) : null}
+        </>
+      )}
       {!ordered.length && isTask && target.tabId && <button className="self-end text-blue" onClick={() => useApp.getState().selectTab(target.tabId!)}>{msg("在原会话处理")}</button>}
       <div className="flex flex-wrap justify-end gap-2">
         {ordered.map((option) => {
           const primary = option === allow;
-          return <button key={option.optionId} type="button" onClick={() => void respond(request.requestId, option.optionId)}
+          const label = formatAcpOptionLabel(option, ordered, isTask);
+          return <button key={option.optionId} type="button" title={option.name !== label ? option.name : undefined} onClick={() => void respond(request.requestId, option.optionId)}
             className={primary
-              ? "inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
-              : "inline-flex items-center gap-1.5 rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"}>
-            <span>{isTask && option.kind === "allow_always" ? msg("本会话始终允许") : labels[option.kind] ?? option.name}</span>
-            {!isTask && !isSideChat && option === allow && <span className="text-code-sm opacity-70">Enter</span>}
-            {!isTask && !isSideChat && option === reject && <span className="text-code-sm text-muted">Esc</span>}
+              ? "inline-flex max-w-full items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
+              : "inline-flex max-w-full items-center gap-1.5 rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"}>
+            <span className="truncate">{label}</span>
+            {!isTask && !isSideChat && option === allow && <span className="shrink-0 text-code-sm opacity-70">Enter</span>}
+            {!isTask && !isSideChat && option === reject && <span className="shrink-0 text-code-sm text-muted">Esc</span>}
           </button>;
         })}
       </div>

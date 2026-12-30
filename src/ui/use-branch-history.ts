@@ -3,60 +3,107 @@ import { bridge } from "../bridge";
 import type { GitBranchComparison, GitCommitDetail, GitCommitLogPage } from "../bridge/types";
 import { formatGitError } from "../git/branch-actions";
 import { appendHistoryPage } from "../git/branch-review";
-import { filterCommits, type CommitFilterScope } from "../git/commit-history";
+import { filterCommits } from "../git/commit-history";
 
 const PAGE_SIZE = 40;
 
 // The owner is keyed by repository and branch. Keep the loaded pages and filters
 // when switching to a comparison, but never append a page from a moved ref.
-export function useBranchHistory(cwd: string, rel: string, target: string, revision: number, active: boolean) {
+export function useBranchHistory(
+  cwd: string,
+  rel: string,
+  target: string,
+  branchExcludes: readonly string[],
+  revision: number,
+  active: boolean,
+) {
   const [log, setLog] = useState<GitCommitLogPage | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [more, setMore] = useState(false);
+  const [showEarlier, setShowEarlier] = useState(false);
+  const [expandingEarlier, setExpandingEarlier] = useState(false);
+  const [branchCommitHashes, setBranchCommitHashes] = useState<ReadonlySet<string> | null>(null);
   const [query, setQuery] = useState("");
-  const [scope, setScope] = useState<CommitFilterScope>("all");
+  const [onlyUnpushed, setOnlyUnpushed] = useState(false);
+  const [onlyMine, setOnlyMine] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [details, setDetails] = useState<Map<string, GitCommitDetail>>(() => new Map());
   const [detailError, setDetailError] = useState<{ hash: string; message: string } | null>(null);
   const generation = useRef(0);
-  const loadedRevision = useRef<number | null>(null);
+  const loadedKey = useRef<string | null>(null);
 
-  const reload = useCallback(async () => {
+  const excludeKey = branchExcludes.join("\0");
+  const excludeList = useMemo(
+    () => (excludeKey ? excludeKey.split("\0") : []),
+    [excludeKey],
+  );
+  const useBranchScope = !showEarlier && excludeList.length > 0;
+  const queryKey = JSON.stringify([revision, showEarlier, excludeKey]);
+
+  const reload = useCallback(async (opts?: { preserveRows?: boolean }) => {
     const seq = ++generation.current;
+    const preserve = Boolean(opts?.preserveRows);
     setLoading(true);
+    if (preserve) setExpandingEarlier(true);
     setMore(false);
     setError("");
     setDetailError(null);
+    const logOptions = useBranchScope
+      ? { excludeRefs: excludeList, firstParent: true }
+      : undefined;
     try {
-      const page = await bridge.gitCommitLog(cwd, rel, PAGE_SIZE, 0, target);
+      const page = await bridge.gitCommitLog(cwd, rel, PAGE_SIZE, 0, target, logOptions);
       if (seq !== generation.current) return;
-      loadedRevision.current = revision;
+      loadedKey.current = queryKey;
       setLog(page);
       setDetails(new Map());
-      if (!page.unpushedCommits) setScope("all");
+      if (!page.unpushedCommits) setOnlyUnpushed(false);
+      if (!page.hasCurrentUser) setOnlyMine(false);
       setSelected(prev => page.commits.some(c => c.hash === prev) ? prev : null);
     } catch (err) {
       if (seq === generation.current) {
         setError(formatGitError(err));
-        setLog(null);
+        if (!preserve) setLog(null);
       }
     } finally {
-      if (seq === generation.current) setLoading(false);
+      if (seq === generation.current) {
+        setLoading(false);
+        setExpandingEarlier(false);
+      }
     }
-  }, [cwd, rel, target, revision]);
+  }, [cwd, rel, target, useBranchScope, excludeList, queryKey]);
 
   useEffect(() => {
-    if (active && loadedRevision.current !== revision) void reload();
-  }, [active, reload, revision]);
+    if (active && loadedKey.current !== queryKey) {
+      void reload({ preserveRows: expandingEarlier });
+    }
+  }, [active, reload, queryKey, expandingEarlier]);
+
+  const expandEarlier = useCallback(() => {
+    if (showEarlier || expandingEarlier) return;
+    setBranchCommitHashes(log && !log.hasMore ? new Set(log.commits.map(c => c.hash)) : null);
+    setExpandingEarlier(true);
+    setShowEarlier(true);
+  }, [showEarlier, expandingEarlier, log]);
+
+  const collapseEarlier = useCallback(() => {
+    if (!showEarlier || expandingEarlier) return;
+    setBranchCommitHashes(null);
+    setExpandingEarlier(true);
+    setShowEarlier(false);
+  }, [showEarlier, expandingEarlier]);
 
   const loadMore = async () => {
     if (!log?.hasMore || loading || more) return;
     const seq = generation.current;
     setMore(true);
     setError("");
+    const logOptions = useBranchScope
+      ? { excludeRefs: excludeList, firstParent: true }
+      : undefined;
     try {
-      const page = await bridge.gitCommitLog(cwd, rel, PAGE_SIZE, log.commits.length, target);
+      const page = await bridge.gitCommitLog(cwd, rel, PAGE_SIZE, log.commits.length, target, logOptions);
       if (seq !== generation.current) return;
       const merged = appendHistoryPage(log, page);
       if (merged) setLog(merged);
@@ -68,7 +115,10 @@ export function useBranchHistory(cwd: string, rel: string, target: string, revis
     }
   };
 
-  const commits = useMemo(() => filterCommits(log?.commits ?? [], query, scope), [log, query, scope]);
+  const commits = useMemo(
+    () => filterCommits(log?.commits ?? [], query, { onlyUnpushed, onlyMine }),
+    [log, query, onlyUnpushed, onlyMine],
+  );
   const commit = selected ? commits.find(c => c.hash === selected) : undefined;
   const hash = commit?.hash;
   const detail = hash ? details.get(hash) : undefined;
@@ -91,13 +141,15 @@ export function useBranchHistory(cwd: string, rel: string, target: string, revis
     return () => { cancelled = true; };
   }, [cwd, rel, active, hash, detail, retry, loading]);
 
-  const canLoadMore = log?.hasMore && (scope === "all" ||
-    log.commits.filter(c => !c.pushed).length < log.unpushedCommits);
+  const canLoadMore = Boolean(log?.hasMore && (!onlyUnpushed ||
+    log.commits.filter(c => !c.pushed).length < log.unpushedCommits));
   return {
-    log, loading, error, reload, more, canLoadMore, loadMore, commits, commit,
-    detail, detailError: detailError?.hash === hash ? detailError?.message : null,
+    log, loading, error, reload: () => void reload(), more, canLoadMore, loadMore,
+    showEarlier, expandingEarlier, branchCommitHashes, expandEarlier, collapseEarlier,
+    commits, commit, detail,
+    detailError: detailError?.hash === hash ? detailError?.message : null,
     retryDetail: () => setRetry(n => n + 1),
-    query, setQuery, scope, setScope, setSelected,
+    query, setQuery, onlyUnpushed, setOnlyUnpushed, onlyMine, setOnlyMine, setSelected,
   };
 }
 

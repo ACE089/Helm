@@ -1262,6 +1262,7 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
         agent_version: result["thread"]["cliVersion"].as_str().map(str::to_owned),
         config_options: json!(options),
         supports_images,
+        auto_compact_override: None,
     });
     shared.ready.send_replace(ReadyState::Ready);
     Ok(())

@@ -392,5 +392,12 @@
   "作为参照的分支 · {ref}": ["Reference branch for comparison · {ref}","比較の基準となるブランチ · {ref}","비교 기준 브랜치 · {ref}"],
   "互换上下分支": ["Swap branches","上下のブランチを入れ替え","위아래 브랜치 맞바꾸기"],
   "收起右侧 Diff": ["Hide diff panel","Diff パネルを閉じる","Diff 패널 숨기기"],
-  "拖动调整宽度，向右拉至边缘可收起右侧 Diff": ["Drag to resize; drag to the right edge to hide the diff panel","ドラッグして幅を調整。右端まで引くと Diff パネルを閉じます","드래그하여 너비 조절, 오른쪽 끝까지 당기면 Diff 패널 숨김"]
+  "拖动调整宽度，向右拉至边缘可收起右侧 Diff": ["Drag to resize; drag to the right edge to hide the diff panel","ドラッグして幅を調整。右端まで引くと Diff パネルを閉じます","드래그하여 너비 조절, 오른쪽 끝까지 당기면 Diff 패널 숨김"],
+  "仅看我": ["Mine","自分のみ","내 커밋만"],
+  "只显示当前 Git 用户的提交": ["Show only commits by the current Git user","現在の Git ユーザーのコミットのみ表示","현재 Git 사용자의 커밋만 표시"],
+  "查看更早历史": ["Show earlier history","以前の履歴を表示","이전 기록 보기"],
+  "以下为更早历史": ["Earlier history below","以下は以前の履歴","아래는 이전 기록"],
+  "仅看本分支": ["This branch only","このブランチのみ","이 브랜치만 보기"],
+  "当前分支暂无新增提交": ["No new commits on this branch yet","このブランチにはまだ新しいコミットがありません","이 브랜치에 아직 새 커밋이 없습니다"],
+  "当前分支没有匹配的提交记录": ["No matching commits on this branch","このブランチに一致するコミットがありません","이 브랜치에 일치하는 커밋이 없습니다"]
 }

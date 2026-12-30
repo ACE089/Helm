@@ -1,5 +1,45 @@
 import type { GitBranchInfo, GitCommitLogPage, GitCommitFileStat, RepoFileChange, RepoSummary } from "../bridge/types";
-import { COMMON_BASE_BRANCH_NAMES, orderedBaseRefs } from "./branch-actions";
+import { COMMON_BASE_BRANCH_NAMES, orderedBaseRefs, remoteShortName } from "./branch-actions";
+
+const TRUNK_BRANCH_NAMES = new Set(["main", "master", "dev", "develop"]);
+
+function branchShortName(ref: string): string {
+  if (ref.startsWith("refs/heads/")) return ref.slice("refs/heads/".length);
+  if (ref.startsWith("refs/remotes/")) return remoteShortName(ref);
+  return ref;
+}
+
+/**
+ * Integration/trunk refs to exclude when showing only commits introduced by a feature branch.
+ * Returns an empty list when already viewing a trunk/default branch or detached HEAD.
+ */
+export function branchHistoryExcludes(info: GitBranchInfo, target: string): string[] {
+  if (!target || target === "HEAD") return [];
+  const defaultRefs = [info.defaultBase, ...info.defaultBranches].filter((ref): ref is string => Boolean(ref));
+  const trunkNames = new Set<string>(TRUNK_BRANCH_NAMES);
+  for (const ref of defaultRefs) {
+    trunkNames.add(branchShortName(ref));
+  }
+  const targetShort = branchShortName(target);
+  if (defaultRefs.includes(target) || trunkNames.has(targetShort)) {
+    return [];
+  }
+  const candidates = new Set<string>([
+    ...info.localBranches,
+    ...info.remoteBranches,
+    ...defaultRefs,
+  ]);
+  const excludes: string[] = [];
+  for (const ref of candidates) {
+    if (ref === target) continue;
+    const short = branchShortName(ref);
+    if (short === targetShort) continue;
+    if (defaultRefs.includes(ref) || trunkNames.has(short)) {
+      excludes.push(ref);
+    }
+  }
+  return excludes.sort();
+}
 
 export function checkoutRef(repo: Pick<RepoSummary, "branch" | "detached">): string {
   return repo.detached ? "HEAD" : `refs/heads/${repo.branch}`;

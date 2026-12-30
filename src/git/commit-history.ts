@@ -13,6 +13,11 @@ export const EMPTY_TREE_SHA256 =
 
 export type CommitFilterScope = "all" | "unpushed";
 
+export interface CommitFilterOptions {
+  onlyUnpushed?: boolean;
+  onlyMine?: boolean;
+}
+
 export interface ResetPlan {
   canReset: boolean;
   reason: "missing" | "root" | null;
@@ -163,9 +168,17 @@ export function canRevertCommit(commit: Pick<GitCommitItem, "parents">): RevertC
 export function filterCommits(
   commits: readonly GitCommitItem[],
   query: string,
-  scope: CommitFilterScope = "all",
+  scopeOrOptions: CommitFilterScope | CommitFilterOptions = "all",
 ): GitCommitItem[] {
-  const scoped = scope === "unpushed" ? commits.filter((c) => !c.pushed) : [...commits];
+  const onlyUnpushed = typeof scopeOrOptions === "string"
+    ? scopeOrOptions === "unpushed"
+    : Boolean(scopeOrOptions.onlyUnpushed);
+  const onlyMine = typeof scopeOrOptions === "string"
+    ? false
+    : Boolean(scopeOrOptions.onlyMine);
+  const scoped = commits.filter(
+    (c) => (!onlyUnpushed || !c.pushed) && (!onlyMine || Boolean(c.isMine)),
+  );
   const q = query.trim().toLowerCase();
   if (!q) return scoped;
   return scoped.filter(

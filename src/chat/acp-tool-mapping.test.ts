@@ -25,6 +25,7 @@ describe("ACP tool mapping", () => {
     expect(mapAcpToolCall({ kind: "read", locations: [{ path: "a" }] })).toMatchObject({ name: "Read", input: { file_path: "a" } });
     expect(mapAcpToolCall({ kind: "search", rawInput: { Query: "q" } })).toMatchObject({ name: "Grep", input: { pattern: "q" } });
     expect(mapAcpToolCall({ kind: "fetch", rawInput: { Url: "u" } })).toMatchObject({ name: "WebFetch", input: { url: "u" } });
+    expect(mapAcpToolCall({ kind: "fetch", rawInput: { target_url: "https://example.com/page" } })).toMatchObject({ name: "WebFetch", input: { url: "https://example.com/page" } });
     expect(mapAcpToolCall({ kind: "other", name: "custom", title: "t", rawInput: { x: 1 } })).toMatchObject({ name: "custom", input: { title: "t", x: 1 } });
   });
 });

@@ -158,6 +158,7 @@ export function ContextUsageTrigger({
     isAcp: isAcp(tab.harness),
     profileContextWindow: activeProfile?.contextWindow,
     profileAutoCompactWindow: activeProfile?.autoCompactWindow,
+    acpAutoCompactOverride: tab.chat.acp?.autoCompactOverride,
   });
   const hasKnownMeter = model.hasReport && model.contextLimit != null && model.pctValue != null;
 

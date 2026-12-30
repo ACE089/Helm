@@ -16,6 +16,8 @@ export function QuotaPanel({ harness, title = true }: { harness: HarnessId; titl
   const refresh = () => void refreshHarnessQuota(harness);
   const now = useNow(30_000);
   const windows = quota?.windows ?? [];
+  const infoGroups = quota?.infoGroups ?? [];
+  const hasContent = windows.length > 0 || infoGroups.length > 0;
   const loading = quota?.loading === true;
   const error = loading ? undefined : quota?.error;
   const age = quota?.fetchedAtMs ? relativeTime(quota.fetchedAtMs, Math.max(now, quota.fetchedAtMs)) : null;
@@ -25,7 +27,7 @@ export function QuotaPanel({ harness, title = true }: { harness: HarnessId; titl
       <div className="flex min-h-6 items-center gap-2">
         {title && <span className="text-[12.5px] font-medium text-muted">{msg("剩余额度")}</span>}
         <span role="status" className="ml-auto text-[11.5px] text-subtle">
-          {loading ? (windows.length ? msg("正在更新…") : msg("正在查询额度…")) : error ? null : age ? msg("{age}更新", { age }) : null}
+          {loading ? (hasContent ? msg("正在更新…") : msg("正在查询额度…")) : error ? null : age ? msg("{age}更新", { age }) : null}
         </span>
         <button
           type="button"
@@ -40,9 +42,23 @@ export function QuotaPanel({ harness, title = true }: { harness: HarnessId; titl
             : <IconRefresh size={13} />}
         </button>
       </div>
-      {windows.length > 0 ? (
+      {hasContent ? (
         <div className={`mt-2 transition-opacity ${loading || error ? "opacity-50" : ""}`}>
-          <QuotaRows harness={harness} windows={windows} />
+          {windows.length > 0 && <QuotaRows harness={harness} windows={windows} />}
+          {infoGroups.length > 0 && (
+            <div className={windows.length > 0 ? "mt-3 space-y-2 border-t border-line/60 pt-3" : "space-y-2"}>
+              {infoGroups.map((group) => (
+                <div key={group.name} className="space-y-0.5">
+                  <div className="truncate text-[12.5px] font-medium text-ink">{group.name}</div>
+                  {group.description && (
+                    <div className="whitespace-pre-line text-[12px] leading-[1.5] text-muted [overflow-wrap:anywhere]">
+                      {group.description}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       ) : loading ? (
         <div className="mt-2 animate-pulse space-y-3" aria-hidden="true">
@@ -59,7 +75,7 @@ export function QuotaPanel({ harness, title = true }: { harness: HarnessId; titl
       {error && (
         <div className="mt-2 text-[12px] leading-[1.5]">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-warn">{windows.length && age ? msg("更新失败 · 数据来自{age}", { age }) : msg("查询失败")}</span>
+            <span className="text-warn">{hasContent && age ? msg("更新失败 · 数据来自{age}", { age }) : msg("查询失败")}</span>
             <button type="button" onClick={refresh} className="shrink-0 text-blue hover:underline">{msg("重试")}</button>
           </div>
           <div className="mt-0.5 text-muted [overflow-wrap:anywhere]">{error}</div>

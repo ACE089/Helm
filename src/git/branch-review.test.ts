@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GitBranchInfo, GitCommitFileStat, GitCommitLogPage } from "../bridge/types";
 import {
   appendHistoryPage,
+  branchHistoryExcludes,
   checkoutRef,
   defaultReviewBase,
   reviewBases,
@@ -102,6 +103,47 @@ describe("branch review helpers", () => {
     });
     expect(reviewBases(single, "refs/heads/main")).toEqual([]);
     expect(defaultReviewBase(single, "refs/heads/main")).toBeNull();
+  });
+
+  it("computes branchHistoryExcludes for feature branches while showing full history on trunk branches", () => {
+    const info = makeBranchInfo({
+      localBranches: ["refs/heads/main", "refs/heads/dev", "refs/heads/feat/login", "refs/heads/fix/header"],
+      remoteBranches: ["refs/remotes/origin/main", "refs/remotes/origin/dev", "refs/remotes/origin/feat/login"],
+    });
+
+    // Feature branch excludes trunk refs (both local & remote) without excluding itself, its tracking ref, or sibling feature branches.
+    expect(branchHistoryExcludes(info, "refs/heads/feat/login")).toEqual([
+      "refs/heads/dev",
+      "refs/heads/main",
+      "refs/remotes/origin/dev",
+      "refs/remotes/origin/main",
+    ]);
+    expect(branchHistoryExcludes(info, "refs/remotes/origin/feat/login")).toEqual([
+      "refs/heads/dev",
+      "refs/heads/main",
+      "refs/remotes/origin/dev",
+      "refs/remotes/origin/main",
+    ]);
+
+    // Trunk branches and detached HEAD show full history directly.
+    expect(branchHistoryExcludes(info, "refs/heads/main")).toEqual([]);
+    expect(branchHistoryExcludes(info, "refs/remotes/origin/main")).toEqual([]);
+    expect(branchHistoryExcludes(info, "refs/heads/dev")).toEqual([]);
+    expect(branchHistoryExcludes(info, "refs/remotes/origin/dev")).toEqual([]);
+    expect(branchHistoryExcludes(info, "HEAD")).toEqual([]);
+
+    // Custom default trunk branch is respected too.
+    const customTrunk = makeBranchInfo({
+      localBranches: ["refs/heads/release", "refs/heads/feat/a"],
+      remoteBranches: ["refs/remotes/origin/release"],
+      defaultBranches: ["refs/remotes/origin/release"],
+      defaultBase: "refs/remotes/origin/release",
+    });
+    expect(branchHistoryExcludes(customTrunk, "refs/heads/feat/a")).toEqual([
+      "refs/heads/release",
+      "refs/remotes/origin/release",
+    ]);
+    expect(branchHistoryExcludes(customTrunk, "refs/heads/release")).toEqual([]);
   });
 
   it("maps commit file stats to single-repo and multi-repo workspace paths", () => {

@@ -1,7 +1,7 @@
 import type { HarnessUsage } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import { msg } from "../locale";
-import type { Item, RateLimitWindow } from "./types";
+import type { Item, QuotaInfoGroup, RateLimitWindow } from "./types";
 
 type UsageGroup = HarnessUsage["groups"][number];
 type UsageBucket = UsageGroup["buckets"][number];
@@ -72,6 +72,20 @@ export function formatQuotaBucketLabel(bucket: UsageBucket, tag?: string): strin
     if (formatted) return formatted;
   }
   return normalizeQuotaWindowLabel(bucket.name, tag);
+}
+
+export function harnessUsageToInfoGroups(usage: HarnessUsage): QuotaInfoGroup[] {
+  const out: QuotaInfoGroup[] = [];
+  for (const group of usage.groups) {
+    if (group.buckets.length > 0) continue;
+    const name = group.name.trim();
+    if (!name) continue;
+    out.push({
+      name,
+      description: group.description?.trim() ?? "",
+    });
+  }
+  return out;
 }
 
 export function harnessUsageToWindows(
@@ -159,10 +173,32 @@ export function parseAcpUsageMarkdown(report: string): ParsedAcpUsage {
   const result: ParsedAcpUsage = {};
   const groups: UsageGroup[] = [];
   let currentGroup: UsageGroup | null = null;
+  let currentNotes: string[] = [];
+
+  const finalizeCurrentGroup = () => {
+    if (!currentGroup) return;
+    if (currentGroup.buckets.length > 0) {
+      groups.push(currentGroup);
+    } else {
+      if (currentNotes.length > 0) {
+        const joined = currentNotes.join("\n");
+        currentGroup.description = currentGroup.description
+          ? `${currentGroup.description}\n${joined}`
+          : joined;
+      }
+      if (currentGroup.description?.trim()) {
+        groups.push(currentGroup);
+      }
+    }
+    currentGroup = null;
+    currentNotes = [];
+  };
 
   for (const rawLine of report.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
+    const trimmedEnd = rawLine.trimEnd();
+    const trimmed = trimmedEnd.trimStart();
     if (!trimmed) continue;
+    const indent = trimmedEnd.length - trimmed.length;
 
     const contextMatch = trimmed.match(/^-\s*Context:\s*([\d,]+)\s*\/\s*([\d,]+)\s*tokens\b/i);
     if (contextMatch) {
@@ -215,27 +251,38 @@ export function parseAcpUsageMarkdown(report: string): ParsedAcpUsage {
       continue;
     }
 
-    const groupMatch = trimmed.match(/^-\s*\*\*([^*]+)\*\*(?::\s*(.*))?$/);
-    if (groupMatch) {
-      const name = groupMatch[1].trim();
-      if (name) {
-        const description = groupMatch[2]?.trim() || null;
-        currentGroup = { name, description, buckets: [] };
-        groups.push(currentGroup);
+    if (indent < 2) {
+      const groupMatch = trimmed.match(/^-\s*\*\*([^*]+)\*\*(?::\s*(.*))?$/);
+      if (groupMatch) {
+        finalizeCurrentGroup();
+        const name = groupMatch[1].trim();
+        if (name) {
+          const description = groupMatch[2]?.trim() || null;
+          currentGroup = { name, description, buckets: [] };
+        }
       }
       continue;
     }
 
     if (currentGroup && /^-\s+/.test(trimmed)) {
-      const body = trimmed.replace(/^-\s+/, "");
+      const body = trimmed.replace(/^-\s+/, "").trim();
       const colonIdx = body.indexOf(":");
-      if (colonIdx <= 0) continue;
+      if (colonIdx <= 0) {
+        if (body) currentNotes.push(body);
+        continue;
+      }
       const label = body.slice(0, colonIdx).trim();
       const rest = body.slice(colonIdx + 1).trim();
       const pctMatch = rest.match(/^([\d.]+)%(?:\s*\(resets\s+([^)]+)\))?/i);
-      if (!pctMatch) continue;
+      if (!pctMatch) {
+        if (body) currentNotes.push(body);
+        continue;
+      }
       const pct = Number.parseFloat(pctMatch[1]);
-      if (!Number.isFinite(pct)) continue;
+      if (!Number.isFinite(pct)) {
+        if (body) currentNotes.push(body);
+        continue;
+      }
       const remainingFraction = Math.max(0, Math.min(1, pct / 100));
       const resetTime = pctMatch[2] ? (normalizeAcpResetTime(pctMatch[2]) ?? null) : null;
       const windowKind = inferUsageWindow(label) ?? null;
@@ -250,9 +297,9 @@ export function parseAcpUsageMarkdown(report: string): ParsedAcpUsage {
     }
   }
 
-  const nonEmptyGroups = groups.filter((group) => group.buckets.length > 0);
-  if (nonEmptyGroups.length > 0) {
-    result.usage = { groups: nonEmptyGroups };
+  finalizeCurrentGroup();
+  if (groups.length > 0) {
+    result.usage = { groups };
   }
   return result;
 }

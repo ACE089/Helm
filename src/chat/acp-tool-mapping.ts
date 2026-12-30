@@ -60,7 +60,10 @@ export function mapAcpToolCall(call: Record<string, unknown>, previous?: ToolBlo
     input = { ...oldInput, pattern: string(raw.Query, raw.query, raw.pattern, oldInput.pattern, title) ?? "" };
   } else if (toolKind === "fetch") {
     name = "WebFetch";
-    input = { ...oldInput, url: string(raw.Url, raw.url, oldInput.url, title) ?? "" };
+    input = {
+      ...oldInput,
+      url: string(raw.Url, raw.url, raw.URI, raw.uri, raw.target_url, raw.targetUrl, oldInput.url, title) ?? "",
+    };
   } else {
     input = { ...oldInput, ...(title !== undefined ? { title } : {}), ...raw };
   }

@@ -60,6 +60,7 @@ pub struct GitCommitItem {
     pub refs: Vec<GitCommitRef>,
     pub pushed: bool,
     pub is_head: bool,
+    pub is_mine: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -74,6 +75,8 @@ pub struct GitCommitLogPage {
     pub unpushed_commits: u32,
     pub commits: Vec<GitCommitItem>,
     pub has_more: bool,
+    pub has_earlier: bool,
+    pub has_current_user: bool,
     pub has_uncommitted_changes: bool,
     pub operation_in_progress: bool,
 }
@@ -303,6 +306,7 @@ struct ParsedCommitHeader {
     short_hash: String,
     parents: Vec<String>,
     author_name: String,
+    author_email: String,
     authored_at_ms: i64,
     subject: String,
     body: String,
@@ -313,7 +317,7 @@ fn parse_commit_record(record: &str) -> Option<ParsedCommitHeader> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut parts = trimmed.splitn(7, '\x1f');
+    let mut parts = trimmed.splitn(8, '\x1f');
     let hash = parts.next()?.trim().to_ascii_lowercase();
     if hash.is_empty() {
         return None;
@@ -321,6 +325,7 @@ fn parse_commit_record(record: &str) -> Option<ParsedCommitHeader> {
     let short_hash = parts.next()?.trim().to_string();
     let raw_parents = parts.next().unwrap_or("");
     let author_name = parts.next().unwrap_or("").to_string();
+    let author_email = parts.next().unwrap_or("").trim().to_string();
     let timestamp_secs = parts
         .next()
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -337,10 +342,65 @@ fn parse_commit_record(record: &str) -> Option<ParsedCommitHeader> {
         short_hash,
         parents,
         author_name,
+        author_email,
         authored_at_ms: timestamp_secs.saturating_mul(1_000),
         subject,
         body,
     })
+}
+
+async fn resolve_current_user(git_bin: &Path, repo: &Path) -> (Option<String>, Option<String>) {
+    let res = run_git(
+        git_bin,
+        repo,
+        &[
+            "--no-optional-locks",
+            "config",
+            "--get-regexp",
+            r"^user\.(name|email)$",
+        ],
+        QUERY_TIMEOUT,
+    )
+    .await;
+    if res.exit_code != 0 {
+        return (None, None);
+    }
+    let mut name = None;
+    let mut email = None;
+    for line in res.stdout_lossy().lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("user.name") {
+            name = Some(trimmed.to_string());
+        } else if key.eq_ignore_ascii_case("user.email") {
+            email = Some(trimmed.to_string());
+        }
+    }
+    (name, email)
+}
+
+fn commit_matches_current_user(
+    author_name: &str,
+    author_email: &str,
+    me_name: Option<&str>,
+    me_email: Option<&str>,
+) -> bool {
+    if let Some(email) = me_email {
+        if !author_email.is_empty() && author_email.trim().eq_ignore_ascii_case(email) {
+            return true;
+        }
+    }
+    if let Some(name) = me_name {
+        if !author_name.trim().is_empty() && author_name.trim().eq_ignore_ascii_case(name) {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_ref_decorations(
@@ -578,7 +638,7 @@ async fn comparison_tip(
             "log",
             "-1",
             "--no-show-signature",
-            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f",
             &format!("{revision}^{{commit}}"),
             "--",
         ],
@@ -648,12 +708,14 @@ pub async fn log_page(
     limit: Option<u32>,
     skip: Option<u32>,
     target_ref: Option<&str>,
+    exclude_refs: Option<&[String]>,
+    first_parent: bool,
 ) -> Result<GitCommitLogPage, GitError> {
     let repo = checked_repo(cwd, repo_rel_path)?;
     let limit = limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT);
     let skip = skip.unwrap_or(0);
 
-    let (status_res, op_res) = tokio::join!(
+    let (status_res, op_res, (me_name, me_email)) = tokio::join!(
         run_git(
             git_bin,
             &repo,
@@ -668,6 +730,7 @@ pub async fn log_page(
             QUERY_TIMEOUT,
         ),
         has_operation_in_progress(git_bin, &repo),
+        resolve_current_user(git_bin, &repo),
     );
     if status_res.exit_code != 0 {
         return Err(GitError::io(format!(
@@ -676,6 +739,7 @@ pub async fn log_page(
         )));
     }
     let operation_in_progress = op_res?;
+    let has_current_user = me_name.is_some() || me_email.is_some();
     let parsed = parse_porcelain_v2_status(&status_res.stdout, repo_rel_path);
     let has_uncommitted_changes = !parsed.staged.is_empty() || !parsed.unstaged.is_empty();
 
@@ -693,6 +757,8 @@ pub async fn log_page(
             unpushed_commits: 0,
             commits: Vec::new(),
             has_more: false,
+            has_earlier: false,
+            has_current_user,
             has_uncommitted_changes,
             operation_in_progress,
         });
@@ -707,6 +773,21 @@ pub async fn log_page(
         Some(name) if name != "HEAD" => review_branch_oid(git_bin, &repo, name).await?,
         _ => head.clone().ok_or_else(|| GitError::bad_request("无法解析提交标识"))?,
     };
+
+    // Validate all requested exclude refs strictly; skip any valid ref that disappeared externally.
+    let mut exclude_oids: Vec<String> = Vec::new();
+    if let Some(raw_excludes) = exclude_refs {
+        let mut seen = HashSet::new();
+        for raw in raw_excludes {
+            let valid = crate::git_branches::validate_ref(git_bin, &repo, raw, false).await?;
+            if let Ok(oid) = resolve_commit_oid(git_bin, &repo, &format!("{valid}^{{commit}}")).await {
+                if seen.insert(oid.clone()) {
+                    exclude_oids.push(oid);
+                }
+            }
+        }
+    }
+
     let unpushed_cap = (skip as usize)
         .saturating_add(limit as usize)
         .saturating_add(UNPUSHED_SET_MARGIN)
@@ -715,22 +796,36 @@ pub async fn log_page(
     let max_count_arg = format!("--max-count={}", limit.saturating_add(1));
     let unpushed_max_arg = format!("--max-count={unpushed_cap}");
 
-    let unpushed_args = [
-        "--no-optional-locks",
-        "rev-list",
-        "--count",
-        &tip,
-        "--not",
-        "--remotes",
-    ];
-    let log_args = [
+    let mut unpushed_args: Vec<&str> = vec!["--no-optional-locks", "rev-list", "--count"];
+    if first_parent {
+        unpushed_args.push("--first-parent");
+    }
+    unpushed_args.push(&tip);
+    unpushed_args.push("--not");
+    unpushed_args.push("--remotes");
+    for oid in &exclude_oids {
+        unpushed_args.push(oid.as_str());
+    }
+
+    let mut log_args: Vec<&str> = vec![
         "--no-optional-locks",
         "log",
         &skip_arg,
         &max_count_arg,
-        "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%b",
-        &tip,
+        "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%b",
     ];
+    if first_parent {
+        log_args.push("--first-parent");
+    }
+    log_args.push(&tip);
+    if !exclude_oids.is_empty() {
+        log_args.push("--not");
+        for oid in &exclude_oids {
+            log_args.push(oid.as_str());
+        }
+    }
+    log_args.push("--");
+
     let (unpushed_count_res, refs_res, log_res) = tokio::join!(
         run_git(git_bin, &repo, &unpushed_args, QUERY_TIMEOUT),
         run_git(
@@ -766,20 +861,17 @@ pub async fn log_page(
     };
 
     let unpushed_set: HashSet<String> = if unpushed_commits > 0 {
-        let list_res = run_git(
-            git_bin,
-            &repo,
-            &[
-                "--no-optional-locks",
-                "rev-list",
-                &unpushed_max_arg,
-                &tip,
-                "--not",
-                "--remotes",
-            ],
-            QUERY_TIMEOUT,
-        )
-        .await;
+        let mut list_args: Vec<&str> = vec!["--no-optional-locks", "rev-list", &unpushed_max_arg];
+        if first_parent {
+            list_args.push("--first-parent");
+        }
+        list_args.push(&tip);
+        list_args.push("--not");
+        list_args.push("--remotes");
+        for oid in &exclude_oids {
+            list_args.push(oid.as_str());
+        }
+        let list_res = run_git(git_bin, &repo, &list_args, QUERY_TIMEOUT).await;
         if list_res.exit_code == 0 {
             list_res
                 .stdout_lossy()
@@ -824,6 +916,12 @@ pub async fn log_page(
             true
         };
         let is_head = head.as_ref() == Some(&rec.hash);
+        let is_mine = commit_matches_current_user(
+            &rec.author_name,
+            &rec.author_email,
+            me_name.as_deref(),
+            me_email.as_deref(),
+        );
         let refs = refs_map.remove(&rec.hash).unwrap_or_default();
         commits.push(GitCommitItem {
             hash: rec.hash,
@@ -836,8 +934,16 @@ pub async fn log_page(
             refs,
             pushed,
             is_head,
+            is_mine,
         });
     }
+
+    // When scoped to branch-only commits, earlier history exists if no commits remain (tip itself
+    // is in an excluded base), if the oldest displayed commit has a parent, or if a merge hid side commits.
+    let has_earlier = !exclude_oids.is_empty()
+        && (commits.is_empty()
+            || commits.last().is_some_and(|c| !c.parents.is_empty())
+            || (first_parent && commits.iter().any(|c| c.parents.len() > 1)));
 
     Ok(GitCommitLogPage {
         tip: Some(tip),
@@ -848,6 +954,8 @@ pub async fn log_page(
         unpushed_commits,
         commits,
         has_more,
+        has_earlier,
+        has_current_user,
         has_uncommitted_changes,
         operation_in_progress,
     })
@@ -911,7 +1019,7 @@ pub async fn commit_detail(
         "log",
         "-n",
         "1",
-        "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%b",
+        "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%b",
         &oid,
     ];
     let meta_res = run_git(git_bin, &repo, &meta_args, QUERY_TIMEOUT).await;
@@ -1253,7 +1361,7 @@ mod tests {
 
         for (cwd, rel) in [(&repo, "."), (&ws.path, "repo")] {
             for target in ["refs/heads/topic", "refs/remotes/origin/topic"] {
-                let page = log_page(&bin, cwd, rel, Some(2), None, Some(target)).await.unwrap();
+                let page = log_page(&bin, cwd, rel, Some(2), None, Some(target), None, false).await.unwrap();
                 assert_eq!(page.head.as_deref(), Some(head.as_str()));
                 assert_eq!(page.tip.as_deref(), Some(tip.as_str()));
                 assert_eq!(page.branch, "main");
@@ -1261,7 +1369,7 @@ mod tests {
                 assert!(!page.commits[0].is_head);
                 assert!(page.has_more);
                 assert_eq!(page.unpushed_commits, 0);
-                let next = log_page(&bin, cwd, rel, Some(2), Some(2), Some(target)).await.unwrap();
+                let next = log_page(&bin, cwd, rel, Some(2), Some(2), Some(target), None, false).await.unwrap();
                 assert_eq!(next.commits[0].hash, midway);
 
                 let range = compare_branch(&bin, cwd, rel, "refs/heads/main", target).await.unwrap();
@@ -1290,7 +1398,7 @@ mod tests {
         assert_eq!(empty.commit_count, 0);
         assert!(empty.diff.files.is_empty());
         for invalid in ["main", "--all", "refs/tags/topic", "refs/heads/topic~1", "refs/heads/missing"] {
-            assert!(log_page(&bin, &repo, ".", None, None, Some(invalid)).await.is_err());
+            assert!(log_page(&bin, &repo, ".", None, None, Some(invalid), None, false).await.is_err());
             assert!(compare_branch(&bin, &repo, ".", invalid, "HEAD").await.is_err());
             assert!(compare_branch(&bin, &repo, ".", "HEAD", invalid).await.is_err());
         }
@@ -1310,7 +1418,7 @@ mod tests {
         let h1 = commit_file(&active, "a.txt", "1\n", "first commit");
         let bin = resolve_git_bin(None);
 
-        let empty_page = log_page(&bin, &ws.path, "empty-repo", None, None, None)
+        let empty_page = log_page(&bin, &ws.path, "empty-repo", None, None, None, None, false)
             .await
             .unwrap();
         assert_eq!(empty_page.head, None);
@@ -1319,10 +1427,12 @@ mod tests {
         assert_eq!(empty_page.unpushed_commits, 0);
         assert!(empty_page.commits.is_empty());
         assert!(!empty_page.has_more);
+        assert!(!empty_page.has_earlier);
+        assert!(empty_page.has_current_user);
         assert!(!empty_page.has_uncommitted_changes);
         assert!(!empty_page.operation_in_progress);
 
-        let active_page = log_page(&bin, &ws.path, "active-repo", None, None, None)
+        let active_page = log_page(&bin, &ws.path, "active-repo", None, None, None, None, false)
             .await
             .unwrap();
         assert_eq!(active_page.head.as_deref(), Some(h1.as_str()));
@@ -1330,20 +1440,132 @@ mod tests {
         assert_eq!(active_page.commits.len(), 1);
         assert!(!active_page.commits[0].pushed);
         assert!(active_page.commits[0].is_head);
+        assert!(active_page.commits[0].is_mine);
         assert_eq!(active_page.commits[0].subject, "first commit");
         assert!(active_page.commits[0].parents.is_empty());
 
         // Untracked file marks has_uncommitted_changes.
         fs::write(active.join("dirty.txt"), "dirty\n").unwrap();
-        let dirty_page = log_page(&bin, &ws.path, "active-repo", None, None, None)
+        let dirty_page = log_page(&bin, &ws.path, "active-repo", None, None, None, None, false)
             .await
             .unwrap();
         assert!(dirty_page.has_uncommitted_changes);
 
         // Traversal is rejected.
-        assert!(log_page(&bin, &ws.path, "../escape", None, None, None)
+        assert!(log_page(&bin, &ws.path, "../escape", None, None, None, None, false)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn log_page_branch_scope_keeps_first_parent_commits_and_merges_and_marks_current_user() {
+        let ws = TempDir::new("commits-branch-scope");
+        let repo = ws.path.join("repo");
+        init_repo(&repo);
+        let bin = resolve_git_bin(None);
+
+        // Base commits on main by a teammate.
+        git(&repo, &["config", "user.name", "Teammate"]);
+        git(&repo, &["config", "user.email", "teammate@example.com"]);
+        let base_0 = commit_file(&repo, "base.txt", "v0\n", "base 0");
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &base_0]);
+
+        // Create feature branch and switch user identity to current developer.
+        git(&repo, &["checkout", "-b", "feat/work"]);
+        git(&repo, &["config", "user.name", "Current Dev"]);
+        git(&repo, &["config", "user.email", "dev@example.com"]);
+        let feat_1 = commit_file(&repo, "feat.txt", "1\n", "feat commit 1");
+
+        // Teammate advances main (simulating stale origin/main while main moves ahead).
+        git(&repo, &["checkout", "main"]);
+        git(&repo, &["config", "user.name", "Teammate"]);
+        git(&repo, &["config", "user.email", "teammate@example.com"]);
+        let main_1 = commit_file(&repo, "other.txt", "a\n", "main teammate 1");
+        let main_2 = commit_file(&repo, "other.txt", "b\n", "main teammate 2");
+
+        // Back on feat/work: merge main (creates M1), then add two more commits.
+        git(&repo, &["checkout", "feat/work"]);
+        git(&repo, &["config", "user.name", "Current Dev"]);
+        git(&repo, &["config", "user.email", "dev@example.com"]);
+        git(&repo, &["merge", "--no-ff", "main", "-m", "merge main into feat"]);
+        let merge_1 = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let feat_2 = commit_file(&repo, "feat.txt", "2\n", "feat commit 2");
+        let feat_3 = commit_file(&repo, "feat.txt", "3\n", "feat commit 3");
+
+        // Even with only stale origin/main excluded, first-parent keeps [feat_3, feat_2, merge_1, feat_1]
+        // and never dumps main_1/main_2 or base_0.
+        let excludes = vec!["refs/remotes/origin/main".to_string()];
+        for (cwd, rel) in [(&repo, "."), (&ws.path, "repo")] {
+            let scoped = log_page(
+                &bin,
+                cwd,
+                rel,
+                Some(40),
+                Some(0),
+                Some("refs/heads/feat/work"),
+                Some(&excludes),
+                true,
+            )
+            .await
+            .unwrap();
+            let hashes: Vec<&str> = scoped.commits.iter().map(|c| c.hash.as_str()).collect();
+            assert_eq!(hashes, vec![feat_3.as_str(), feat_2.as_str(), merge_1.as_str(), feat_1.as_str()]);
+            assert!(scoped.has_earlier);
+            assert!(scoped.has_current_user);
+            assert!(scoped.commits.iter().all(|c| c.is_mine));
+            assert_eq!(scoped.unpushed_commits, 4);
+
+            // Expanding earlier history returns all commits including teammate's commits with accurate is_mine.
+            let full = log_page(
+                &bin,
+                cwd,
+                rel,
+                Some(40),
+                Some(0),
+                Some("refs/heads/feat/work"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(!full.has_earlier);
+            assert!(full.commits.iter().any(|c| c.hash == base_0 && !c.is_mine));
+            assert!(full.commits.iter().any(|c| c.hash == main_1 && !c.is_mine));
+            assert!(full.commits.iter().any(|c| c.hash == main_2 && !c.is_mine));
+            assert!(full.commits.iter().any(|c| c.hash == feat_3 && c.is_mine));
+        }
+
+        // Fresh branch pointing at origin/main has 0 scoped commits and has_earlier = true.
+        git(&repo, &["branch", "feat/empty", "refs/remotes/origin/main"]);
+        let empty_feat = log_page(
+            &bin,
+            &repo,
+            ".",
+            Some(40),
+            Some(0),
+            Some("refs/heads/feat/empty"),
+            Some(&excludes),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(empty_feat.commits.is_empty());
+        assert!(empty_feat.has_earlier);
+
+        // Malformed exclude refs are rejected.
+        let bad_exclude = vec!["--all".to_string()];
+        assert!(log_page(
+            &bin,
+            &repo,
+            ".",
+            Some(10),
+            Some(0),
+            Some("refs/heads/feat/work"),
+            Some(&bad_exclude),
+            true,
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -1364,7 +1586,7 @@ mod tests {
         let c4 = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
 
         // First page of 2
-        let p1 = log_page(&bin, &ws.path, "repo", Some(2), Some(0), None)
+        let p1 = log_page(&bin, &ws.path, "repo", Some(2), Some(0), None, None, false)
             .await
             .unwrap();
         assert_eq!(p1.unpushed_commits, 2);
@@ -1389,7 +1611,7 @@ mod tests {
         assert!(!p1.commits[1].is_head);
 
         // Second page of 2
-        let p2 = log_page(&bin, &ws.path, "repo", Some(2), Some(2), None)
+        let p2 = log_page(&bin, &ws.path, "repo", Some(2), Some(2), None, None, false)
             .await
             .unwrap();
         assert!(!p2.has_more);
@@ -1418,7 +1640,7 @@ mod tests {
         );
         // Remote HEAD symref is excluded.
         git(&repo, &["remote", "set-head", "origin", "published"]);
-        let p2_with_sym = log_page(&bin, &ws.path, "repo", Some(2), Some(2), None)
+        let p2_with_sym = log_page(&bin, &ws.path, "repo", Some(2), Some(2), None, None, false)
             .await
             .unwrap();
         assert!(!p2_with_sym.commits[0]
@@ -1797,7 +2019,7 @@ mod tests {
         // Ongoing merge conflict blocks reset & revert and sets operation_in_progress in log_page
         let merge_out = run_git(&bin, &repo, &["merge", "other"], QUERY_TIMEOUT).await;
         assert_ne!(merge_out.exit_code, 0);
-        let log_during_merge = log_page(&bin, &ws.path, "app", None, None, None).await.unwrap();
+        let log_during_merge = log_page(&bin, &ws.path, "app", None, None, None, None, false).await.unwrap();
         assert!(log_during_merge.operation_in_progress);
 
         let reset_err = reset_commit(

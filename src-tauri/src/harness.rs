@@ -138,11 +138,20 @@ pub struct HarnessUsage {
     pub groups: Vec<UsageGroup>,
 }
 
+fn deserialize_usage_buckets<'de, D>(deserializer: D) -> Result<Vec<UsageBucket>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<UsageBucket>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageGroup {
     pub name: String,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_usage_buckets")]
     pub buckets: Vec<UsageBucket>,
 }
 
@@ -254,7 +263,17 @@ pub fn parse_usage_output(stdout: &str) -> Result<HarnessUsage, String> {
     let data = stdout.lines().rev().filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(Value::is_object).ok_or_else(|| "无法读取额度".to_string())?;
     let groups = data.pointer("/command/data/groups").cloned().ok_or_else(|| "无法读取额度".to_string())?;
-    let groups: Vec<UsageGroup> = serde_json::from_value(groups).map_err(|_| "无法读取额度".to_string())?;
+    let mut groups: Vec<UsageGroup> = serde_json::from_value(groups).map_err(|_| "无法读取额度".to_string())?;
+    for group in &mut groups {
+        group.name = group.name.trim().to_string();
+        group.description = group
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+    }
+    groups.retain(|group| !group.name.is_empty());
     if groups.is_empty() { return Err("无法读取额度".into()); }
     Ok(HarnessUsage { groups })
 }
@@ -355,10 +374,36 @@ fn is_reported_quota_error(line: &str) -> bool {
         || line == "Account quota is unavailable."
 }
 
+fn finalize_acp_usage_group(
+    mut group: UsageGroup,
+    notes: Vec<String>,
+    groups: &mut Vec<UsageGroup>,
+) {
+    if !group.buckets.is_empty() {
+        groups.push(group);
+        return;
+    }
+    if !notes.is_empty() {
+        let joined = notes.join("\n");
+        group.description = match group.description.take() {
+            Some(existing) if !existing.is_empty() => Some(format!("{existing}\n{joined}")),
+            _ => Some(joined),
+        };
+    }
+    if group
+        .description
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        groups.push(group);
+    }
+}
+
 /// Parses the Markdown report emitted by `agy acp` >= 1.5.31 for `/usage`.
 pub fn parse_acp_usage_report(report: &str) -> Result<HarnessUsage, AcpUsageParseError> {
     let mut groups: Vec<UsageGroup> = Vec::new();
     let mut current_group: Option<UsageGroup> = None;
+    let mut current_notes: Vec<String> = Vec::new();
     let mut reported_error: Option<String> = None;
 
     for raw_line in report.lines() {
@@ -379,9 +424,7 @@ pub fn parse_acp_usage_report(report: &str) -> Result<HarnessUsage, AcpUsagePars
             if let Some(rest) = trimmed.strip_prefix("- **") {
                 if let Some(end_bold) = rest.find("**") {
                     if let Some(group) = current_group.take() {
-                        if !group.buckets.is_empty() {
-                            groups.push(group);
-                        }
+                        finalize_acp_usage_group(group, std::mem::take(&mut current_notes), &mut groups);
                     }
                     let name = rest[..end_bold].trim().to_string();
                     let after = rest[end_bold + 2..].trim();
@@ -410,11 +453,19 @@ pub fn parse_acp_usage_report(report: &str) -> Result<HarnessUsage, AcpUsagePars
             continue;
         };
         let Some((raw_name, raw_val)) = rest.split_once(':') else {
+            let note = rest.trim();
+            if !note.is_empty() {
+                current_notes.push(note.to_string());
+            }
             continue;
         };
         let bucket_name = raw_name.trim();
         let val = raw_val.trim();
         if bucket_name.is_empty() || val.is_empty() {
+            let note = rest.trim();
+            if !note.is_empty() {
+                current_notes.push(note.to_string());
+            }
             continue;
         }
 
@@ -429,12 +480,15 @@ pub fn parse_acp_usage_report(report: &str) -> Result<HarnessUsage, AcpUsagePars
         };
 
         let Some(pct_str) = remaining_str.strip_suffix('%') else {
+            current_notes.push(rest.trim().to_string());
             continue;
         };
         let Ok(pct) = pct_str.trim().parse::<f64>() else {
+            current_notes.push(rest.trim().to_string());
             continue;
         };
         if !pct.is_finite() {
+            current_notes.push(rest.trim().to_string());
             continue;
         }
 
@@ -465,9 +519,7 @@ pub fn parse_acp_usage_report(report: &str) -> Result<HarnessUsage, AcpUsagePars
     }
 
     if let Some(group) = current_group.take() {
-        if !group.buckets.is_empty() {
-            groups.push(group);
-        }
+        finalize_acp_usage_group(group, current_notes, &mut groups);
     }
 
     if !groups.is_empty() {
@@ -597,6 +649,20 @@ mod tests {
         assert_eq!(buckets[3].reset_time.as_deref(), Some("1970-01-01T00:00:00Z"));
         assert!(parse_usage_output(r#"{"command":{"data":{"groups":[]}}}"#).is_err());
         assert!(parse_usage_output(&format!("{output}\n{{\"other\":true}}\nnot json")).is_err());
+
+        // Informational-only quota groups (e.g. shared-pool Workspace plans) with empty, null, or omitted buckets.
+        let info_only = r#"{"command":{"data":{"groups":[{"name":"Google Workspace","description":"Shared quota pool managed by your organization","buckets":[]},{"name":"Pay-as-you-go","description":"Billed via AI credits","buckets":null},{"name":"Enterprise Pool"}]}}}"#;
+        let parsed_info = parse_usage_output(info_only).unwrap();
+        assert_eq!(parsed_info.groups.len(), 3);
+        assert_eq!(parsed_info.groups[0].name, "Google Workspace");
+        assert_eq!(
+            parsed_info.groups[0].description.as_deref(),
+            Some("Shared quota pool managed by your organization")
+        );
+        assert!(parsed_info.groups[0].buckets.is_empty());
+        assert!(parsed_info.groups[1].buckets.is_empty());
+        assert_eq!(parsed_info.groups[2].name, "Enterprise Pool");
+        assert!(parsed_info.groups[2].buckets.is_empty());
     }
 
     #[test]
@@ -660,6 +726,27 @@ mod tests {
             parse_acp_usage_report("- Context: 0 / 100 tokens (0%)\n- Total tokens: 0").unwrap_err(),
             AcpUsageParseError::Unrecognized
         );
+
+        let info_report = "\
+- Context: 12000 / 1000000 tokens (1%)
+- **Google Workspace**: Shared quota pool across your organization
+- **Pay-as-you-go**
+  - Billed to organization AI credits
+";
+        let parsed_info = parse_acp_usage_report(info_report).unwrap();
+        assert_eq!(parsed_info.groups.len(), 2);
+        assert_eq!(parsed_info.groups[0].name, "Google Workspace");
+        assert_eq!(
+            parsed_info.groups[0].description.as_deref(),
+            Some("Shared quota pool across your organization")
+        );
+        assert!(parsed_info.groups[0].buckets.is_empty());
+        assert_eq!(parsed_info.groups[1].name, "Pay-as-you-go");
+        assert_eq!(
+            parsed_info.groups[1].description.as_deref(),
+            Some("Billed to organization AI credits")
+        );
+        assert!(parsed_info.groups[1].buckets.is_empty());
     }
 
     #[test]

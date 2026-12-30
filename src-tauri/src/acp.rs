@@ -142,6 +142,7 @@ pub(crate) struct Shared {
     router: Option<Arc<RouterSession>>,
     subagent: Option<crate::external_subagent::Bridge>,
     is_antigravity: AtomicBool,
+    agy_auto_compact_override: Option<crate::protocol::AutoCompactOverride>,
     close_before_exit: AtomicBool,
     has_usage_command: AtomicBool,
     usage_probe: Mutex<Option<String>>,
@@ -383,6 +384,9 @@ impl AcpManager {
             router,
             subagent: subagent.and_then(Result::ok),
             is_antigravity: AtomicBool::new(false),
+            agy_auto_compact_override: (!external && !codex)
+                .then(|| launch.env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE").and_then(|v| parse_agy_auto_compact_override(v)))
+                .flatten(),
             close_before_exit: AtomicBool::new(false),
             has_usage_command: AtomicBool::new(false),
             usage_probe: Mutex::new(None),
@@ -912,6 +916,36 @@ fn agy_turn_fork_version(version: &str) -> bool {
     agy_version_at_least(version, (1, 5, 28))
 }
 
+fn parse_agy_auto_compact_override(raw: &str) -> Option<crate::protocol::AutoCompactOverride> {
+    const JS_SAFE_MAX: f64 = 9_007_199_254_740_991.0;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(['+', '-']) {
+        return None;
+    }
+    if let Some(prefix) = trimmed.strip_suffix('%') {
+        let pct: f64 = prefix.trim().parse().ok()?;
+        return (pct.is_finite() && pct > 0.0 && pct <= 100.0)
+            .then_some(crate::protocol::AutoCompactOverride::Percent(pct));
+    }
+    let last = trimmed.as_bytes().last().copied()?;
+    if matches!(last, b'k' | b'K' | b'm' | b'M') {
+        let mult = if matches!(last, b'k' | b'K') { 1_000.0 } else { 1_000_000.0 };
+        let base: f64 = trimmed[..trimmed.len() - 1].trim().parse().ok()?;
+        if !base.is_finite() || base <= 0.0 {
+            return None;
+        }
+        let tokens = (base * mult).round();
+        return (tokens.is_finite() && tokens >= 1.0 && tokens <= JS_SAFE_MAX)
+            .then_some(crate::protocol::AutoCompactOverride::Tokens(tokens as u64));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let tokens: u64 = trimmed.parse().ok()?;
+    (tokens > 0 && (tokens as f64) <= JS_SAFE_MAX)
+        .then_some(crate::protocol::AutoCompactOverride::Tokens(tokens))
+}
+
 fn fork_params(session_id: &str, cwd: &Path, message_id: Option<&str>) -> Value {
     let mut params = json!({"sessionId": session_id, "cwd": cwd, "mcpServers": []});
     if let Some(message_id) = message_id.filter(|id| !id.is_empty()) {
@@ -1192,6 +1226,7 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
         agent_version: init.pointer("/agentInfo/version").and_then(Value::as_str).map(str::to_string),
         config_options,
         supports_images: init.pointer("/agentCapabilities/promptCapabilities/image").and_then(Value::as_bool) == Some(true),
+        auto_compact_override: is_antigravity.then_some(shared.agy_auto_compact_override).flatten(),
     });
     shared.ready.send_replace(ReadyState::Ready);
     Ok(())
@@ -2522,6 +2557,19 @@ mod tests {
         assert!(agy_turn_fork_version("1.5.30"));
         assert!(agy_turn_fork_version("v1.6.0"));
         assert!(!agy_turn_fork_version("unknown"));
+    }
+
+    #[test]
+    fn parses_agy_auto_compact_override_formats_and_rejects_invalid_values() {
+        use crate::protocol::AutoCompactOverride;
+        assert_eq!(parse_agy_auto_compact_override("700000"), Some(AutoCompactOverride::Tokens(700_000)));
+        assert_eq!(parse_agy_auto_compact_override(" 800K "), Some(AutoCompactOverride::Tokens(800_000)));
+        assert_eq!(parse_agy_auto_compact_override("0.5m"), Some(AutoCompactOverride::Tokens(500_000)));
+        assert_eq!(parse_agy_auto_compact_override("80%"), Some(AutoCompactOverride::Percent(80.0)));
+        assert_eq!(parse_agy_auto_compact_override("100%"), Some(AutoCompactOverride::Percent(100.0)));
+        for invalid in ["", "0", "-500", "+500", "0%", "-10%", "101%", "0K", "NaN%", "infM", "abc", "12.34"] {
+            assert_eq!(parse_agy_auto_compact_override(invalid), None, "should reject {invalid:?}");
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import type { AutoCompactOverride } from "../bridge/types";
 import type { ContextUsage, TokenSpeedStats } from "../chat/types";
 import { formatSeconds, formatTokens } from "../format";
 import { msg, useUiLanguage } from "../locale";
@@ -64,13 +65,35 @@ export function formatPctValue(tokens: number, limit: number | null, isTotal = f
   return String(rounded);
 }
 
+export function resolveAcpAutoCompactWindow(params: {
+  contextUsage?: ContextUsage;
+  autoCompactOverride?: AutoCompactOverride | null;
+  contextLimit: number | null;
+}): number | null {
+  const { contextUsage, autoCompactOverride, contextLimit } = params;
+  if (autoCompactOverride && Number.isFinite(autoCompactOverride.value) && autoCompactOverride.value > 0) {
+    if (autoCompactOverride.kind === "percent") {
+      if (contextLimit == null || contextLimit <= 0 || autoCompactOverride.value > 100) return null;
+      const resolved = Math.round((contextLimit * autoCompactOverride.value) / 100);
+      return resolved > 0 ? Math.min(contextLimit, resolved) : null;
+    }
+    const tokens = Math.round(autoCompactOverride.value);
+    if (tokens <= 0) return null;
+    return contextLimit != null && contextLimit > 0 ? Math.min(contextLimit, tokens) : tokens;
+  }
+  const reported = posLimit(contextUsage?.autoCompactWindow);
+  if (reported == null) return null;
+  return contextLimit != null && contextLimit > 0 ? Math.min(contextLimit, reported) : reported;
+}
+
 export function buildContextMeterModel(params: {
   contextUsage?: ContextUsage;
   isAcp: boolean;
   profileContextWindow?: number | null;
   profileAutoCompactWindow?: number | null;
+  acpAutoCompactOverride?: AutoCompactOverride | null;
 }): ContextMeterModel {
-  const { contextUsage, isAcp, profileContextWindow, profileAutoCompactWindow } = params;
+  const { contextUsage, isAcp, profileContextWindow, profileAutoCompactWindow, acpAutoCompactOverride } = params;
   if (!contextUsage) {
     return {
       hasReport: false,
@@ -94,7 +117,13 @@ export function buildContextMeterModel(params: {
     : (posLimit(profileContextWindow) ?? posLimit(contextUsage.contextWindow));
   const overTokens = contextLimit != null && usedTokens > contextLimit ? usedTokens - contextLimit : 0;
   const isOverLimit = overTokens > 0;
-  const autoCompactTokens = isAcp ? null : posLimit(profileAutoCompactWindow);
+  const autoCompactTokens = isAcp
+    ? resolveAcpAutoCompactWindow({
+        contextUsage,
+        autoCompactOverride: acpAutoCompactOverride,
+        contextLimit,
+      })
+    : posLimit(profileAutoCompactWindow);
 
   const usedSegments: ContextSegment[] = isAcp
     ? [{ id: "used", label: msg("已用"), tokens: usedTokens, color: COLOR_PRIMARY, kind: "used" }]

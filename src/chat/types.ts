@@ -1,7 +1,7 @@
 import type { TurnPlan } from "./plan";
 import type { RequestRetry } from "./retry";
 import type { ComposerDraftSnapshot } from "./input-history";
-import type { AcpConfigOption, CommandInfo, HistoryPreviewMessage, ImagePayload, InitResponse, QuestionField, SubagentSummary, UiMode } from "../bridge/types";
+import type { AcpConfigOption, AutoCompactOverride, CommandInfo, HistoryPreviewMessage, ImagePayload, InitResponse, QuestionField, SubagentSummary, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
 import type { FinishedShellTask, ShellTask } from "./shell-tasks";
@@ -112,6 +112,7 @@ export interface ContextUsage {
   cacheCreationTokens: number;
   outputTokens: number;
   contextWindow: number;
+  autoCompactWindow?: number;
   model?: string;
 }
 
@@ -144,9 +145,15 @@ export interface RateLimitWindow {
   updatedAtMs: number;
 }
 
+export interface QuotaInfoGroup {
+  name: string;
+  description: string;
+}
+
 /** Last known account quota of one runtime. `fetchedAtMs` is the last success (0: none yet). */
 export interface HarnessQuota {
   windows: RateLimitWindow[];
+  infoGroups?: QuotaInfoGroup[];
   fetchedAtMs: number;
   triedAtMs?: number;
   loading?: boolean;
@@ -187,6 +194,7 @@ export interface AcpChatState {
   supportsImages: boolean;
   agentName?: string;
   agentVersion?: string;
+  autoCompactOverride?: AutoCompactOverride;
   title?: string;
   replay?: { baseCount: number; items: Item[]; subagents?: Record<string, SubagentRecord>; preview?: HistoryPreviewMessage[] };
   optionalQuestions?: PermissionRequest[];

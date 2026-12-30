@@ -52,6 +52,7 @@ struct FileSig {
 struct CachedDbSteps {
     sig: FileSig,
     steps: Vec<RawStep>,
+    placeholders: HashMap<String, (String, bool)>,
 }
 
 #[derive(Clone)]
@@ -116,6 +117,7 @@ pub(crate) fn scan_antigravity(
     // Deduplicate across product roots by (norm_cid, step_index).
     let mut best: HashMap<(String, u32), AgyUsageEntry> = HashMap::new();
     let mut db_cids: HashSet<String> = HashSet::new();
+    let mut global_placeholders: HashMap<String, (String, bool)> = HashMap::new();
 
     for root in &roots {
         let conv_dir = root.join("conversations");
@@ -146,10 +148,11 @@ pub(crate) fn scan_antigravity(
             }
             let fallback_at = sig.wal_mtime_ms.max(sig.mtime_ms);
             match read_conversation_db_cached(&path, &cid, &sig, fallback_at) {
-                Some(steps) => {
+                Some((steps, placeholders)) => {
                     if !steps.is_empty() {
                         db_cids.insert(cid.clone());
                     }
+                    merge_global_placeholders(&placeholders, &mut global_placeholders);
                     let project = workspace_map.get(&cid).cloned();
                     merge_steps(&cid, &steps, project.as_deref(), oldest, now_ms, &mut best);
                 }
@@ -202,7 +205,37 @@ pub(crate) fn scan_antigravity(
         }
     }
 
+    if !global_placeholders.is_empty() {
+        for entry in best.values_mut() {
+            if let Some(model) = entry.model.as_deref().filter(|m| is_placeholder_model(m)) {
+                let key = model.trim().to_ascii_uppercase();
+                if let Some((resolved, _)) = global_placeholders.get(&key) {
+                    if let Some(normalized) = normalize_agy_model(resolved) {
+                        entry.model = Some(normalized);
+                    }
+                }
+            }
+        }
+    }
+
     best.into_values().collect()
+}
+
+fn merge_global_placeholders(
+    local: &HashMap<String, (String, bool)>,
+    global: &mut HashMap<String, (String, bool)>,
+) {
+    for (key, (resolved, is_auth)) in local {
+        match global.get(key) {
+            None => {
+                global.insert(key.clone(), (resolved.clone(), *is_auth));
+            }
+            Some((_, prev_auth)) if *is_auth && !*prev_auth => {
+                global.insert(key.clone(), (resolved.clone(), true));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn merge_steps(
@@ -532,26 +565,31 @@ fn read_conversation_db_cached(
     norm_cid: &str,
     sig: &FileSig,
     fallback_at: i64,
-) -> Option<Vec<RawStep>> {
+) -> Option<(Vec<RawStep>, HashMap<String, (String, bool)>)> {
     if let Ok(cache) = db_cache().lock() {
         if let Some(hit) = cache.get(path).filter(|c| c.sig == *sig) {
-            return Some(hit.steps.clone());
+            return Some((hit.steps.clone(), hit.placeholders.clone()));
         }
     }
-    let steps = read_conversation_db(path, norm_cid, fallback_at)?;
+    let (steps, placeholders) = read_conversation_db(path, norm_cid, fallback_at)?;
     if let Ok(mut cache) = db_cache().lock() {
         cache.insert(
             path.to_path_buf(),
             CachedDbSteps {
                 sig: sig.clone(),
                 steps: steps.clone(),
+                placeholders: placeholders.clone(),
             },
         );
     }
-    Some(steps)
+    Some((steps, placeholders))
 }
 
-fn read_conversation_db(path: &Path, norm_cid: &str, fallback_at: i64) -> Option<Vec<RawStep>> {
+fn read_conversation_db(
+    path: &Path,
+    norm_cid: &str,
+    fallback_at: i64,
+) -> Option<(Vec<RawStep>, HashMap<String, (String, bool)>)> {
     let conn = open_sqlite_readonly(path).ok()?;
 
     let mut gen_map: HashMap<u32, ProtoGenMetadata> = HashMap::new();
@@ -574,15 +612,20 @@ fn read_conversation_db(path: &Path, norm_cid: &str, fallback_at: i64) -> Option
         }
     }
 
+    let exported_placeholders: HashMap<String, (String, bool)> = placeholder_map
+        .iter()
+        .map(|(k, v)| (k.clone(), (v.clone(), authoritative.contains(k))))
+        .collect();
+
     let Ok(mut step_stmt) =
         conn.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC")
     else {
-        return Some(Vec::new());
+        return Some((Vec::new(), exported_placeholders));
     };
     let Ok(step_rows) = step_stmt.query_map([], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
     }) else {
-        return Some(Vec::new());
+        return Some((Vec::new(), exported_placeholders));
     };
 
     let mut extracted = Vec::new();
@@ -631,7 +674,7 @@ fn read_conversation_db(path: &Path, norm_cid: &str, fallback_at: i64) -> Option
     }
 
     infer_neighbor_models(&mut extracted);
-    Some(extracted)
+    Some((extracted, exported_placeholders))
 }
 
 fn infer_neighbor_models(steps: &mut [RawStep]) {
@@ -1182,6 +1225,7 @@ fn static_placeholder_model(upper: &str) -> Option<&'static str> {
         "MODEL_PLACEHOLDER_M37" | "MODEL_PLACEHOLDER_M36" => Some("gemini-3.1-pro"),
         "MODEL_PLACEHOLDER_M50" => Some("gemini-3.1-flash-lite"),
         "MODEL_PLACEHOLDER_M47" | "MODEL_PLACEHOLDER_M18" => Some("gemini-3-flash"),
+        "MODEL_GOOGLE_GEMINI_HELIUM" | "MODEL_GEMINI_HELIUM" => Some("gemini-helium"),
         "MODEL_GOOGLE_GEMINI_2_5_PRO" => Some("gemini-2.5-pro"),
         "MODEL_GOOGLE_GEMINI_2_5_FLASH" | "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING" => {
             Some("gemini-2.5-flash")
@@ -1521,5 +1565,70 @@ mod tests {
             .unwrap();
         assert_eq!(hydro.tokens, 260);
         assert_eq!(hydro.project.as_deref(), Some("FallbackProj"));
+    }
+
+    #[test]
+    fn resolves_gemini_helium_placeholders_across_conversations_and_canonical_names() {
+        assert_eq!(
+            static_placeholder_model("MODEL_GOOGLE_GEMINI_HELIUM"),
+            Some("gemini-helium")
+        );
+
+        let t = TempDir::new();
+        let root = t.0.join("antigravity-cli");
+        fs::create_dir_all(root.join("conversations")).unwrap();
+
+        let ts = 1_780_000_000u64;
+        let ts_blob = make_timestamp(ts);
+        let usage_blob = make_model_usage(1998, 200, 50, 1000, "req-helium");
+
+        // Conversation 1 has gen_metadata with display name "Gemini Helium (High)" for enum 1998.
+        let cid1 = "44444444-4444-4444-4444-444444444444";
+        let db1 = Connection::open(root.join(format!("conversations/{cid1}.db"))).unwrap();
+        db1.execute_batch(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);",
+        )
+        .unwrap();
+        let mut chat_model = Vec::new();
+        pb_tag(3, 0, &mut chat_model);
+        pb_varint(1998, &mut chat_model);
+        pb_len(4, &usage_blob, &mut chat_model);
+        pb_len(21, b"Gemini Helium (High)", &mut chat_model);
+        let mut gen_blob = Vec::new();
+        pb_len(1, &chat_model, &mut gen_blob);
+        db1.execute("INSERT INTO gen_metadata (idx, data) VALUES (0, ?1)", [&gen_blob])
+            .unwrap();
+        let mut step1 = Vec::new();
+        pb_len(7, &ts_blob, &mut step1);
+        pb_len(9, &usage_blob, &mut step1);
+        db1.execute("INSERT INTO steps (idx, metadata) VALUES (1, ?1)", [&step1])
+            .unwrap();
+        drop(db1);
+
+        // Conversation 2 has no gen_metadata at all and only stores placeholder enum 1998.
+        let cid2 = "55555555-5555-5555-5555-555555555555";
+        let db2 = Connection::open(root.join(format!("conversations/{cid2}.db"))).unwrap();
+        db2.execute_batch(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);",
+        )
+        .unwrap();
+        let mut step2 = Vec::new();
+        pb_len(7, &ts_blob, &mut step2);
+        pb_len(9, &usage_blob, &mut step2);
+        db2.execute("INSERT INTO steps (idx, metadata) VALUES (1, ?1)", [&step2])
+            .unwrap();
+        drop(db2);
+
+        let now_ms = (ts as i64) * 1000 + 60_000;
+        let oldest = now_ms - 30 * 86_400_000;
+        let mut partial = false;
+        let entries = scan_antigravity(&t.0, oldest, now_ms, &mut partial);
+        assert!(!partial);
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.model.as_deref() == Some("gemini-helium")));
     }
 }

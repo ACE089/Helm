@@ -3111,11 +3111,22 @@ pub async fn git_commit_log(
     limit: Option<u32>,
     skip: Option<u32>,
     target_ref: Option<String>,
+    exclude_refs: Option<Vec<String>>,
+    first_parent: Option<bool>,
 ) -> Result<crate::git_commits::GitCommitLogPage, CommandError> {
     let git_bin = cached_git_bin(&state).await;
-    crate::git_commits::log_page(&git_bin, Path::new(&cwd), &repo_rel_path, limit, skip, target_ref.as_deref())
-        .await
-        .map_err(CommandError::from)
+    crate::git_commits::log_page(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        limit,
+        skip,
+        target_ref.as_deref(),
+        exclude_refs.as_deref(),
+        first_parent.unwrap_or(false),
+    )
+    .await
+    .map_err(CommandError::from)
 }
 
 #[tauri::command]

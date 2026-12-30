@@ -2,11 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   extractLatestUsageTurnReply,
   formatQuotaDurationMinutes,
+  harnessUsageToInfoGroups,
   harnessUsageToWindows,
   normalizeQuotaWindowLabel,
   parseAcpUsageMarkdown,
 } from "./acp-usage";
-import { loadHarnessUsage } from "../settings";
+import { loadHarnessUsage, saveHarnessUsage } from "../settings";
 import type { Item } from "./types";
 
 describe("parseAcpUsageMarkdown", () => {
@@ -95,6 +96,58 @@ describe("parseAcpUsageMarkdown", () => {
       { kind: "turn_end", id: "t1", durationMs: 5, costUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, isError: false },
     ];
     expect(extractLatestUsageTurnReply(normalItems)).toBeNull();
+  });
+
+  it("preserves informational-only quota groups without metered buckets across parsing and storage", () => {
+    const report = [
+      "- Context: 12,000 / 1,000,000 tokens (1%)",
+      "- **Google Workspace**: Shared quota pool across your organization",
+      "- **Third-party models**",
+      "  - Pay-as-you-go via organization AI credits",
+    ].join("\n");
+
+    const parsed = parseAcpUsageMarkdown(report);
+    expect(parsed.usage?.groups).toEqual([
+      {
+        name: "Google Workspace",
+        description: "Shared quota pool across your organization",
+        buckets: [],
+      },
+      {
+        name: "Third-party models",
+        description: "Pay-as-you-go via organization AI credits",
+        buckets: [],
+      },
+    ]);
+    expect(harnessUsageToWindows("antigravity", parsed.usage!, 1000)).toEqual([]);
+    const infoGroups = harnessUsageToInfoGroups(parsed.usage!);
+    expect(infoGroups).toEqual([
+      { name: "Google Workspace", description: "Shared quota pool across your organization" },
+      { name: "Third-party models", description: "Pay-as-you-go via organization AI credits" },
+    ]);
+
+    const prevStorage = globalThis.localStorage;
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+      },
+    });
+    try {
+      saveHarnessUsage({
+        antigravity: { windows: [], infoGroups, fetchedAtMs: 1_797_836_000_000 },
+      });
+      const loaded = loadHarnessUsage();
+      expect(loaded.antigravity).toEqual({
+        windows: [],
+        infoGroups,
+        fetchedAtMs: 1_797_836_000_000,
+      });
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: prevStorage });
+    }
   });
 });
 

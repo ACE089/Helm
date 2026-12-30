@@ -1165,9 +1165,31 @@ function reduceAcpUpdate(
     }
     case "context_compacted":
       return append(state, id => ({ kind: "notice", id, level: "info", text: msg("上下文已压缩"), divider: true }));
-    case "usage_update":
+    case "usage_update": {
       if (typeof update.used !== "number" || typeof update.size !== "number") return state;
-      return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
+      const meta = object(update._meta);
+      const agyMeta = object(meta.antigravity);
+      const rawAutoCompact = [
+        update.autoCompactTokens,
+        update.autoCompactWindow,
+        update.compactionThreshold,
+        update.autoCompactionThreshold,
+        agyMeta.autoCompactTokens,
+        agyMeta.autoCompactWindow,
+        meta.autoCompactWindow,
+      ].find((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+      return {
+        ...state,
+        contextUsage: {
+          inputTokens: update.used,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          contextWindow: update.size,
+          ...(rawAutoCompact !== undefined ? { autoCompactWindow: rawAutoCompact } : {}),
+        },
+      };
+    }
     case "session_info_update":
       return typeof update.title === "string" ? { ...state, acp: { ...acp, title: update.title } } : state;
     case "available_commands_update": {
@@ -1270,7 +1292,8 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
         ...(mergedSubagents ? { subagents: mergedSubagents } : {}),
         acp: { ...rest, configOptions: event.configOptions, supportsImages: event.supportsImages,
           ...(event.agentName ? { agentName: event.agentName } : {}),
-          ...(event.agentVersion ? { agentVersion: event.agentVersion } : {}) },
+          ...(event.agentVersion ? { agentVersion: event.agentVersion } : {}),
+          ...(event.autoCompactOverride ? { autoCompactOverride: event.autoCompactOverride } : {}) },
       };
     }
     case "acp_config":
