@@ -878,6 +878,17 @@ export function IconArrowLeftRight(props: IconProps) {
   );
 }
 
+export function IconArrowUpDown(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M7.5 19.25V4.75" />
+      <path d="m4 8.25 3.5-3.5 3.5 3.5" />
+      <path d="M16.5 4.75v14.5" />
+      <path d="m13 15.75 3.5 3.5 3.5-3.5" />
+    </Svg>
+  );
+}
+
 export function IconArrowUp(props: IconProps) {
   return (
     <Svg {...props}>

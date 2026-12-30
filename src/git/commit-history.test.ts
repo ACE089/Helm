@@ -5,9 +5,9 @@ import {
   EMPTY_TREE_SHA1,
   EMPTY_TREE_SHA256,
   filterCommits,
-  filterDistinctRefs,
   requiresConfirmation,
   resolveCommitDiffBase,
+  resolveCommitDisplayRef,
   resolveResetPlan,
   resolveSmartCommitActions,
 } from "./commit-history";
@@ -176,20 +176,21 @@ describe("filterCommits", () => {
   });
 });
 
-describe("filterDistinctRefs", () => {
-  it("omits only the active local branch ref while keeping remotes, tags, and other branches", () => {
-    const refs = [
-      { name: "feat/order", kind: "local" as const },
-      { name: "main", kind: "local" as const },
-      { name: "origin/feat/order", kind: "remote" as const },
-      { name: "v0.1.0", kind: "tag" as const },
-    ];
-    expect(filterDistinctRefs(refs, "feat/order", false)).toEqual([
-      { name: "main", kind: "local" },
-      { name: "origin/feat/order", kind: "remote" },
-      { name: "v0.1.0", kind: "tag" },
-    ]);
-    expect(filterDistinctRefs(refs, "feat/order", true)).toEqual(refs);
+describe("resolveCommitDisplayRef", () => {
+  const local = { name: "feat/order", kind: "local" } as const;
+  const remote = { name: "origin/main", kind: "remote" } as const;
+  const tag = { name: "v0.1.0", kind: "tag" } as const;
+
+  it.each(["refs/heads/main", "refs/heads/feat/order", "HEAD"])("hides local tips when reviewing %s", target => {
+    expect(resolveCommitDisplayRef([local], target)).toBeUndefined();
+    expect(resolveCommitDisplayRef([local, remote], target)).toBe(remote);
+    expect(resolveCommitDisplayRef([local, remote, tag], target)).toBe(tag);
+  });
+
+  it("skips the reviewed remote even when a local branch points to the same commit", () => {
+    const other = { name: "upstream/main", kind: "remote" } as const;
+    expect(resolveCommitDisplayRef([local, remote], "refs/remotes/origin/main")).toBeUndefined();
+    expect(resolveCommitDisplayRef([local, remote, other], "refs/remotes/origin/main")).toBe(other);
   });
 });
 

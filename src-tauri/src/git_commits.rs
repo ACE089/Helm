@@ -550,8 +550,62 @@ async fn review_branch_oid(git_bin: &Path, repo: &Path, name: &str) -> Result<St
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BranchTip {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author_name: String,
+    pub authored_at_ms: i64,
+}
+
+// Resolve the ref and its display metadata in one read, even if the branch moves.
+async fn comparison_tip(
+    git_bin: &Path,
+    repo: &Path,
+    name: &str,
+    allow_commit: bool,
+) -> Result<BranchTip, GitError> {
+    let revision = if allow_commit && validate_full_oid(name).is_ok() {
+        name.trim()
+    } else {
+        crate::git_branches::validate_ref(git_bin, repo, name, true).await?
+    };
+    let result = run_git(
+        git_bin,
+        repo,
+        &[
+            "--no-optional-locks",
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f",
+            &format!("{revision}^{{commit}}"),
+            "--",
+        ],
+        QUERY_TIMEOUT,
+    )
+    .await;
+    if result.exit_code != 0 {
+        return Err(GitError::bad_request("无法解析提交标识"));
+    }
+    let meta = parse_commit_record(&result.stdout_lossy())
+        .ok_or_else(|| GitError::bad_request("无法解析提交标识"))?;
+    Ok(BranchTip {
+        hash: validate_full_oid(&meta.hash)?,
+        short_hash: meta.short_hash,
+        subject: meta.subject,
+        author_name: meta.author_name,
+        authored_at_ms: meta.authored_at_ms,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BranchComparison {
     pub commit_count: u64,
+    // The selected base can be ahead of the merge base used for the file diff.
+    pub base_tip: BranchTip,
+    pub target_tip: BranchTip,
     #[serde(flatten)]
     pub diff: crate::review_ledger::TreeDiffFiles,
 }
@@ -565,15 +619,12 @@ pub async fn compare_branch(
     target_ref: &str,
 ) -> Result<BranchComparison, GitError> {
     let repo = checked_repo(cwd, repo_rel_path)?;
-    let baseline = async {
-        if let Ok(oid) = validate_full_oid(base_ref) {
-            resolve_commit_oid(git_bin, &repo, &format!("{oid}^{{commit}}")).await
-        } else {
-            review_branch_oid(git_bin, &repo, base_ref).await
-        }
-    };
-    let (base, target) = tokio::try_join!(baseline, review_branch_oid(git_bin, &repo, target_ref))?;
-    let common = run_git(git_bin, &repo, &["--no-optional-locks", "merge-base", &base, &target], QUERY_TIMEOUT).await;
+    let (base_tip, target_tip) = tokio::try_join!(
+        comparison_tip(git_bin, &repo, base_ref, true),
+        comparison_tip(git_bin, &repo, target_ref, false),
+    )?;
+    let (base, target) = (&base_tip.hash, &target_tip.hash);
+    let common = run_git(git_bin, &repo, &["--no-optional-locks", "merge-base", base, target], QUERY_TIMEOUT).await;
     if common.exit_code == 1 {
         return Err(GitError::bad_request("所选分支与基线没有共同祖先"));
     }
@@ -585,9 +636,9 @@ pub async fn compare_branch(
     let args = ["--no-optional-locks", "rev-list", "--count", &range];
     let (commit_count, diff) = tokio::try_join!(
         count_commits(git_bin, &repo, &args),
-        crate::review_ledger::diff_tree_files(git_bin, cwd, repo_rel_path, &start, Some(&target))
+        crate::review_ledger::diff_tree_files(git_bin, cwd, repo_rel_path, &start, Some(target))
     )?;
-    Ok(BranchComparison { commit_count, diff })
+    Ok(BranchComparison { commit_count, base_tip, target_tip, diff })
 }
 
 pub async fn log_page(
@@ -1215,6 +1266,13 @@ mod tests {
 
                 let range = compare_branch(&bin, cwd, rel, "refs/heads/main", target).await.unwrap();
                 assert_eq!(range.commit_count, 3);
+                assert_eq!(range.base_tip.hash, head);
+                assert_eq!(range.base_tip.subject, "advance main");
+                assert_eq!(range.target_tip.hash, tip);
+                assert_eq!(range.target_tip.short_hash, page.commits[0].short_hash);
+                assert_eq!(range.target_tip.subject, "add file");
+                assert_eq!(range.target_tip.author_name, page.commits[0].author_name);
+                assert_eq!(range.target_tip.authored_at_ms, page.commits[0].authored_at_ms);
                 assert_eq!(range.diff.base_tree, fork);
                 assert_eq!(range.diff.target_tree, tip);
                 assert_eq!(range.diff.files.len(), 1);
@@ -1223,15 +1281,20 @@ mod tests {
             }
         }
         let pinned = compare_branch(&bin, &repo, ".", &midway, "refs/heads/topic").await.unwrap();
+        assert_eq!(pinned.base_tip.hash, midway);
+        assert_eq!(pinned.base_tip.subject, "edit");
         assert_eq!(pinned.commit_count, 2);
         assert_eq!(pinned.diff.files.len(), 2);
         let empty = compare_branch(&bin, &repo, ".", "refs/heads/main", "HEAD").await.unwrap();
+        assert_eq!(empty.base_tip.hash, empty.target_tip.hash);
         assert_eq!(empty.commit_count, 0);
         assert!(empty.diff.files.is_empty());
         for invalid in ["main", "--all", "refs/tags/topic", "refs/heads/topic~1", "refs/heads/missing"] {
             assert!(log_page(&bin, &repo, ".", None, None, Some(invalid)).await.is_err());
             assert!(compare_branch(&bin, &repo, ".", invalid, "HEAD").await.is_err());
+            assert!(compare_branch(&bin, &repo, ".", "HEAD", invalid).await.is_err());
         }
+        assert!(compare_branch(&bin, &repo, ".", "HEAD", &tip).await.is_err());
         assert!(compare_branch(&bin, &repo, "../repo", &fork, "HEAD").await.is_err());
         assert_eq!(git(&repo, &["status", "--porcelain", "--branch"]), before);
         assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "work in progress\n");

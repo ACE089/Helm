@@ -562,7 +562,7 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
           : DEFAULT_WORKSPACE_META.rightPanelWidth,
       reviewListWidth:
         typeof parsed.reviewListWidth === "number" && Number.isFinite(parsed.reviewListWidth)
-          ? Math.max(220, Math.min(640, parsed.reviewListWidth))
+          ? Math.max(220, Math.min(4000, parsed.reviewListWidth))
           : DEFAULT_WORKSPACE_META.reviewListWidth,
       reviewDiffMode: parsed.reviewDiffMode === "split" ? "split" : "unified",
       reviewDiffWrap:

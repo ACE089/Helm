@@ -69,7 +69,7 @@ export function useBranchHistory(cwd: string, rel: string, target: string, revis
   };
 
   const commits = useMemo(() => filterCommits(log?.commits ?? [], query, scope), [log, query, scope]);
-  const commit = commits.find(c => c.hash === selected) ?? commits[0];
+  const commit = selected ? commits.find(c => c.hash === selected) : undefined;
   const hash = commit?.hash;
   const detail = hash ? details.get(hash) : undefined;
   const [retry, setRetry] = useState(0);
@@ -101,6 +101,13 @@ export function useBranchHistory(cwd: string, rel: string, target: string, revis
   };
 }
 
+export interface BranchComparisonState {
+  data?: GitBranchComparison;
+  error?: string;
+  loading: boolean;
+  reload: () => void;
+}
+
 export function useBranchComparison(
   cwd: string,
   rel: string,
@@ -108,12 +115,24 @@ export function useBranchComparison(
   base: string | null,
   revision: number,
   active: boolean,
-) {
+): BranchComparisonState {
   const [result, setResult] = useState<{
-    base: string; revision: number; attempt: number; data?: GitBranchComparison; error?: string;
+    cwd: string;
+    rel: string;
+    target: string;
+    base: string;
+    revision: number;
+    attempt: number;
+    data?: GitBranchComparison;
+    error?: string;
   }>();
   const [retry, setRetry] = useState(0);
-  const current = result?.base === base && result?.revision === revision && result?.attempt === retry
+  const current = result?.cwd === cwd
+    && result?.rel === rel
+    && result?.target === target
+    && result?.base === base
+    && result?.revision === revision
+    && result?.attempt === retry
     ? result
     : undefined;
   const cached = Boolean(current?.data);
@@ -121,13 +140,15 @@ export function useBranchComparison(
     if (!active || !base || cached) return;
     let cancelled = false;
     void bridge.gitCompareBranch(cwd, rel, base, target).then(
-      data => { if (!cancelled) setResult({ base, revision, attempt: retry, data }); },
-      err => { if (!cancelled) setResult({ base, revision, attempt: retry, error: formatGitError(err) }); },
+      data => { if (!cancelled) setResult({ cwd, rel, target, base, revision, attempt: retry, data }); },
+      err => { if (!cancelled) setResult({ cwd, rel, target, base, revision, attempt: retry, error: formatGitError(err) }); },
     );
     return () => { cancelled = true; };
   }, [cwd, rel, target, base, revision, retry, active, cached]);
   return {
-    data: current?.data, error: current?.error,
+    data: current?.data,
+    error: current?.error,
+    loading: Boolean(active && base && !current),
     reload: () => { setResult(undefined); setRetry(n => n + 1); },
   };
 }

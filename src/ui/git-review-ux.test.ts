@@ -6,7 +6,7 @@ import { extractDiffChangeBlocks } from "../git/diff-context";
 import { getFileReadStatus, summarizeReadProgress, useReviewStore } from "../review/store";
 import { FlatReviewFilesView } from "./FlatReviewFilesView";
 import { BranchDiffStream } from "./BranchDiffStream";
-import { CommitRow, GitBranchReview } from "./GitBranchReview";
+import { BranchCompareBar, CommitRow, GitBranchReview } from "./GitBranchReview";
 import {
   GitDiffViewer,
   InlineGitDiffPreview,
@@ -120,12 +120,21 @@ describe("branch review commit rows", () => {
     expect(html).toContain(">aaaaaaaaa</span>");
   });
 
-  it("prefers tags over other refs and keeps a merge label when only the reviewed branch remains", () => {
+  it("hides local branch tips without hiding HEAD, remote branches or merge status", () => {
+    const refs = [{ kind: "local", name: "feat/other" }] as const;
+    expect(renderRow({ refs: [...refs] })).not.toContain("branch-commit-refs");
+    const shared = renderRow({ isHead: true, refs: [...refs, { kind: "remote", name: "origin/main" }] });
+    expect(shared).not.toContain("feat/other");
+    expect(shared).toContain(">HEAD</span>");
+    expect(shared).toContain(">origin/main</span>");
+    expect(renderRow({ refs: [...refs], parents: ["b", "c"] })).toContain(">合并</span>");
+  });
+
+  it("prefers tags over remote branches", () => {
     const refs = [{ kind: "local", name: "main" }] as const;
     const html = renderRow({ refs: [...refs, { kind: "remote", name: "origin/main" }, { kind: "tag", name: "v1.0" }] });
     expect(html).toContain(">v1.0</span>");
     expect(html).not.toContain("origin/main");
-    expect(renderRow({ refs: [...refs], parents: ["b", "c"] })).toContain(">合并</span>");
   });
 });
 
@@ -566,6 +575,85 @@ describe("Git review UX regressions", () => {
     expect(html).toContain("返回文件列表");
   });
 
+  it("renders BranchCompareBar as a two-row graph without inline role labels, with tips, swap, and pinned reset", () => {
+    const targetHash = "1".repeat(40);
+    const baseHash = "2".repeat(40);
+    const html = renderToStaticMarkup(
+      createElement(BranchCompareBar, {
+        target: "refs/heads/feat/review",
+        targetOptions: [
+          { key: "refs/heads/feat/review", label: "feat/review", tick: true },
+          { key: "refs/remotes/origin/main", label: "origin/main" },
+        ],
+        onSelectTarget: () => {},
+        base: "refs/remotes/origin/main",
+        baseOptions: [{ key: "refs/remotes/origin/main", label: "origin/main", tick: true }],
+        onSelectBase: () => {},
+        pinned: false,
+        canResetPinned: false,
+        onClearPinnedBase: () => {},
+        canSwap: true,
+        onSwap: () => {},
+        canPickCommitBase: true,
+        onPickCommitBase: () => {},
+        targetTip: {
+          hash: targetHash,
+          shortHash: "1111111",
+          subject: "feat: tighten review header",
+          authorName: "Demo Editor",
+          authoredAtMs: 1_700_000_000_000,
+        },
+        baseTip: {
+          hash: baseHash,
+          shortHash: "2222222",
+          subject: "chore: cut release",
+          authorName: "测试甲",
+          authoredAtMs: 1_699_999_000_000,
+        },
+      }),
+    );
+
+    expect(html).not.toContain("branch-role-label");
+    expect(html).toContain("branch-compare-graph");
+    expect(html).toContain('data-swappable="true"');
+    expect(html).toContain('data-has-tips="true"');
+    expect(html).toContain('aria-label="互换上下分支"');
+    // Top row is the target branch whose changes are shown; bottom row is the base ref.
+    expect(html.indexOf("feat/review")).toBeLessThan(html.indexOf("origin/main"));
+    expect(html).toContain("feat: tighten review header");
+    expect(html).toContain("chore: cut release");
+    expect(html).toContain(`aria-label="复制完整哈希 ${targetHash}"`);
+    expect(html).toContain(`aria-label="复制完整哈希 ${baseHash}"`);
+    expect(html).toContain(">1111111</span>");
+    expect(html).toContain(">2222222</span>");
+
+    const pinnedHtml = renderToStaticMarkup(
+      createElement(BranchCompareBar, {
+        target: "refs/heads/feat/review",
+        targetOptions: [{ key: "refs/heads/feat/review", label: "feat/review", tick: true }],
+        onSelectTarget: () => {},
+        base: baseHash,
+        baseNote: "chore: cut release",
+        baseOptions: [{ key: baseHash, label: baseHash.slice(0, 10), tick: true }],
+        onSelectBase: () => {},
+        pinned: true,
+        canResetPinned: true,
+        onClearPinnedBase: () => {},
+        canSwap: false,
+        onSwap: () => {},
+        canPickCommitBase: true,
+        onPickCommitBase: () => {},
+        loadingTips: true,
+      }),
+    );
+
+    expect(pinnedHtml).toContain('data-swappable="false"');
+    expect(pinnedHtml).toContain("branch-picker-pinned");
+    expect(pinnedHtml).toContain('aria-label="恢复默认基线"');
+    expect(pinnedHtml).not.toContain('aria-label="互换上下分支"');
+    expect(pinnedHtml).toContain("branch-compare-tip-loading");
+  });
+
   it("renders GitBranchReview toolbar cleanly for both single-repo and multi-repo workspaces", () => {
     const repoA = makeRepo({ relPath: ".", name: "demo-repo", branch: "feat/review" });
     const singleSnap: WorkspaceGitSnapshot = {
@@ -624,7 +712,7 @@ describe("Git review UX regressions", () => {
     expect(multiHtml).toContain('aria-label="审查分支 · main"');
   });
 
-  it("renders BranchDiffStream with all selected-range files and collapsible left sidebar toggle in wide mode", () => {
+  it("renders BranchDiffStream with right-side diff collapse and shows expand-left only when sidebar is collapsed", () => {
     const repo = makeRepo({ relPath: "repo-a", name: "repo-a", branch: "feat/stream" });
     const files = [
       { path: "src/alpha.ts", oldPath: null, status: "modified" as const, additions: 12, deletions: 4 },
@@ -645,12 +733,15 @@ describe("Git review UX regressions", () => {
         isWide: true,
         sidebarCollapsed: false,
         onToggleSidebar: () => {},
+        onCloseDiff: () => {},
         onActivePathChange: () => {},
         onSelectFileIndex: () => {},
         loadTreeDiff: async () => { throw new Error("not called in SSR"); },
       }),
     );
-    expect(wideHtml).toContain("收起左侧列表");
+    expect(wideHtml).not.toContain("收起左侧列表");
+    expect(wideHtml).not.toContain("展开左侧列表");
+    expect(wideHtml).toContain("收起右侧 Diff");
     expect(wideHtml).toContain("alpha.ts");
     expect(wideHtml).toContain("beta.ts");
     expect(wideHtml).toContain("1/2");
@@ -671,12 +762,14 @@ describe("Git review UX regressions", () => {
         isWide: true,
         sidebarCollapsed: true,
         onToggleSidebar: () => {},
+        onCloseDiff: () => {},
         onActivePathChange: () => {},
         onSelectFileIndex: () => {},
         loadTreeDiff: async () => { throw new Error("not called in SSR"); },
       }),
     );
     expect(collapsedHtml).toContain("展开左侧列表");
+    expect(collapsedHtml).toContain("收起右侧 Diff");
     expect(collapsedHtml).toContain("2/2");
   });
 });

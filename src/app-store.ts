@@ -10049,7 +10049,7 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     setReviewListWidth: (width) => {
-      const clamped = Math.round(Math.max(220, Math.min(640, width)));
+      const clamped = Math.round(Math.max(220, Math.min(4000, width)));
       updateWorkspace((w) => ({ ...w, reviewListWidth: clamped }));
     },
 

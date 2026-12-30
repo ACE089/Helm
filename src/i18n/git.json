@@ -387,5 +387,10 @@
   "复制哈希": ["Copy hash","ハッシュをコピー","해시 복사"],
   "只显示尚未推送到远程的提交": ["Show only commits not yet pushed to remote","リモートに未プッシュのコミットのみ表示","원격에 아직 푸시되지 않은 커밋만 표시"],
   "仅未推送": ["Unpushed only","未プッシュのみ","미푸시만"],
-  "从提交记录选择基线": ["Pick a base commit","コミット履歴からベースを選択","커밋 기록에서 기준 선택"]
+  "从提交记录选择基线": ["Pick a base commit","コミット履歴からベースを選択","커밋 기록에서 기준 선택"],
+  "展示此分支相对下方分支的改动 · {ref}": ["Showing changes on this branch relative to the branch below · {ref}","下のブランチに対するこのブランチの変更を表示 · {ref}","아래 브랜치 대비 이 브랜치의 변경 사항 표시 · {ref}"],
+  "作为参照的分支 · {ref}": ["Reference branch for comparison · {ref}","比較の基準となるブランチ · {ref}","비교 기준 브랜치 · {ref}"],
+  "互换上下分支": ["Swap branches","上下のブランチを入れ替え","위아래 브랜치 맞바꾸기"],
+  "收起右侧 Diff": ["Hide diff panel","Diff パネルを閉じる","Diff 패널 숨기기"],
+  "拖动调整宽度，向右拉至边缘可收起右侧 Diff": ["Drag to resize; drag to the right edge to hide the diff panel","ドラッグして幅を調整。右端まで引くと Diff パネルを閉じます","드래그하여 너비 조절, 오른쪽 끝까지 당기면 Diff 패널 숨김"]
 }

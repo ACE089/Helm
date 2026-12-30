@@ -1045,8 +1045,13 @@ export interface TreeFileDiff extends GitFileDiff {
   status: TreeDiffStatus;
 }
 
+export type GitBranchTip = Pick<GitCommitItem, "hash" | "shortHash" | "subject" | "authorName" | "authoredAtMs">;
+
 export interface GitBranchComparison extends TreeDiffFiles {
   commitCount: number;
+  /** Selected refs, even when the diff starts at an earlier common ancestor. */
+  baseTip: GitBranchTip;
+  targetTip: GitBranchTip;
 }
 
 export interface TreeRestoreResult {

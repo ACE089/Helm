@@ -178,15 +178,11 @@ export function filterCommits(
   );
 }
 
-/**
- * Filter commit refs to omit the current checked-out local branch when it is already
- * displayed in the dialog header, keeping tags, remotes, and other local branches visible.
- */
-export function filterDistinctRefs(
+// Local tips belong in the branch picker. They don't identify a commit's origin.
+export function resolveCommitDisplayRef(
   refs: readonly GitCommitRef[],
-  currentBranch: string,
-  detached: boolean,
-): GitCommitRef[] {
-  if (detached || !currentBranch) return [...refs];
-  return refs.filter((ref) => !(ref.kind === "local" && ref.name === currentBranch));
+  target: string,
+): GitCommitRef | undefined {
+  return refs.find((ref) => ref.kind === "tag") ??
+    refs.find((ref) => ref.kind === "remote" && target !== `refs/remotes/${ref.name}`);
 }

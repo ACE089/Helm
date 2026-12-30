@@ -1,38 +1,35 @@
-import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type KeyboardEvent, type ReactNode,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
-  GitBranchInfo, GitCommitFileStat, GitCommitItem, RepoSummary, TreeFileDiff, WorkspaceGitSnapshot,
+  GitBranchInfo, GitBranchTip, GitCommitFileStat, GitCommitItem, RepoSummary, TreeFileDiff, WorkspaceGitSnapshot,
 } from "../bridge/types";
 import { relativeTime } from "../format";
 import { formatGitError, orderedSwitchRefs } from "../git/branch-actions";
 import { checkoutRef, defaultReviewBase, reviewBases, reviewingCheckout } from "../git/branch-review";
-import { filterDistinctRefs, resolveCommitDiffBase } from "../git/commit-history";
+import { resolveCommitDiffBase, resolveCommitDisplayRef } from "../git/commit-history";
 import { formatDisplayPath } from "../git/path-format";
 import { msg, useUiLanguage } from "../locale";
 import { fnv1aHex } from "../review/ledger";
 import { useReviewStore } from "../review/store";
 import { BranchDiffStream } from "./BranchDiffStream";
+import { startBranchSplitResize } from "./branch-split-resize";
 import { writeClipboardText } from "./clipboard";
-import { startColumnDrag } from "./column-drag";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { GitCommitActions } from "./GitCommitActions";
 import {
   AnchoredMenu, displayRef, MenuSearch, RefOptionList, useOptionKeys, useRefFilter, type RefOption,
 } from "./GitControls";
 import {
-  IconAlertCircle, IconArrowLeftRight, IconArrowRight, IconCheck, IconChevronDown, IconChevronRight,
+  IconAlertCircle, IconArrowUpDown, IconCheck, IconChevronDown, IconChevronRight,
   IconCloud, IconCopy, IconFolder, IconGitBranch, IconGitCommit, IconGitGraph, IconMoreHorizontal,
-  IconSearch, IconX,
+  IconSearch, IconSidebar, IconX,
 } from "./Icons";
 import { isImeComposing } from "./ime";
 import { firstCharacter } from "./project-avatar";
 import { REVIEW_ESCAPE_OVERLAY_SELECTOR, shouldConsumeReviewEscape } from "./review-selection";
 import { gitStatusFileNameClass, gitStatusLabel, LineCounts } from "./ReviewVisuals";
-import { useBranchComparison, useBranchHistory } from "./use-branch-history";
+import { useBranchComparison, useBranchHistory, type BranchComparisonState } from "./use-branch-history";
 import "./branch-review.css";
 
 type Mode = "history" | "comparison";
@@ -63,9 +60,9 @@ function isPinnedCommitRef(value: string | null | undefined): value is string {
   return Boolean(value && !value.startsWith("refs/") && value !== "HEAD");
 }
 
-function Picker({ label, value, title, icon, options, onSelect, search, className, footer }: {
+function Picker({ label, value, title, icon, options, onSelect, search, className, variant = "inline", footer }: {
   label: string; value: string; title?: string; icon: ReactNode; options: RefOption[];
-  onSelect: (key: string) => void; search?: string; className?: string;
+  onSelect: (key: string) => void; search?: string; className?: string; variant?: "inline" | "card";
   footer?: (close: () => void) => ReactNode;
 }) {
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
@@ -86,7 +83,17 @@ function Picker({ label, value, title, icon, options, onSelect, search, classNam
         onClick={event => anchor ? close() : setAnchor(event.currentTarget)}
         className={className ? `branch-picker ${className}` : "branch-picker"}
       >
-        {icon}<span className="min-w-0 truncate">{value}</span><IconChevronDown size={11} className="shrink-0 opacity-65" />
+        {variant === "card" ? (
+          <>
+            <span className="branch-picker-card-icon">{icon}</span>
+            <span className="branch-picker-card-value">{value}</span>
+            <IconChevronDown size={12} className="branch-picker-card-chevron" />
+          </>
+        ) : (
+          <>
+            {icon}<span className="min-w-0 truncate">{value}</span><IconChevronDown size={11} className="shrink-0 opacity-65" />
+          </>
+        )}
       </button>
       {anchor && (
         <AnchoredMenu anchor={anchor} width={336} onClose={close} ariaLabel={label}>
@@ -107,10 +114,240 @@ function refOptions(refs: string[], value: string | null, current: string): RefO
   }));
 }
 
-function RefIcon({ value }: { value: string | null }) {
-  if (value?.startsWith("refs/remotes/")) return <IconCloud size={13} className="shrink-0 text-muted" />;
+function RefIcon({ value, accent }: { value: string | null; accent?: boolean }) {
+  const tone = accent ? "shrink-0 text-blue" : "shrink-0 text-muted";
+  if (value?.startsWith("refs/remotes/")) return <IconCloud size={13} className={tone} />;
   if (isPinnedCommitRef(value)) return <IconGitCommit size={13} className="shrink-0 text-blue" />;
-  return <IconGitBranch size={13} className="shrink-0 text-muted" />;
+  return <IconGitBranch size={13} className={tone} />;
+}
+
+function CompareTopologyGraph() {
+  return (
+    <svg
+      className="branch-compare-graph"
+      width="30"
+      height="72"
+      viewBox="0 0 30 72"
+      fill="none"
+      aria-hidden="true"
+    >
+      <path d="M9.5 56H20.5" className="branch-compare-graph-base" />
+      <path d="M6.5 53C6.5 29 11.5 16 20.3 16" className="branch-compare-graph-branch" />
+      <path d="M23.5 21.5V48.5" className="branch-compare-graph-arrow" />
+      <path d="M20.8 46.2L23.5 49.2L26.2 46.2" className="branch-compare-graph-arrowhead" />
+      <circle cx="6.5" cy="56" r="3" className="branch-compare-graph-node" />
+      <circle cx="23.5" cy="56" r="3" className="branch-compare-graph-node" />
+      <circle cx="23.5" cy="16" r="3.2" className="branch-compare-graph-node-target" />
+    </svg>
+  );
+}
+
+function BranchTipCard({ tip, loading }: { tip?: GitBranchTip; loading?: boolean }) {
+  const lang = useUiLanguage();
+  const { showToast } = useApp.getState();
+  const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    setCopied(false);
+  }, [tip?.hash]);
+  useEffect(() => () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
+
+  if (!tip) {
+    if (!loading) return null;
+    return (
+      <div className="branch-compare-tip branch-compare-tip-loading" aria-hidden="true">
+        <span className="branch-compare-tip-skel-avatar" />
+        <span className="branch-compare-tip-skel-line" />
+      </div>
+    );
+  }
+
+  const author = tip.authorName.trim() || msg("未知");
+  const timestamp = new Date(tip.authoredAtMs).toLocaleString(lang);
+  const copyLabel = msg("复制完整哈希 {hash}", { hash: tip.hash });
+
+  const handleCopyHash = async () => {
+    if (!await writeClipboardText(tip.hash)) {
+      showToast(msg("复制哈希失败"), "error");
+      return;
+    }
+    setCopied(true);
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopied(false), 1500);
+    showToast(msg("已复制提交哈希"), "info");
+  };
+
+  return (
+    <div className="branch-compare-tip">
+      <div
+        className="branch-compare-tip-main"
+        title={`${tip.subject}\n${author} · ${timestamp}\n${tip.hash}`}
+      >
+        <CommitAvatar author={tip.authorName} />
+        <span className="branch-compare-tip-author" title={author}>{author}</span>
+        <span className="branch-compare-tip-subject">{tip.subject}</span>
+        <time className="branch-compare-tip-time" title={timestamp}>
+          {relativeTime(tip.authoredAtMs, undefined, lang)}
+        </time>
+      </div>
+      <button
+        type="button"
+        className="branch-compare-tip-copy"
+        aria-label={copyLabel}
+        title={copyLabel}
+        onClick={() => void handleCopyHash()}
+      >
+        <span className="max-w-[9ch] truncate font-mono">{tip.shortHash}</span>
+        {copied ? <IconCheck size={12.5} className="text-ok" /> : <IconCopy size={12.5} />}
+      </button>
+    </div>
+  );
+}
+
+export interface BranchCompareBarProps {
+  target: string;
+  targetOptions: RefOption[];
+  onSelectTarget: (next: string) => void;
+  base: string | null;
+  baseNote?: string;
+  baseOptions: RefOption[];
+  onSelectBase: (next: string, note?: string) => void;
+  pinned: boolean;
+  canResetPinned: boolean;
+  onClearPinnedBase: () => void;
+  canSwap: boolean;
+  onSwap: () => void;
+  canPickCommitBase: boolean;
+  onPickCommitBase: () => void;
+  targetTip?: GitBranchTip;
+  baseTip?: GitBranchTip;
+  loadingTips?: boolean;
+}
+
+export function BranchCompareBar({
+  target,
+  targetOptions,
+  onSelectTarget,
+  base,
+  baseNote,
+  baseOptions,
+  onSelectBase,
+  pinned,
+  canResetPinned,
+  onClearPinnedBase,
+  canSwap,
+  onSwap,
+  canPickCommitBase,
+  onPickCommitBase,
+  targetTip,
+  baseTip,
+  loadingTips = false,
+}: BranchCompareBarProps) {
+  const showTipTrack = Boolean(targetTip || baseTip || loadingTips);
+  const targetDisplay = displayRef(target);
+  const targetTitle = msg("展示此分支相对下方分支的改动 · {ref}", { ref: targetDisplay });
+  const baseTitle = pinned && base
+    ? baseNote
+      ? `${msg("基线提交")} · ${base.slice(0, 10)} · ${baseNote}`
+      : `${msg("基线提交")} · ${base.slice(0, 10)}`
+    : base
+      ? msg("作为参照的分支 · {ref}", { ref: displayRef(base) })
+      : msg("选择基线");
+
+  return (
+    <div
+      className="branch-compare-bar"
+      role="group"
+      aria-label={msg("基线对比分支选择")}
+      data-swappable={canSwap}
+      data-has-tips={showTipTrack}
+    >
+      <CompareTopologyGraph />
+
+      <div className="branch-compare-picker-cell branch-compare-picker-target">
+        <Picker
+          label={msg("对比分支")}
+          title={targetTitle}
+          value={targetDisplay}
+          icon={<RefIcon value={target} accent />}
+          search={msg("搜索分支…")}
+          variant="card"
+          className="branch-picker-card branch-picker-target"
+          options={targetOptions}
+          onSelect={onSelectTarget}
+        />
+      </div>
+
+      <div className="branch-compare-picker-cell branch-compare-picker-base">
+        <Picker
+          label={msg("基线分支")}
+          title={baseTitle}
+          icon={<RefIcon value={base} />}
+          search={msg("搜索基线…")}
+          variant="card"
+          className={pinned ? "branch-picker-card branch-picker-pinned" : "branch-picker-card"}
+          options={baseOptions}
+          value={base ? (pinned ? base.slice(0, 7) : displayRef(base)) : msg("选择基线")}
+          onSelect={next => onSelectBase(next, next === base ? baseNote : undefined)}
+          footer={canPickCommitBase ? (close) => (
+            <button
+              type="button"
+              className="git-menu-item"
+              onClick={() => {
+                close();
+                onPickCommitBase();
+              }}
+            >
+              <span className="git-menu-tick"><IconGitCommit size={12} /></span>
+              <span className="git-menu-label">{msg("从提交列表选择指定提交…")}</span>
+            </button>
+          ) : undefined}
+        />
+        {pinned && canResetPinned && (
+          <button
+            type="button"
+            onClick={onClearPinnedBase}
+            title={msg("恢复默认基线")}
+            aria-label={msg("恢复默认基线")}
+            className="branch-icon-btn branch-compare-reset"
+          >
+            <IconX size={12} />
+          </button>
+        )}
+      </div>
+
+      {(canSwap || showTipTrack) && (
+        <div className="branch-compare-bridge">
+          {showTipTrack && <span aria-hidden="true" className="branch-compare-connector branch-compare-connector-top" />}
+          {canSwap && (
+            <button
+              type="button"
+              onClick={onSwap}
+              title={msg("互换上下分支")}
+              aria-label={msg("互换上下分支")}
+              className="branch-icon-btn branch-compare-swap"
+            >
+              <IconArrowUpDown size={13} />
+            </button>
+          )}
+          {showTipTrack && <span aria-hidden="true" className="branch-compare-connector branch-compare-connector-bottom" />}
+        </div>
+      )}
+
+      {showTipTrack && (
+        <>
+          <div className="branch-compare-tip-cell branch-compare-tip-target">
+            <BranchTipCard tip={targetTip} loading={loadingTips} />
+          </div>
+          <div className="branch-compare-tip-cell branch-compare-tip-base">
+            <BranchTipCard tip={baseTip} loading={loadingTips} />
+          </div>
+        </>
+      )}
+    </div>
+  );
 }
 
 function Notice({ children, error, retry, action }: {
@@ -160,25 +397,35 @@ export function GitBranchReview(props: BranchReviewProps) {
     return () => { stopped = true; };
   }, [cwd, rel, revision, retry, repo?.branch, repo?.detached, repo?.upstream]);
 
-  if (!cwd) return <Notice>{msg("请先选择工作区文件夹")}</Notice>;
-  if (snapshotError && !repo) return <Notice error retry={props.onChanged}>{snapshotError}</Notice>;
-  if (!snapshot) return <Notice>{msg("正在扫描工作区仓库…")}</Notice>;
-  if (!repo) return <Notice>{msg("未找到 Git 仓库")}</Notice>;
-
-  const current = checkoutRef(repo);
-  const choice = choices.get(repo.relPath) ?? {};
-  const info = branches?.rel === repo.relPath ? branches.info : undefined;
-  const branchError = branches?.rel === repo.relPath ? branches.error : undefined;
+  const current = repo ? checkoutRef(repo) : "HEAD";
+  const choice = repo ? (choices.get(repo.relPath) ?? {}) : {};
+  const info = repo && branches?.rel === repo.relPath ? branches.info : undefined;
+  const branchError = repo && branches?.rel === repo.relPath ? branches.error : undefined;
   const refs = info ? orderedSwitchRefs(info) : [];
-  if (!refs.includes(current)) refs.unshift(current);
+  if (repo && !refs.includes(current)) refs.unshift(current);
   // If an externally deleted branch was previously chosen, fall back smoothly to the current checkout.
   const target = choice.target && (!info || refs.includes(choice.target)) ? choice.target : current;
-  const update = (value: Choice) => setChoices(prev => new Map(prev).set(repo.relPath, value));
 
   const availableBases = info ? reviewBases(info, target) : [];
   const defaultBase = info ? defaultReviewBase(info, target) : null;
   const chosenBaseValid = choice.base && (isPinnedCommitRef(choice.base) || !info || availableBases.includes(choice.base));
   const base = chosenBaseValid ? choice.base! : defaultBase;
+  const compare = mode === "comparison";
+  const comparison = useBranchComparison(
+    cwd,
+    rel ?? "",
+    target,
+    base,
+    revision,
+    Boolean(cwd && repo?.hasHead && info && !branchError && compare),
+  );
+
+  if (!cwd) return <Notice>{msg("请先选择工作区文件夹")}</Notice>;
+  if (snapshotError && !repo) return <Notice error retry={props.onChanged}>{snapshotError}</Notice>;
+  if (!snapshot) return <Notice>{msg("正在扫描工作区仓库…")}</Notice>;
+  if (!repo) return <Notice>{msg("未找到 Git 仓库")}</Notice>;
+
+  const update = (value: Choice) => setChoices(prev => new Map(prev).set(repo.relPath, value));
   const baseOptions = info ? refOptions(availableBases, base, current) : [];
   const pinned = isPinnedCommitRef(base);
   if (pinned) {
@@ -226,15 +473,7 @@ export function GitBranchReview(props: BranchReviewProps) {
     });
   };
 
-  const compare = mode === "comparison";
   const isCheckoutTarget = target === current;
-  const baseTitle = pinned
-    ? choice.baseNote
-      ? `${msg("基线提交")} · ${base.slice(0, 10)} · ${choice.baseNote}`
-      : `${msg("基线提交")} · ${base.slice(0, 10)}`
-    : base
-      ? `${msg("基线分支")} · ${displayRef(base)}`
-      : msg("选择基线");
 
   return (
     <div className="branch-review">
@@ -270,74 +509,27 @@ export function GitBranchReview(props: BranchReviewProps) {
           </div>
         </div>
 
-        <div className="branch-context-bar">
+        <div className={compare ? "branch-context-bar branch-context-compare" : "branch-context-bar"}>
           {compare ? (
-            <div className="branch-compare-bar" role="group" aria-label={msg("基线对比分支选择")}>
-              <div className="branch-compare-side">
-                <span className="branch-role-label">{msg("基线")}</span>
-                <Picker
-                  label={msg("基线分支")}
-                  title={baseTitle}
-                  icon={<RefIcon value={base} />}
-                  search={msg("搜索基线…")}
-                  className={pinned ? "branch-picker-ref branch-picker-pinned" : "branch-picker-ref"}
-                  options={baseOptions}
-                  value={base ? (pinned ? base.slice(0, 7) : displayRef(base)) : msg("选择基线")}
-                  onSelect={next => selectBase(next, next === base ? choice.baseNote : undefined)}
-                  footer={repo.hasHead ? (close) => (
-                    <button
-                      type="button"
-                      className="git-menu-item"
-                      onClick={() => {
-                        close();
-                        setMode("history");
-                      }}
-                    >
-                      <span className="git-menu-tick"><IconGitCommit size={12} /></span>
-                      <span className="git-menu-label">{msg("从提交列表选择指定提交…")}</span>
-                    </button>
-                  ) : undefined}
-                />
-                {pinned && defaultBase && (
-                  <button
-                    type="button"
-                    onClick={clearPinnedBase}
-                    title={msg("恢复默认基线")}
-                    aria-label={msg("恢复默认基线")}
-                    className="branch-icon-btn"
-                  >
-                    <IconX size={11.5} />
-                  </button>
-                )}
-              </div>
-
-              <IconArrowRight size={13} className="branch-compare-arrow" />
-
-              <div className="branch-compare-side">
-                <span className="branch-role-label">{msg("对比")}</span>
-                <Picker
-                  label={msg("对比分支")}
-                  value={displayRef(target)}
-                  icon={<RefIcon value={target} />}
-                  search={msg("搜索分支…")}
-                  className="branch-picker-ref"
-                  options={refOptions(refs, target, current)}
-                  onSelect={selectTarget}
-                />
-              </div>
-
-              {canSwap && (
-                <button
-                  type="button"
-                  onClick={swapBranches}
-                  title={msg("互换基线与对比分支")}
-                  aria-label={msg("互换基线与对比分支")}
-                  className="branch-icon-btn branch-swap-btn"
-                >
-                  <IconArrowLeftRight size={12.5} />
-                </button>
-              )}
-            </div>
+            <BranchCompareBar
+              target={target}
+              targetOptions={refOptions(refs, target, current)}
+              onSelectTarget={selectTarget}
+              base={base}
+              baseNote={choice.baseNote}
+              baseOptions={baseOptions}
+              onSelectBase={selectBase}
+              pinned={pinned}
+              canResetPinned={Boolean(defaultBase)}
+              onClearPinnedBase={clearPinnedBase}
+              canSwap={canSwap}
+              onSwap={swapBranches}
+              canPickCommitBase={repo.hasHead}
+              onPickCommitBase={() => setMode("history")}
+              targetTip={comparison.data?.targetTip}
+              baseTip={comparison.data?.baseTip}
+              loadingTips={Boolean(repo.hasHead && base && comparison.loading)}
+            />
           ) : (
             <div className="branch-single-ref">
               <span className="branch-role-label">{msg("分支")}</span>
@@ -372,8 +564,10 @@ export function GitBranchReview(props: BranchReviewProps) {
           target={target}
           base={base}
           compare={compare}
+          comparison={comparison}
           sidebarCollapsed={sidebarCollapsed}
           onToggleSidebar={() => setSidebarCollapsed(v => !v)}
+          onSetSidebarCollapsed={setSidebarCollapsed}
           onSwitchToHistory={() => setMode("history")}
           selectBase={selectBase}
         />
@@ -442,9 +636,7 @@ export function CommitRow({ commit, target, expanded, select, children }: {
     if (copyTimer.current) clearTimeout(copyTimer.current);
   }, []);
 
-  const refs = filterDistinctRefs(commit.refs, displayRef(target), target === "HEAD")
-    .filter(r => r.kind !== "remote" || target !== `refs/remotes/${r.name}`);
-  const ref = refs.find(r => r.kind === "tag") ?? refs[0];
+  const ref = resolveCommitDisplayRef(commit.refs, target);
   const status = !commit.pushed ? <span className="text-ok">{msg("未推送")}</span>
     : ref ? (
       <span className="flex min-w-0 flex-1 items-center gap-1" title={ref.name}>
@@ -631,33 +823,65 @@ function FileList({ range, files, selected, onSelect, progressKey, commitCount, 
   );
 }
 
+interface StreamSnapshot {
+  range: ReviewRange;
+  files: GitCommitFileStat[];
+  activePath: string;
+  rangeKey: string;
+  progressKey: string;
+  width?: number;
+}
+
 function BranchBody({
-  cwd, tabId, repo, target, base, compare, sidebarCollapsed, onToggleSidebar,
-  selectBase, onSwitchToHistory, isWide, revision, aiBusy, onOpenFullscreen, onJumpToFile, onChanged,
+  cwd, tabId, repo, target, base, compare, comparison, sidebarCollapsed, onToggleSidebar,
+  onSetSidebarCollapsed, selectBase, onSwitchToHistory, isWide, revision, aiBusy,
+  onOpenFullscreen, onJumpToFile, onChanged,
 }: BranchReviewProps & {
   repo: RepoSummary; target: string; base: string | null; compare: boolean;
+  comparison: BranchComparisonState;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
+  onSetSidebarCollapsed: (collapsed: boolean) => void;
   onSwitchToHistory: () => void;
   selectBase: (value: string, note?: string) => void;
 }) {
   const history = useBranchHistory(cwd, repo.relPath, target, revision, !compare);
-  const comparison = useBranchComparison(cwd, repo.relPath, target, base, revision, compare);
   const { log, commit, detail } = history;
-  const [collapsed, setCollapsed] = useState(false);
   const [filter, setFilter] = useState("");
   const [opened, setOpened] = useState<{ range: string; path: string } | null>(null);
+  const [dismissedCompareRange, setDismissedCompareRange] = useState<string | null>(null);
+  const [closingStream, setClosingStream] = useState<StreamSnapshot | null>(null);
   const [scrollRequest, setScrollRequest] = useState<{ range: string; path: string; seq: number; instant?: boolean } | null>(null);
-  const [dragWidth, setDragWidth] = useState<number>();
   const width = useApp(s => s.workspace.reviewListWidth);
   const { setReviewListWidth } = useApp.getState();
   const root = useRef<HTMLDivElement>(null);
+  const sidebarRef = useRef<HTMLDivElement>(null);
+  const streamPaneRef = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const listScrollTop = useRef(0);
   const scrollSeq = useRef(0);
   const drag = useRef<(() => void) | null>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastStream = useRef<StreamSnapshot | null>(null);
   const diffCache = useRef<Map<string, Promise<TreeFileDiff>>>(new Map());
-  useEffect(() => () => drag.current?.(), []);
+
+  const cancelClosingStream = useCallback(() => {
+    if (closeTimer.current) {
+      clearTimeout(closeTimer.current);
+      closeTimer.current = null;
+    }
+    setClosingStream(null);
+  }, []);
+
+  useEffect(() => () => {
+    drag.current?.();
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+  }, []);
+
+  // Avoid showing a closing diff from the previous tab when switching between history and comparison.
+  useEffect(() => {
+    cancelClosingStream();
+  }, [compare, cancelClosingStream]);
 
   const loadTreeDiff = useCallback((baseTree: string, targetTree: string, filePath: string, oldPath: string | null) => {
     const key = JSON.stringify([cwd, repo.relPath, baseTree, targetTree, filePath, oldPath ?? null]);
@@ -682,10 +906,10 @@ function BranchBody({
   }, [cwd, repo.relPath]);
 
   const selectedRange = useMemo<ReviewRange | undefined>(() =>
-    !collapsed && commit && detail ? {
+    commit && detail ? {
       baseTree: resolveCommitDiffBase(commit), targetTree: commit.hash,
       files: detail.files, truncated: detail.truncated,
-    } : undefined, [collapsed, commit, detail]);
+    } : undefined, [commit, detail]);
   const range = compare ? comparison.data : selectedRange;
   const rangeKey = JSON.stringify([range?.baseTree, range?.targetTree]);
   const progressKey = JSON.stringify(["branch", cwd, repo.relPath, rangeKey]);
@@ -696,35 +920,67 @@ function BranchBody({
     return range.files.filter(f => f.path.toLowerCase().includes(query) || f.oldPath?.toLowerCase().includes(query));
   }, [range, query]);
   const explicitIndex = opened?.range === rangeKey ? files.findIndex(f => f.path === opened.path) : -1;
-  const index = explicitIndex >= 0 ? explicitIndex : isWide && files.length ? 0 : -1;
+  const compareAutoOpen = Boolean(compare && isWide && range?.files.length && dismissedCompareRange !== rangeKey);
+  const index = explicitIndex >= 0 ? explicitIndex : compareAutoOpen && files.length ? 0 : -1;
   const active = files[index];
   const singleDiff = !isWide && Boolean(active);
+  const diffOpen = isWide && Boolean((active && range && files.length > 0) || compareAutoOpen);
+  const effectiveSidebarCollapsed = Boolean(isWide && diffOpen && sidebarCollapsed);
+
+  if (isWide && active && range && files.length > 0) {
+    lastStream.current = { range, files, activePath: active.path, rangeKey, progressKey };
+  }
 
   const selectFile = useCallback((filePath: string, opts?: { instant?: boolean }) => {
     const enteringNarrowDiff = !isWide && !singleDiff;
     if (enteringNarrowDiff && list.current) {
       listScrollTop.current = list.current.scrollTop;
     }
+    cancelClosingStream();
+    setDismissedCompareRange(null);
     setOpened({ range: rangeKey, path: filePath });
     scrollSeq.current += 1;
     setScrollRequest({
       range: rangeKey,
       path: filePath,
       seq: scrollSeq.current,
-      instant: opts?.instant ?? enteringNarrowDiff,
+      instant: opts?.instant ?? (!diffOpen || enteringNarrowDiff),
     });
-  }, [isWide, singleDiff, rangeKey]);
+  }, [isWide, singleDiff, diffOpen, rangeKey, cancelClosingStream]);
 
   const handleScrollspyPath = useCallback((filePath: string) => {
     setOpened({ range: rangeKey, path: filePath });
-    if (isWide && !sidebarCollapsed && list.current) {
+    if (isWide && !effectiveSidebarCollapsed && list.current) {
       const targetBtn = Array.from(list.current.querySelectorAll<HTMLElement>('[data-row="file"]'))
         .find(el => el.dataset.filePath === filePath);
       targetBtn?.scrollIntoView({ block: "nearest" });
     }
-  }, [rangeKey, isWide, sidebarCollapsed]);
+  }, [rangeKey, isWide, effectiveSidebarCollapsed]);
 
   const back = useCallback(() => setOpened(null), []);
+
+  const closeDiff = useCallback(() => {
+    if (isWide && lastStream.current) {
+      const reducedMotion = typeof window !== "undefined"
+        && typeof window.matchMedia === "function"
+        && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (!reducedMotion) {
+        const measuredWidth = Math.round(streamPaneRef.current?.getBoundingClientRect().width ?? 0);
+        setClosingStream({
+          ...lastStream.current,
+          width: measuredWidth > 0 ? measuredWidth : undefined,
+        });
+        if (closeTimer.current) clearTimeout(closeTimer.current);
+        closeTimer.current = setTimeout(() => {
+          closeTimer.current = null;
+          setClosingStream(null);
+        }, 200);
+      }
+    }
+    setOpened(null);
+    if (compare) setDismissedCompareRange(rangeKey);
+    onSetSidebarCollapsed(false);
+  }, [isWide, compare, rangeKey, onSetSidebarCollapsed]);
 
   const previousSingle = useRef(false);
   useLayoutEffect(() => {
@@ -749,10 +1005,10 @@ function BranchBody({
   }, [singleDiff, back]);
 
   const selectCommit = (item: GitCommitItem) => {
-    const closing = commit === item && !collapsed;
-    history.setSelected(item.hash);
-    setCollapsed(closing);
-    back();
+    const closing = commit === item;
+    history.setSelected(closing ? null : item.hash);
+    if (diffOpen) closeDiff();
+    else setOpened(null);
   };
 
   const moveRow = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -764,7 +1020,7 @@ function BranchBody({
     const next = rows[rows.indexOf(row) + (event.key === "ArrowDown" ? 1 : -1)];
     event.preventDefault();
     if (!next) return;
-    if (row.dataset.row === "commit" || isWide) next.click();
+    if (row.dataset.row === "file" && isWide && diffOpen) next.click();
     next.focus({ preventScroll: true });
     next.scrollIntoView({ block: "nearest" });
   };
@@ -773,7 +1029,7 @@ function BranchBody({
     ? `${comparison.data.baseTree.slice(0, 9)} → ${comparison.data.targetTree.slice(0, 9)}`
     : undefined;
   const canMutate = log && reviewingCheckout(repo, target, log) && !history.loading && !history.error;
-  const commitHeaderActions = !compare && commit && !collapsed ? (
+  const commitHeaderActions = !compare && commit ? (
     <>
       <button
         type="button"
@@ -806,43 +1062,55 @@ function BranchBody({
     />
   );
 
-  const showSplit = isWide && Boolean(range?.files.length || (!compare && !collapsed && commit && !history.detailError));
-  const hideSidebar = singleDiff || (showSplit && sidebarCollapsed && files.length > 0);
+  const showDivider = isWide && diffOpen && !effectiveSidebarCollapsed;
+  const showSidebarCollapseBtn = isWide && diffOpen && !effectiveSidebarCollapsed;
   const handleNavigation = useCallback((nextIdx: number) => {
     const nextFile = files[nextIdx];
     if (!nextFile) return;
     selectFile(nextFile.path);
-    if (isWide && !sidebarCollapsed && list.current) {
+    if (isWide && !effectiveSidebarCollapsed && list.current) {
       const targetBtn = Array.from(list.current.querySelectorAll<HTMLElement>('[data-row="file"]'))
         .find(el => el.dataset.filePath === nextFile.path);
       targetBtn?.scrollIntoView({ block: "nearest" });
     }
-  }, [files, selectFile, isWide, sidebarCollapsed]);
+  }, [files, selectFile, isWide, effectiveSidebarCollapsed]);
 
   const activeScrollRequest = scrollRequest?.range === rangeKey ? scrollRequest : null;
+  const renderStream = isWide
+    ? (active && range && files.length > 0
+      ? { snapshot: { range, files, activePath: active.path, rangeKey, progressKey }, closing: false }
+      : closingStream
+        ? { snapshot: closingStream, closing: true }
+        : null)
+    : (active && range && files.length > 0
+      ? { snapshot: { range, files, activePath: active.path, rangeKey, progressKey }, closing: false }
+      : null);
+
+  const sidebarClass = isWide
+    ? `branch-sidebar branch-sidebar-wide ${
+        effectiveSidebarCollapsed
+          ? "branch-sidebar-collapsed"
+          : diffOpen
+            ? "branch-sidebar-split"
+            : "branch-sidebar-full"
+      }`
+    : singleDiff
+      ? "hidden"
+      : "branch-sidebar flex-1";
+
+  const sidebarStyle: CSSProperties | undefined = isWide
+    ? ({ "--branch-list-width": `${width}px` } as CSSProperties)
+    : undefined;
 
   return (
     <div ref={root} className="branch-body">
       <div
-        className={hideSidebar ? "hidden" : `branch-sidebar ${showSplit ? "branch-split" : "flex-1"}`}
-        style={showSplit ? { width: dragWidth ?? width, maxWidth: "calc(100% - 360px)" } : undefined}
+        ref={sidebarRef}
+        className={sidebarClass}
+        style={sidebarStyle}
+        aria-hidden={effectiveSidebarCollapsed || undefined}
+        inert={effectiveSidebarCollapsed || undefined}
       >
-        {showSplit && (
-          <div
-            role="separator" aria-orientation="vertical" aria-label={msg("调整文件列表宽度")}
-            className="branch-divider"
-            onDoubleClick={() => setReviewListWidth(300)}
-            onMouseDown={event => {
-              if (!root.current) return;
-              const max = Math.min(640, root.current.clientWidth - 360);
-              drag.current = startColumnDrag(event, {
-                startWidth: event.currentTarget.parentElement!.clientWidth, direction: 1, min: 250, max,
-                onChange: next => setDragWidth(next),
-                onEnd: (next, _, moved) => { setDragWidth(undefined); if (moved) setReviewListWidth(next); },
-              });
-            }}
-          />
-        )}
         <div className="branch-filter-row">
           {compare ? (
             <Filter value={filter} onChange={setFilter} placeholder={msg("过滤文件")} />
@@ -850,26 +1118,31 @@ function BranchBody({
             <>
               <Filter
                 value={history.query}
-                onChange={value => {
-                  history.setQuery(value);
-                  setCollapsed(false);
-                }}
+                onChange={value => history.setQuery(value)}
                 placeholder={msg("筛选提交信息、哈希或作者…")}
               />
               {!!log?.unpushedCommits && (
                 <button
                   type="button" aria-pressed={history.scope === "unpushed"} className="branch-unpushed"
                   title={msg("只显示尚未推送到远程的提交")}
-                  onClick={() => {
-                    history.setScope(history.scope === "all" ? "unpushed" : "all");
-                    setCollapsed(false);
-                  }}
+                  onClick={() => history.setScope(history.scope === "all" ? "unpushed" : "all")}
                 >
                   <span>{msg("仅未推送")}</span>
                   <span className="font-mono tabular-nums">{log.unpushedCommits}</span>
                 </button>
               )}
             </>
+          )}
+          {showSidebarCollapseBtn && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              title={msg("收起左侧列表")}
+              aria-label={msg("收起左侧列表")}
+              className="branch-icon-btn branch-sidebar-collapse-btn"
+            >
+              <IconSidebar size={14} />
+            </button>
           )}
         </div>
         <div ref={list} onKeyDown={moveRow} className="branch-scroll">
@@ -902,10 +1175,10 @@ function BranchBody({
               {log && history.commits.map(item => (
                 <CommitRow
                   key={item.hash} commit={item} target={target}
-                  expanded={!collapsed && commit === item}
+                  expanded={commit === item}
                   select={() => selectCommit(item)}
                 >
-                  {commit === item && !collapsed && (
+                  {commit === item && (
                     history.detailError ? <Notice error retry={history.retryDetail}>{history.detailError}</Notice>
                       : !detail ? <Notice>{msg("正在读取提交详情…")}</Notice> : fileList
                   )}
@@ -926,35 +1199,70 @@ function BranchBody({
         </div>
       </div>
 
-      {active && range && files.length > 0 ? (
-        <BranchDiffStream
-          cwd={cwd}
-          tabId={tabId}
-          repo={repo}
-          rangeKey={rangeKey}
-          baseTree={range.baseTree}
-          targetTree={range.targetTree}
-          files={files}
-          activePath={active.path}
-          scrollRequest={activeScrollRequest}
-          progressKey={progressKey}
-          isWide={isWide}
-          sidebarCollapsed={sidebarCollapsed}
-          onToggleSidebar={onToggleSidebar}
-          onBack={!isWide ? back : undefined}
-          onActivePathChange={handleScrollspyPath}
-          onSelectFileIndex={handleNavigation}
-          onJumpToFile={target === checkoutRef(repo)
-            ? (wsPath, line, newTab) => onJumpToFile(wsPath, line, newTab)
-            : undefined}
-          onOpenFullscreen={onOpenFullscreen}
-          loadTreeDiff={loadTreeDiff}
+      {showDivider && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={msg("调整文件列表宽度")}
+          title={msg("拖动调整宽度，向右拉至边缘可收起右侧 Diff")}
+          className="branch-divider"
+          onDoubleClick={() => setReviewListWidth(300)}
+          onMouseDown={event => {
+            if (event.button !== 0 || !root.current || !sidebarRef.current) return;
+            drag.current?.();
+            drag.current = startBranchSplitResize(
+              event,
+              root.current,
+              sidebarRef.current,
+              root.current.clientWidth,
+              setReviewListWidth,
+              closeDiff,
+              () => onSetSidebarCollapsed(true),
+            );
+          }}
         />
-      ) : showSplit ? (
-        <div className="flex min-h-0 min-w-0 flex-1 items-center justify-center bg-canvas px-4 text-ui-sm text-muted">
-          {!compare && !detail && !history.detailError
-            ? msg("正在读取提交详情…")
-            : msg("选择文件查看 Diff")}
+      )}
+
+      {renderStream ? (
+        <div
+          ref={streamPaneRef}
+          className="branch-stream-pane"
+          data-closing={renderStream.closing || undefined}
+          aria-hidden={renderStream.closing || undefined}
+          style={
+            renderStream.closing && renderStream.snapshot.width
+              ? ({ "--closing-stream-width": `${renderStream.snapshot.width}px` } as CSSProperties)
+              : undefined
+          }
+        >
+          <BranchDiffStream
+            cwd={cwd}
+            tabId={tabId}
+            repo={repo}
+            rangeKey={renderStream.snapshot.rangeKey}
+            baseTree={renderStream.snapshot.range.baseTree}
+            targetTree={renderStream.snapshot.range.targetTree}
+            files={renderStream.snapshot.files}
+            activePath={renderStream.snapshot.activePath}
+            scrollRequest={renderStream.closing ? null : activeScrollRequest}
+            progressKey={renderStream.snapshot.progressKey}
+            isWide={isWide}
+            sidebarCollapsed={effectiveSidebarCollapsed}
+            onToggleSidebar={onToggleSidebar}
+            onCloseDiff={isWide ? closeDiff : undefined}
+            onBack={!isWide ? back : undefined}
+            onActivePathChange={handleScrollspyPath}
+            onSelectFileIndex={handleNavigation}
+            onJumpToFile={target === checkoutRef(repo)
+              ? (wsPath, line, newTab) => onJumpToFile(wsPath, line, newTab)
+              : undefined}
+            onOpenFullscreen={onOpenFullscreen}
+            loadTreeDiff={loadTreeDiff}
+          />
+        </div>
+      ) : diffOpen ? (
+        <div className="branch-stream-pane flex items-center justify-center bg-canvas px-4 text-ui-sm text-muted">
+          {msg("选择文件查看 Diff")}
         </div>
       ) : null}
     </div>

@@ -20,7 +20,7 @@ import { FileTypeBadge } from "./FileTypeBadge";
 import {
   IconAlertCircle, IconArrowLeft, IconCheck, IconChevronDown, IconChevronLeft,
   IconChevronRight, IconChevronsDownUp, IconChevronsUpDown, IconColumns, IconCopy,
-  IconFileDiff, IconJumpToSource, IconList, IconMaximize, IconSidebar, IconWrapText,
+  IconFileDiff, IconJumpToSource, IconList, IconMaximize, IconPanelRight, IconSidebar, IconWrapText,
 } from "./Icons";
 import { gitStatusFileNameClass, gitStatusLabel, LineCounts } from "./ReviewVisuals";
 import { SelectionThumb } from "./SelectionMotion";
@@ -82,6 +82,7 @@ export interface BranchDiffStreamProps {
   isWide: boolean;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
+  onCloseDiff?: () => void;
   onBack?: () => void;
   onActivePathChange: (path: string) => void;
   onSelectFileIndex: (index: number) => void;
@@ -399,7 +400,7 @@ const StreamFileCard = memo(function StreamFileCard({
 
 export function BranchDiffStream({
   cwd, tabId, repo, rangeKey, baseTree, targetTree, files, activePath, scrollRequest,
-  progressKey, isWide, sidebarCollapsed, onToggleSidebar, onBack,
+  progressKey, isWide, sidebarCollapsed, onToggleSidebar, onCloseDiff, onBack,
   onActivePathChange, onSelectFileIndex, onJumpToFile, onOpenFullscreen, loadTreeDiff,
 }: BranchDiffStreamProps) {
   const diffMode = useApp(s => s.workspace.reviewDiffMode);
@@ -594,16 +595,18 @@ export function BranchDiffStream({
       <div className="branch-stream-toolbar @container">
         <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
           {isWide ? (
-            <button
-              type="button"
-              onClick={onToggleSidebar}
-              aria-pressed={sidebarCollapsed}
-              title={sidebarCollapsed ? msg("展开左侧列表") : msg("收起左侧列表")}
-              aria-label={sidebarCollapsed ? msg("展开左侧列表") : msg("收起左侧列表")}
-              className={`branch-stream-icon-btn ${sidebarCollapsed ? "bg-active text-ink-strong" : ""}`}
-            >
-              <IconSidebar size={14} />
-            </button>
+            sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={onToggleSidebar}
+                aria-pressed={false}
+                title={msg("展开左侧列表")}
+                aria-label={msg("展开左侧列表")}
+                className="branch-stream-icon-btn"
+              >
+                <IconSidebar size={14} />
+              </button>
+            )
           ) : onBack ? (
             <button
               type="button"
@@ -729,6 +732,21 @@ export function BranchDiffStream({
             >
               <IconMaximize size={13} />
             </button>
+          )}
+
+          {isWide && onCloseDiff && (
+            <>
+              <span aria-hidden="true" className="mx-1 h-3.5 w-px shrink-0 bg-line" />
+              <button
+                type="button"
+                onClick={onCloseDiff}
+                title={msg("收起右侧 Diff")}
+                aria-label={msg("收起右侧 Diff")}
+                className="branch-stream-icon-btn"
+              >
+                <IconPanelRight size={14} />
+              </button>
+            </>
           )}
         </div>
       </div>

@@ -26,6 +26,7 @@ import type {
   GitActionResult,
   GitBlameRange,
   GitBranchInfo,
+  GitBranchTip,
   GitCommitDetail,
   GitCommitFileStat,
   GitCommitLogPage,
@@ -1366,6 +1367,10 @@ function mockBranchHistory(repo: MockGitRepo, ref: string): MockGitCommit[] {
   }
   const reachable = mockCommitsRetainedByReset(repo.commits, tip.hash);
   return repo.commits.filter(c => reachable.has(c.hash));
+}
+
+function mockBranchTip({ hash, shortHash, subject, authorName, authoredAtMs }: MockGitCommit): GitBranchTip {
+  return { hash, shortHash, subject, authorName, authoredAtMs };
 }
 
 function markMockPushed(repo: MockGitRepo, ref: string) {
@@ -5394,10 +5399,11 @@ ${">>>>>>> incoming"}
     gitCompareBranch: async (cwd, repoRelPath, baseRef, targetRef) => {
       const repo = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace").find(r => r.relPath === repoRelPath);
       if (!repo) throw { code: "not_found", message: "无法读取提交历史" };
-      const base = new Set(mockBranchHistory(repo, baseRef).map(c => c.hash));
+      const baseHistory = mockBranchHistory(repo, baseRef);
+      const base = new Set(baseHistory.map(c => c.hash));
       const target = mockBranchHistory(repo, targetRef);
       const fork = target.find(c => base.has(c.hash));
-      if (!fork || !target[0]) throw { code: "bad_request", message: "所选分支与基线没有共同祖先" };
+      if (!fork || !target[0] || !baseHistory[0]) throw { code: "bad_request", message: "所选分支与基线没有共同祖先" };
       const commits = target.filter(c => !base.has(c.hash));
       const files = new Map<string, TreeDiffFile>();
       for (const c of commits.reverse()) {
@@ -5416,6 +5422,7 @@ ${">>>>>>> incoming"}
       }
       return {
         repoRelPath, baseTree: fork.hash, targetTree: target[0].hash, commitCount: commits.length,
+        baseTip: mockBranchTip(baseHistory[0]), targetTip: mockBranchTip(target[0]),
         files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path)),
         truncated: false,
       };

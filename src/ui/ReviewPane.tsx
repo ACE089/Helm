@@ -4255,7 +4255,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const renderGitTree = (hidden = false) => (
     <div
       hidden={hidden}
-      style={showSplitDiff ? { width: listWidth, maxWidth: `calc(100% - ${MIN_DIFF_WIDTH}px)` } : undefined}
+      style={showSplitDiff ? { width: Math.min(listWidth, 640), maxWidth: `calc(100% - ${MIN_DIFF_WIDTH}px)` } : undefined}
       className={
         hidden
           ? "hidden"
