@@ -5,6 +5,7 @@ import type { Bridge, GitDiffHunk, RepoFileChange, RepoSummary, WorkspaceGitSnap
 import { extractDiffChangeBlocks } from "../git/diff-context";
 import { getFileReadStatus, summarizeReadProgress, useReviewStore } from "../review/store";
 import { FlatReviewFilesView } from "./FlatReviewFilesView";
+import { BranchDiffStream } from "./BranchDiffStream";
 import { GitBranchReview } from "./GitBranchReview";
 import {
   GitDiffViewer,
@@ -541,7 +542,7 @@ describe("Git review UX regressions", () => {
     );
     expect(singleHtml).toContain("demo-repo");
     expect(singleHtml).toContain("feat/review");
-    expect(singleHtml).toContain("提交记录");
+    expect(singleHtml).toContain("提交列表");
     expect(singleHtml).toContain("基线对比");
     // Single-repo displays repo name as plain text rather than a repo picker button.
     expect(singleHtml).not.toContain('aria-label="仓库 · demo-repo"');
@@ -572,5 +573,61 @@ describe("Git review UX regressions", () => {
     );
     expect(multiHtml).toContain('aria-label="仓库 · service-b"');
     expect(multiHtml).toContain('aria-label="审查分支 · main"');
+  });
+
+  it("renders BranchDiffStream with all selected-range files and collapsible left sidebar toggle in wide mode", () => {
+    const repo = makeRepo({ relPath: "repo-a", name: "repo-a", branch: "feat/stream" });
+    const files = [
+      { path: "src/alpha.ts", oldPath: null, status: "modified" as const, additions: 12, deletions: 4 },
+      { path: "src/beta.ts", oldPath: null, status: "added" as const, additions: 30, deletions: 0 },
+    ];
+    const wideHtml = renderToStaticMarkup(
+      createElement(BranchDiffStream, {
+        cwd: "/path/to/workspace",
+        tabId: "tab-stream",
+        repo,
+        rangeKey: "base..target",
+        baseTree: "1111111111111111111111111111111111111111",
+        targetTree: "2222222222222222222222222222222222222222",
+        files,
+        activePath: "src/alpha.ts",
+        scrollRequest: null,
+        progressKey: "branch-stream-key",
+        isWide: true,
+        sidebarCollapsed: false,
+        onToggleSidebar: () => {},
+        onActivePathChange: () => {},
+        onSelectFileIndex: () => {},
+        loadTreeDiff: async () => { throw new Error("not called in SSR"); },
+      }),
+    );
+    expect(wideHtml).toContain("收起左侧列表");
+    expect(wideHtml).toContain("alpha.ts");
+    expect(wideHtml).toContain("beta.ts");
+    expect(wideHtml).toContain("1/2");
+    expect(wideHtml).toContain("并排");
+
+    const collapsedHtml = renderToStaticMarkup(
+      createElement(BranchDiffStream, {
+        cwd: "/path/to/workspace",
+        tabId: "tab-stream",
+        repo,
+        rangeKey: "base..target",
+        baseTree: "1111111111111111111111111111111111111111",
+        targetTree: "2222222222222222222222222222222222222222",
+        files,
+        activePath: "src/beta.ts",
+        scrollRequest: null,
+        progressKey: "branch-stream-key",
+        isWide: true,
+        sidebarCollapsed: true,
+        onToggleSidebar: () => {},
+        onActivePathChange: () => {},
+        onSelectFileIndex: () => {},
+        loadTreeDiff: async () => { throw new Error("not called in SSR"); },
+      }),
+    );
+    expect(collapsedHtml).toContain("展开左侧列表");
+    expect(collapsedHtml).toContain("2/2");
   });
 });

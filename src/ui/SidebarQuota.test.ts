@@ -208,6 +208,36 @@ describe("selectSidebarQuota", () => {
     expect(selected.current?.rows.map((row) => row.key)).toEqual(["five_hour", "seven_day"]);
   });
 
+  it.each([
+    { harness: "antigravity", group: "Gemini Models", window: "5h" },
+    { harness: "codex", group: "Codex", window: "mins:300" },
+  ] as const)("keeps the unused $harness five-hour window full while the weekly timer runs", ({ harness, group, window }) => {
+    const quota = makeQuota([
+      win({ key: "primary", window, group, label: "5 小时额度", usedPercent: 0, resetsAtMs: NOW + 5 * HOUR }),
+      win({ key: "secondary", window: "weekly", group, label: "每周额度", usedPercent: 31, resetsAtMs: NOW + 99 * HOUR }),
+    ]);
+    for (const [hours, weekly] of [[0, "4d 3h"], [1, "4d 2h"], [5, "3d 22h"]] as const) {
+      const selected = selectSidebarQuota({ harness, modelHint: "Gemini", quota, now: NOW + hours * HOUR });
+      expect(selected?.status === "ready" && selected.current?.rows).toMatchObject([
+        { remaining: 100, reset: { relative: "约 5h 0m 后重置", text: "约 5h 0m 后重置" } },
+        { remaining: 69, reset: { relative: `约 ${weekly} 后重置` } },
+      ]);
+    }
+  });
+
+  it("keeps server reset times for other periods and harnesses even at full quota", () => {
+    const fiveHour = win({
+      key: "five_hour", window: "5h", group: "Plan", label: "5 小时额度", usedPercent: 0, resetsAtMs: NOW + 2 * HOUR,
+    });
+    const weekly = { ...fiveHour, key: "weekly", window: "weekly", label: "每周额度" };
+    for (const harness of ["antigravity", "codex", "claude"] as const) {
+      const quota = makeQuota(harness === "claude" ? [fiveHour, weekly] : [weekly]);
+      const selected = selectSidebarQuota({ harness, quota, now: NOW });
+      expect(selected?.status === "ready" && selected.current?.rows.map((row) => row.reset?.relative))
+        .toEqual(quota.windows.map(() => "约 2h 0m 后重置"));
+    }
+  });
+
   it("marks active group expired without promoting another valid group, while keeping it expandable", () => {
     const selected = selectSidebarQuota({
       harness: "antigravity",
@@ -613,6 +643,8 @@ describe("SidebarQuota rendering", () => {
       const enSwitched = renderToStaticMarkup(createElement(SidebarQuota));
       expect(enSwitched.indexOf(">Claude &amp; GPT<")).toBeLessThan(enSwitched.indexOf(">Gemini<"));
       expect(enSwitched).toContain(">· Left<");
+      expect(enSwitched).toContain("Resets in about 5h 0m");
+      expect(enSwitched).toContain('dateTime="PT5H"');
       expect(enSwitched).toContain('aria-label="Refresh quota"');
     } finally {
       useApp.setState(initial);

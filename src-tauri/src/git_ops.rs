@@ -553,6 +553,35 @@ async fn compute_repo_state_stamp_from_porcelain_v2(repo: &Path, porcelain_v2_z:
         .unwrap_or_else(|_| crate::git_merge::stamp(repo))
 }
 
+async fn snapshot_status(git_bin: &Path, repo: &Path) -> GitOutput {
+    run_git(
+        git_bin,
+        repo,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-uall",
+            "-z",
+        ],
+        GIT_OP_TIMEOUT,
+    )
+    .await
+}
+
+/// Recheck the complete status used by RepoSummary. The periodic probe below can truncate it.
+pub(crate) async fn read_snapshot_stamp(git_bin: &Path, repo: &Path) -> Result<String, GitError> {
+    let status = snapshot_status(git_bin, repo).await;
+    if status.exit_code != 0 {
+        return Err(GitError::io(non_empty_error(
+            &status,
+            "无法读取 git status",
+        )));
+    }
+    Ok(compute_repo_state_stamp_from_porcelain_v2(repo, status.stdout).await)
+}
+
 /// Metadata stamp for `.git` entries plus a worktree status/stat digest so Review probes also
 /// notice external worktree edits (including files inside newly created untracked directories)
 /// that leave `.git/index` untouched.
@@ -1229,12 +1258,7 @@ async fn compute_worktree_hashes(
 async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary {
     let merge_head = crate::git_merge::head(&repo.abs_path);
     let (status_res, unstaged_stat_res, staged_stat_res, unpushed_res) = tokio::join!(
-        run_git(
-            git_bin,
-            &repo.abs_path,
-            &["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uall", "-z"],
-            GIT_OP_TIMEOUT,
-        ),
+        snapshot_status(git_bin, &repo.abs_path),
         run_git(
             git_bin,
             &repo.abs_path,

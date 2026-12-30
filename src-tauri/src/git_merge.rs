@@ -1,7 +1,7 @@
 //! Git owns the operation and its lifetime. Never infer completion from the last UI action.
 use crate::git_ops::{
-    non_empty_error, resolve_file_inside_repo, resolve_repo_path, run_git, GitError,
-    GIT_OP_TIMEOUT, MAX_WORKTREE_HASH_BYTES,
+    non_empty_error, read_snapshot_stamp, resolve_file_inside_repo, resolve_repo_path, run_git,
+    GitError, GIT_OP_TIMEOUT, MAX_WORKTREE_HASH_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -81,7 +81,7 @@ pub fn head(repo: &Path) -> Option<String> {
     .then(|| value.to_owned())
 }
 
-// Poll a few metadata entries instead of running a full status + diff on every tick.
+// The metadata portion of the review snapshot. Merge confirmations use the full index_stamp.
 pub fn stamp(repo: &Path) -> String {
     let dir = git_dir(repo);
     ["index", "MERGE_HEAD", "HEAD"]
@@ -114,6 +114,20 @@ pub async fn unmerged(bin: &Path, repo: &Path) -> Result<bool, GitError> {
 
 fn stale() -> GitError {
     GitError::bad_request("文件或合并状态已在外部更新。已保留草稿，请重新读取后再处理。")
+}
+
+async fn check_confirmation(
+    bin: &Path,
+    repo: &Path,
+    expected_head: &str,
+    expected_stamp: &str,
+) -> Result<(), GitError> {
+    if read_snapshot_stamp(bin, repo).await? != expected_stamp
+        || head(repo).as_deref() != Some(expected_head)
+    {
+        return Err(stale());
+    }
+    Ok(())
 }
 
 fn checked_file(repo: &Path, path: &str) -> Result<PathBuf, GitError> {
@@ -331,18 +345,14 @@ pub async fn execute(
             if message.trim().is_empty() || unmerged(bin, &repo).await? {
                 return Err(GitError::bad_request("请先解决全部冲突并填写合并信息"));
             }
-            if head(&repo).as_deref() != Some(&expected) || stamp(&repo) != expected_stamp {
-                return Err(stale());
-            }
+            check_confirmation(bin, &repo, &expected, &expected_stamp).await?;
             git(bin, &repo, &["commit", "-m", message.trim()]).await?;
         }
         Request::Abort {
             head: expected,
             stamp: expected_stamp,
         } => {
-            if head(&repo).as_deref() != Some(&expected) || stamp(&repo) != expected_stamp {
-                return Err(stale());
-            }
+            check_confirmation(bin, &repo, &expected, &expected_stamp).await?;
             git(bin, &repo, &["merge", "--abort"]).await?;
         }
     }
@@ -355,10 +365,27 @@ mod tests {
     use crate::git_ops::{
         perform_git_sync, read_workspace_git_snapshot,
         tests::{git_sync_cmd as cmd, init_repo, TempDir},
+        RepoSummary,
     };
 
     fn bin() -> &'static Path {
         Path::new("git")
+    }
+    async fn snapshot(cwd: &Path, rel: &str) -> RepoSummary {
+        read_workspace_git_snapshot(bin(), cwd, None)
+            .await
+            .unwrap()
+            .repos
+            .into_iter()
+            .find(|r| r.rel_path == rel)
+            .unwrap()
+    }
+    fn finish(summary: RepoSummary) -> Request {
+        Request::Finish {
+            head: summary.merge_head.unwrap(),
+            stamp: summary.index_stamp,
+            message: "merge".into(),
+        }
     }
     const NAME: &str = "a [1].txt";
     fn commit(root: &Path, text: &str) {
@@ -393,6 +420,47 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn manual_branch_resolution_finishes_with_the_refreshed_snapshot() {
+        let temp = TempDir::new("manual-merge");
+        let repo = &temp.path;
+        init_repo(repo);
+        commit(repo, "base\n");
+        cmd(repo, &["switch", "-c", "topic"]);
+        fs::write(repo.join("incoming.txt"), "automatic\n").unwrap();
+        commit(repo, "theirs\n");
+        cmd(repo, &["switch", "main"]);
+        commit(repo, "ours\n");
+        let merge = run_git(bin(), repo, &["merge", "topic"], GIT_OP_TIMEOUT).await;
+        assert_eq!(merge.exit_code, 1);
+
+        let conflict = read(bin(), repo, NAME).await.unwrap();
+        execute(
+            bin(),
+            repo,
+            ".",
+            Request::Resolve {
+                path: NAME.into(),
+                version: conflict.version,
+                result: Resolution::Text {
+                    text: "manual\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let ready = snapshot(repo, ".").await;
+        assert!(ready.unstaged.is_empty());
+        assert_eq!(ready.staged.len(), 2);
+        execute(bin(), repo, ".", finish(ready)).await.unwrap();
+        assert!(head(repo).is_none());
+        assert_eq!(cmd(repo, &["show", "HEAD:a [1].txt"]), "manual\n");
+        assert_eq!(cmd(repo, &["show", "HEAD:incoming.txt"]), "automatic\n");
+        assert_eq!(
+            cmd(repo, &["rev-parse", "HEAD^2"]),
+            cmd(repo, &["rev-parse", "topic"])
+        );
+    }
+    #[tokio::test]
     async fn divergent_pull_preserves_draft_and_guards_against_external_updates() {
         let temp = pair();
         let root = &temp.path;
@@ -402,26 +470,13 @@ mod tests {
         let before = stamp(&repo);
         pull(root).await;
         assert_ne!(before, stamp(&repo));
-        let snapshot = read_workspace_git_snapshot(bin(), root, None)
-            .await
-            .unwrap();
-        let local = snapshot
-            .repos
-            .iter()
-            .find(|r| r.rel_path == "local")
-            .unwrap();
-        let h = local.merge_head.clone().unwrap();
+        let local = snapshot(root, "local").await;
         assert_eq!(local.unstaged[0].status, "conflicted");
         let c = read(bin(), &repo, NAME).await.unwrap();
         assert_eq!(c.base.as_deref(), Some("base\n"));
         assert_eq!(c.ours.as_deref(), Some("local\n"));
         assert_eq!(c.theirs.as_deref(), Some("remote\n"));
-        let finish = || Request::Finish {
-            head: h.clone(),
-            stamp: stamp(&repo),
-            message: "merge".into(),
-        };
-        assert!(execute(bin(), root, "local", finish()).await.is_err());
+        assert!(execute(bin(), root, "local", finish(local)).await.is_err());
         fs::write(repo.join(NAME), "external\n").unwrap();
         assert!(resolve(bin(), &repo, NAME, &c.version, Resolution::Ours)
             .await
@@ -441,7 +496,8 @@ mod tests {
         .unwrap();
         assert!(!unmerged(bin(), &repo).await.unwrap());
         assert!(head(&repo).is_some());
-        execute(bin(), root, "local", finish()).await.unwrap();
+        let ready = snapshot(root, "local").await;
+        execute(bin(), root, "local", finish(ready)).await.unwrap();
         assert!(head(&repo).is_none());
         assert_eq!(cmd(&repo, &["show", "HEAD:a [1].txt"]), "both\n");
         assert_eq!(fs::read_to_string(repo.join("draft")).unwrap(), "mine");
@@ -481,18 +537,24 @@ mod tests {
         let out = perform_git_sync(bin(), &space, ".", "pull").await.unwrap();
         assert!(!out.ok);
         assert!(head(&repo).is_none());
-        let h = head(&space).unwrap();
-        execute(
-            bin(),
-            &space,
-            ".",
-            Request::Abort {
-                head: h,
-                stamp: stamp(&space),
-            },
-        )
-        .await
-        .unwrap();
+        let abort = |summary: RepoSummary| Request::Abort {
+            head: summary.merge_head.unwrap(),
+            stamp: summary.index_stamp,
+        };
+        let pending = snapshot(&space, ".").await;
+        fs::write(space.join(NAME), "worktree edit\n").unwrap();
+        assert_eq!(
+            execute(bin(), &space, ".", abort(pending))
+                .await
+                .unwrap_err(),
+            stale()
+        );
+        assert_eq!(
+            fs::read_to_string(space.join(NAME)).unwrap(),
+            "worktree edit\n"
+        );
+        let refreshed = snapshot(&space, ".").await;
+        execute(bin(), &space, ".", abort(refreshed)).await.unwrap();
         assert_eq!(fs::read_to_string(space.join(NAME)).unwrap(), "local\n");
         assert_eq!(fs::read_to_string(space.join("draft")).unwrap(), "mine");
         assert!(head(&space).is_none());
@@ -537,28 +599,21 @@ mod tests {
         let repo = temp.path.join("local");
         commit(&repo, "different");
         pull(&temp.path).await;
-        let pending = stamp(&repo);
-        let old_head = head(&repo).unwrap();
+        let pending = snapshot(&repo, ".").await;
         fs::write(repo.join(NAME), "resolved").unwrap();
         cmd(&repo, &["add", "-A"]);
-        let staged = stamp(&repo);
-        assert_ne!(pending, staged);
-        assert!(execute(
-            bin(),
-            &repo,
-            ".",
-            Request::Finish {
-                head: old_head,
-                stamp: pending,
-                message: "stale confirmation".into()
-            }
-        )
-        .await
-        .is_err());
+        let staged = snapshot(&repo, ".").await;
+        assert_ne!(pending.index_stamp, staged.index_stamp);
+        assert_eq!(
+            execute(bin(), &repo, ".", finish(pending))
+                .await
+                .unwrap_err(),
+            stale()
+        );
         assert!(head(&repo).is_some());
         assert!(!unmerged(bin(), &repo).await.unwrap());
         cmd(&repo, &["commit", "-m", "external merge"]);
-        assert_ne!(staged, stamp(&repo));
+        assert_ne!(staged.index_stamp, snapshot(&repo, ".").await.index_stamp);
         assert!(head(&repo).is_none());
     }
 

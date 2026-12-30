@@ -182,9 +182,13 @@
 .branch-icon-btn:focus-visible,
 .branch-tabs > button:focus-visible,
 .branch-unpushed:focus-visible,
-.branch-actions > button:focus-visible,
+.branch-commit-more:focus-visible,
+.branch-commit-copy:focus-visible,
+.branch-inline-action:focus-visible,
 .branch-read:focus-visible,
-.branch-load-more:focus-visible {
+.branch-load-more:focus-visible,
+.branch-stream-icon-btn:focus-visible,
+.branch-stream-file-toggle:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--blue) 62%, transparent);
 }
@@ -196,7 +200,6 @@
   color: var(--ink-strong);
 }
 
-/* Borderless soft-tinted pill for branch pickers in Row 2 so both branches read as a unified pair. */
 .branch-picker-ref {
   font-family: var(--font-mono);
   background: color-mix(in srgb, var(--ink) 4%, transparent);
@@ -410,12 +413,24 @@
   padding: 4px 10px 14px;
 }
 
-/* Commit list */
+/* Commit list (clean Yunxiao-inspired compact rows) */
 
 .branch-commit {
-  margin-bottom: 1px;
+  position: relative;
   border-radius: 10px;
   transition: background 140ms var(--ease-out);
+}
+
+.branch-commit + .branch-commit:not([data-expanded="true"])::before {
+  content: "";
+  display: block;
+  margin: 0 10px;
+  height: 1px;
+  background: var(--line);
+}
+
+.branch-commit[data-expanded="true"] + .branch-commit::before {
+  display: none;
 }
 
 .branch-commit[data-expanded="true"] {
@@ -433,12 +448,11 @@
   width: 100%;
   align-items: flex-start;
   gap: 9px;
-  border: none;
   border-radius: 9px;
-  background: transparent;
   padding: 8px 9px;
   text-align: left;
   cursor: pointer;
+  user-select: none;
   transition: background 100ms var(--ease-out);
 }
 
@@ -470,45 +484,69 @@
   box-shadow: 0 0 0 3px var(--ok-soft);
 }
 
-.branch-commit-detail {
-  padding: 0 6px 2px 12px;
-}
-
-.branch-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
-  padding: 1px 0 4px;
-}
-
-.branch-actions > button {
+/* Inline ellipsis pill next to commit subject to expand/collapse description */
+.branch-commit-more {
+  margin-top: 1px;
   display: inline-flex;
-  height: 24px;
+  height: 18px;
+  flex-shrink: 0;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
   border: none;
-  border-radius: 6px;
-  background: transparent;
-  padding: 0 7px;
-  font-size: calc(var(--ui-size) - 2px);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  padding: 0 5px;
   color: var(--muted);
   cursor: pointer;
   transition: background 100ms ease, color 100ms ease;
 }
 
-.branch-actions > button:hover:not(:disabled) {
-  background: var(--hover);
+.branch-commit-more:hover {
+  background: var(--active);
   color: var(--ink-strong);
 }
 
-.branch-actions > button:disabled {
-  cursor: default;
-  opacity: 0.45;
+.branch-commit-more[aria-expanded="true"] {
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+/* Inline short hash + copy icon directly next to it */
+.branch-commit-hash-group {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+}
+
+.branch-commit-copy {
+  display: inline-flex;
+  height: 18px;
+  width: 18px;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--subtle);
+  cursor: pointer;
+  opacity: 0.65;
+  transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
+}
+
+.branch-commit-row:hover .branch-commit-copy,
+.branch-commit-copy:hover,
+.branch-commit-copy:focus-visible {
+  opacity: 1;
+}
+
+.branch-commit-copy:hover {
+  background: var(--active);
+  color: var(--ink-strong);
 }
 
 .branch-commit-body {
-  margin: 4px 2px 8px;
+  margin: 0 10px 6px 25px;
   max-height: 144px;
   overflow-y: auto;
   white-space: pre-wrap;
@@ -518,6 +556,30 @@
   font-size: calc(var(--ui-size) - 1px);
   line-height: 1.55;
   color: var(--muted);
+}
+
+.branch-commit-detail {
+  padding: 0 6px 2px 12px;
+}
+
+.branch-inline-action {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  padding: 0 6px;
+  font-size: calc(var(--ui-size) - 2px);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.branch-inline-action:hover {
+  background: var(--hover);
+  color: var(--ink-strong);
 }
 
 /* File list */
@@ -532,8 +594,9 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 5px 8px 6px;
+  justify-content: space-between;
+  gap: 3px 8px;
+  padding: 4px 8px 6px;
   font-size: calc(var(--ui-size) - 2px);
   color: var(--muted);
 }
@@ -635,10 +698,126 @@
   opacity: 0.55;
 }
 
+/* Continuous Multi-File Diff Stream */
+
+.branch-stream {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  background: var(--canvas);
+}
+
+.branch-stream-toolbar {
+  display: flex;
+  height: 38px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--canvas);
+  padding: 0 12px;
+}
+
+.branch-stream-icon-btn {
+  display: inline-flex;
+  height: 24px;
+  width: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.branch-stream-icon-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink-strong);
+}
+
+.branch-stream-icon-btn:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.branch-stream-scroll {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  padding: 10px 12px 32px;
+}
+
+.branch-stream-card {
+  flex-shrink: 0;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  overflow: clip;
+}
+
+.branch-stream-file-head {
+  container-type: inline-size;
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  min-height: 36px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--canvas);
+  padding: 4px 10px;
+}
+
+.branch-stream-card[data-collapsed="true"] > .branch-stream-file-head {
+  border-bottom-color: transparent;
+}
+
+.branch-stream-file-toggle {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  padding: 2px 4px 2px 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.branch-stream-file-body {
+  min-width: 0;
+}
+
 /* Glass material integration */
 
-[data-material="glass"] :is(.branch-review, .branch-body, .branch-sidebar) {
+[data-material="glass"] :is(.branch-review, .branch-body, .branch-sidebar, .branch-stream, .branch-stream-toolbar) {
   background: transparent;
+}
+
+[data-material="glass"] .branch-stream-scroll {
+  background: color-mix(in srgb, var(--ink) 2%, transparent);
+}
+
+[data-material="glass"] .branch-stream-file-head {
+  background: var(--glass-sticky-bg);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  backdrop-filter: blur(18px) saturate(135%);
 }
 
 [data-material="glass"] .branch-filter {
@@ -653,10 +832,14 @@
   .branch-unpushed,
   .branch-commit,
   .branch-commit-row,
+  .branch-commit-more,
+  .branch-commit-copy,
+  .branch-inline-action,
   .branch-file,
   .branch-file-main,
   .branch-read,
-  .branch-load-more {
+  .branch-load-more,
+  .branch-stream-icon-btn {
     transition: none;
   }
 }

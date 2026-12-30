@@ -2,10 +2,10 @@ import type { AcpConfigOption, ProviderState } from "../bridge/types";
 import { findAcpConfigOption, resolveEffectiveAcpOptions } from "../chat/acp-thought";
 import type { HarnessQuota, RateLimitWindow } from "../chat/types";
 import { harnessLabel, hasCapability, isAcp, type HarnessId } from "../harness";
-import { msg, uiLanguages } from "../locale";
+import { msg } from "../locale";
 import { activeProviderProfile } from "../provider/model-catalog";
 import type { HarnessCatalogEntry } from "../settings";
-import { formatQuotaReset, remainingQuotaPercent, type QuotaResetInfo } from "./QuotaRows";
+import { quotaWindowTiming, remainingQuotaPercent, type QuotaResetInfo, type QuotaWindowTiming } from "./QuotaRows";
 
 export interface SidebarQuotaRow {
   key: string;
@@ -134,27 +134,7 @@ function isMalformedOrIgnored(window: RateLimitWindow): boolean {
   if (!window.key.trim() || !window.label.trim() || !window.group.trim()) return true;
   if (window.key.toLowerCase() === "overage") return true;
   if (!Number.isFinite(window.usedPercent)) return true;
-  return false;
-}
-
-function isExpiredWindow(window: RateLimitWindow, now: number): boolean {
-  if (isMalformedOrIgnored(window)) return false;
-  return (
-    window.resetsAtMs !== undefined &&
-    Number.isFinite(window.resetsAtMs) &&
-    window.resetsAtMs <= now
-  );
-}
-
-function isUsableWindow(window: RateLimitWindow, now: number): boolean {
-  if (isMalformedOrIgnored(window)) return false;
-  if (
-    window.resetsAtMs !== undefined &&
-    (!Number.isFinite(window.resetsAtMs) || window.resetsAtMs <= now)
-  ) {
-    return false;
-  }
-  return true;
+  return window.resetsAtMs !== undefined && !Number.isFinite(window.resetsAtMs);
 }
 
 function resolveTargetGroup(params: {
@@ -228,28 +208,18 @@ function matchesModelQualifiers(window: RateLimitWindow, modelTokens: ReadonlySe
   return qualifiers.some((qualifier) => modelTokens.has(qualifier));
 }
 
-// Claude events use stable keys. Older cached ACP data only has translated labels.
-function period(window: RateLimitWindow) {
-  if (window.window === "5h" || window.window === "mins:300") return "5h";
-  if (window.window === "weekly" || window.window === "mins:10080") return "weekly";
-  if (window.key === "five_hour" || /(?:^|[-:])5h$/.test(window.key)) return "5h";
-  if (/^seven_day(?:_|$)|(?:^|[-:])weekly$/.test(window.key)) return "weekly";
-  if (uiLanguages.some((tag) => window.label === msg("5 小时额度", undefined, tag))) return "5h";
-  if (uiLanguages.some((tag) => window.label === msg("每周额度", undefined, tag))) return "weekly";
-  return "other";
-}
+type SidebarWindow = RateLimitWindow & QuotaWindowTiming;
 
 function buildGroupRows(params: {
   harnessName: string;
   group: string;
-  windows: readonly RateLimitWindow[];
-  now: number;
+  windows: readonly SidebarWindow[];
   includeGroupInAria: boolean;
 }): SidebarQuotaRow[] {
-  const { harnessName, group, windows, now, includeGroupInAria } = params;
-  const byPeriod = new Map<string, RateLimitWindow>();
+  const { harnessName, group, windows, includeGroupInAria } = params;
+  const byPeriod = new Map<string, SidebarWindow>();
   for (const window of windows) {
-    const key = period(window);
+    const key = window.period;
     const previous = byPeriod.get(key);
     if (!previous || window.usedPercent > previous.usedPercent) byPeriod.set(key, window);
   }
@@ -261,7 +231,7 @@ function buildGroupRows(params: {
     if (!window || (key === "other" && rows.length)) continue;
     const remaining = remainingQuotaPercent(window.usedPercent);
     const remainingText = msg("剩余 {percent}%", { percent: remaining });
-    const reset = formatQuotaReset(window.resetsAtMs, now);
+    const { reset } = window;
     const label = key === "5h" ? msg("5 小时")
       : key === "weekly" && !window.key.startsWith("seven_day_") ? msg("每周")
       : window.label;
@@ -326,18 +296,19 @@ export function selectSidebarQuota(params: {
     modelFamilies,
   });
 
+  const windows = quota.windows
+    .filter((window) => !isMalformedOrIgnored(window))
+    .map((window) => ({ ...window, ...quotaWindowTiming(harness, window, now) }));
   let current: SidebarQuotaGroup | null = null;
   let currentExpired = false;
   if (target) {
-    const rawTargetWindows = quota.windows.filter((window) => window.group === target.group);
-    const applicable = rawTargetWindows.filter(
-      (window) => isUsableWindow(window, now) && matchesModelQualifiers(window, modelTokens),
+    const applicable = windows.filter(
+      (window) => window.group === target.group && matchesModelQualifiers(window, modelTokens),
     );
     const rows = buildGroupRows({
       harnessName,
       group: target.group,
-      windows: applicable,
-      now,
+      windows: applicable.filter((window) => !window.expired),
       includeGroupInAria: target.multiGroup,
     });
     if (rows.length > 0) {
@@ -348,22 +319,19 @@ export function selectSidebarQuota(params: {
         rows,
       };
     } else {
-      currentExpired = rawTargetWindows.some(
-        (window) => isExpiredWindow(window, now) && matchesModelQualifiers(window, modelTokens),
-      );
+      currentExpired = applicable.some((window) => window.expired);
     }
   }
 
   const others: SidebarQuotaGroup[] = [];
   for (const group of rawGroups) {
     if (target && group === target.group) continue;
-    const usable = quota.windows.filter((window) => window.group === group && isUsableWindow(window, now));
+    const usable = windows.filter((window) => window.group === group && !window.expired);
     if (usable.length === 0) continue;
     const rows = buildGroupRows({
       harnessName,
       group,
       windows: usable,
-      now,
       includeGroupInAria: true,
     });
     if (rows.length > 0) {
@@ -394,7 +362,7 @@ export function selectSidebarQuota(params: {
   }
 
   const anyExpired =
-    currentExpired || (!target && quota.windows.some((window) => isExpiredWindow(window, now)));
+    currentExpired || (!target && windows.some((window) => window.expired));
   if (anyExpired) {
     return {
       status: "expired",

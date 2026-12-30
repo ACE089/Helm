@@ -46,6 +46,15 @@ describe("formatQuotaReset", () => {
     expect(formatQuotaReset(now - 1_000, now)).toBeNull();
   });
 
+  it("keeps the first minute of a new five-hour window and counts down at minute boundaries", () => {
+    const reset = now + 300 * 60_000;
+    expect(formatQuotaReset(reset, now + 1, "zh-CN")?.relative).toBe("约 5h 0m 后重置");
+    expect(formatQuotaReset(reset, now + 59_999, "zh-CN")?.relative).toBe("约 5h 0m 后重置");
+    expect(formatQuotaReset(reset, now + 60_000, "zh-CN")?.relative).toBe("约 4h 59m 后重置");
+    expect(formatQuotaReset(reset, reset - 60_000, "zh-CN")?.relative).toBe("约 1m 后重置");
+    expect(formatQuotaReset(reset, reset - 59_999, "zh-CN")?.relative).toBe("即将重置");
+  });
+
   it("formats countdown buckets with 24-hour local month/day HH:mm across locales", () => {
     const soon = now + 30_000;
     const mins = now + 45 * 60_000;
@@ -80,6 +89,25 @@ describe("formatQuotaReset", () => {
 });
 
 describe("QuotaRows", () => {
+  it.each(["antigravity", "codex"] as const)("shows an unused %s window as a duration until there is usage", (harness) => {
+    vi.useFakeTimers();
+    const start = Date.UTC(2026, 0, 1);
+    const window: RateLimitWindow = {
+      key: "primary", window: "5h", label: "5 小时额度", group: "Models",
+      usedPercent: 0, updatedAtMs: start, resetsAtMs: start + 300 * 60_000,
+    };
+    vi.setSystemTime(start + 3 * 60_000);
+    const render = (entry: RateLimitWindow) =>
+      renderToStaticMarkup(createElement(QuotaRows, { harness, windows: [entry] }));
+    const idle = render(window);
+    expect(idle).toContain("约 5h 0m 后重置");
+    expect(idle).not.toContain("<time");
+    expect(render({ ...window, resetsAtMs: undefined })).toContain("约 5h 0m 后重置");
+    const active = render({ ...window, usedPercent: 0.2 });
+    expect(active).toContain("约 4h 57m 后重置");
+    expect(active).toContain(`dateTime="${new Date(window.resetsAtMs!).toISOString()}"`);
+  });
+
   it("renders remaining quota percentages and matching progress bar widths", () => {
     const windows: RateLimitWindow[] = [
       {
@@ -105,7 +133,7 @@ describe("QuotaRows", () => {
       },
     ];
 
-    const html = renderToStaticMarkup(createElement(QuotaRows, { windows }));
+    const html = renderToStaticMarkup(createElement(QuotaRows, { harness: "antigravity", windows }));
 
     expect(html).toContain("Gemini Models");
     expect(html).toContain("Claude and GPT models");
@@ -152,7 +180,7 @@ describe("QuotaRows", () => {
     ];
 
     setLanguagePreference("zh-CN");
-    const zh = renderToStaticMarkup(createElement(QuotaRows, { windows }));
+    const zh = renderToStaticMarkup(createElement(QuotaRows, { harness: "claude", windows }));
     expect(zh).toContain("约 2h 15m 后重置");
     expect(zh).toContain(`dateTime="${new Date(futureReset).toISOString()}"`);
     expect(zh).toContain(expectedLocalTime(futureReset, "zh-CN"));
@@ -160,7 +188,7 @@ describe("QuotaRows", () => {
     expect(zh.match(/<time\b/g)?.length).toBe(1);
 
     setLanguagePreference("en");
-    const en = renderToStaticMarkup(createElement(QuotaRows, { windows }));
+    const en = renderToStaticMarkup(createElement(QuotaRows, { harness: "claude", windows }));
     expect(en).toContain("Resets in about 2h 15m");
     expect(en).toContain(expectedLocalTime(futureReset, "en"));
     expect(en).toContain("Reset, awaiting update");

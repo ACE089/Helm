@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createMockBridge } from "../bridge/mock";
 import type { MergeConflict, RepoSummary } from "../bridge/types";
 import {
   chatPrompt,
@@ -56,6 +57,30 @@ describe("merge editor", () => {
     expect(merging({mergeHead:"abc",unstaged:[]} as unknown as RepoSummary)).toBe(true);
     expect(merging({unstaged:[{status:"conflicted"}]} as RepoSummary)).toBe(true);
     expect(merging({unstaged:[]} as unknown as RepoSummary)).toBe(false);
+  });
+
+  it("confirms the refreshed merge snapshot in browser preview", async () => {
+    const bridge = createMockBridge("merge");
+    const cwd = "/path/to/workspace";
+    const snapshot = async () => (await bridge.gitWorkspaceSnapshot(cwd)).repos;
+    const pending = (await snapshot()).find(merging)!;
+    const { relPath } = pending;
+    for (const { path } of pending.unstaged) {
+      const file = await bridge.gitMerge(cwd, relPath, { kind: "read", path });
+      await bridge.gitMerge(cwd, relPath, {
+        kind: "resolve", path, version: file!.version, result: { kind: "text", text: "manual\n" },
+      });
+    }
+    const ready = (await snapshot()).find(merging)!;
+    expect(ready.indexStamp).toBeTruthy();
+    expect(ready.indexStamp).not.toBe(pending.indexStamp);
+    await expect(bridge.gitMerge(cwd, relPath, {
+      kind: "abort", head: pending.mergeHead!, stamp: pending.indexStamp!,
+    })).rejects.toMatchObject({ code: "bad_request" });
+    await bridge.gitMerge(cwd, relPath, {
+      kind: "finish", head: ready.mergeHead!, stamp: ready.indexStamp!, message: "merge",
+    });
+    expect((await snapshot()).some(merging)).toBe(false);
   });
 
   it.each([

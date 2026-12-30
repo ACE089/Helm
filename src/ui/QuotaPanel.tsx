@@ -42,7 +42,7 @@ export function QuotaPanel({ harness, title = true }: { harness: HarnessId; titl
       </div>
       {windows.length > 0 ? (
         <div className={`mt-2 transition-opacity ${loading || error ? "opacity-50" : ""}`}>
-          <QuotaRows windows={windows} />
+          <QuotaRows harness={harness} windows={windows} />
         </div>
       ) : loading ? (
         <div className="mt-2 animate-pulse space-y-3" aria-hidden="true">

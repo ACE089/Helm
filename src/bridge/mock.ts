@@ -2094,6 +2094,7 @@ export function createMockBridge(scenario: string): Bridge {
         return {
           relPath: repo.relPath,
           mergeHead: repo.mergeHead,
+          indexStamp: mockRepoStamp(repo),
           name: repo.name,
           absPath: repo.relPath === "." ? baseCwd : `${baseCwd}/${repo.relPath}`,
           branch: repo.branch,
@@ -5135,6 +5136,9 @@ ${">>>>>>> incoming"}
         entry.staged = true;
         entry.rawSnippet = request.result.kind === "text" ? request.result.text : "";
       } else {
+        if (request.head !== repo.mergeHead || request.stamp !== mockRepoStamp(repo)) {
+          throw { code: "bad_request", message: "文件或合并状态已在外部更新。已保留草稿，请重新读取后再处理。" };
+        }
         repo.mergeHead = undefined;
         repo.entries = [];
         if (request.kind === "finish") repo.ahead++;
