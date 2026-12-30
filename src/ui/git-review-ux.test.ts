@@ -1,12 +1,12 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { Bridge, GitDiffHunk, RepoFileChange, RepoSummary, WorkspaceGitSnapshot } from "../bridge/types";
+import type { Bridge, GitCommitItem, GitDiffHunk, RepoFileChange, RepoSummary, WorkspaceGitSnapshot } from "../bridge/types";
 import { extractDiffChangeBlocks } from "../git/diff-context";
 import { getFileReadStatus, summarizeReadProgress, useReviewStore } from "../review/store";
 import { FlatReviewFilesView } from "./FlatReviewFilesView";
 import { BranchDiffStream } from "./BranchDiffStream";
-import { GitBranchReview } from "./GitBranchReview";
+import { CommitRow, GitBranchReview } from "./GitBranchReview";
 import {
   GitDiffViewer,
   InlineGitDiffPreview,
@@ -79,6 +79,55 @@ function makeRepo(overrides: Partial<RepoSummary> = {}): RepoSummary {
     ...overrides,
   };
 }
+
+describe("branch review commit rows", () => {
+  function renderRow(overrides: Partial<GitCommitItem>, expanded = false) {
+    const hash = overrides.hash ?? "a".repeat(40);
+    const commit: GitCommitItem = {
+      hash, shortHash: hash.slice(0, 9), authorName: "Demo Editor", authoredAtMs: 1_700_000_000_000,
+      subject: "fix: restore selection", body: "", parents: ["b".repeat(40)], refs: [],
+      isHead: false, pushed: true, ...overrides,
+    };
+    return renderToStaticMarkup(createElement(CommitRow, {
+      commit, target: "refs/heads/main", expanded, select: () => {},
+    }));
+  }
+
+  it("keeps the same author color across commits and distinguishes authors with matching initials", () => {
+    const hue = (html: string) => html.match(/--author-hue:(\d+)/)?.[1];
+    const first = renderRow({ authorName: "Demo Editor" });
+    const second = renderRow({ authorName: " demo   EDITOR ", hash: "c".repeat(40) }, true);
+    expect(hue(first)).toBeDefined();
+    expect(hue(second)).toBe(hue(first));
+    expect(hue(renderRow({ authorName: "Demo Engineer" }))).not.toBe(hue(first));
+  });
+
+  it.each([
+    ["测试甲", "试甲"], ["demo.editor", "DE"], ["developer", "D"], ["👩‍💻", "👩‍💻"], [" ", "?"],
+  ])("shows a decorative monogram and retains the author label for %s", (authorName, initials) => {
+    const html = renderRow({ authorName });
+    expect(html).toMatch(/<span aria-hidden="true" class="branch-commit-avatar"/);
+    expect(html).toContain(`>${initials}</span>`);
+    expect(html).toContain(`>${authorName.trim() || "未知"}</span>`);
+  });
+
+  it("retains the description, full hash action and push status next to the author metadata", () => {
+    const html = renderRow({ isHead: true, pushed: false, body: "More detail" });
+    expect(html).toContain('aria-label="展开提交说明"');
+    expect(html).toContain(">HEAD</span>");
+    expect(html).toContain(">未推送</span>");
+    expect(html).toContain(`aria-label="复制完整哈希 ${"a".repeat(40)}"`);
+    expect(html).toContain(">aaaaaaaaa</span>");
+  });
+
+  it("prefers tags over other refs and keeps a merge label when only the reviewed branch remains", () => {
+    const refs = [{ kind: "local", name: "main" }] as const;
+    const html = renderRow({ refs: [...refs, { kind: "remote", name: "origin/main" }, { kind: "tag", name: "v1.0" }] });
+    expect(html).toContain(">v1.0</span>");
+    expect(html).not.toContain("origin/main");
+    expect(renderRow({ refs: [...refs], parents: ["b", "c"] })).toContain(">合并</span>");
+  });
+});
 
 describe("Git review UX regressions", () => {
   it("keeps diffTargetKey stable across live edits to the same file so refreshes do not flash empty", () => {

@@ -413,9 +413,10 @@
   padding: 4px 10px 14px;
 }
 
-/* Commit list (clean Yunxiao-inspired compact rows) */
+/* Commit history */
 
 .branch-commit {
+  container: commit / inline-size;
   position: relative;
   border-radius: 10px;
   transition: background 140ms var(--ease-out);
@@ -444,12 +445,20 @@
 }
 
 .branch-commit-row {
-  display: flex;
+  --avatar-size: 32px;
+  display: grid;
   width: 100%;
-  align-items: flex-start;
-  gap: 9px;
+  grid-template-columns: var(--avatar-size) minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "avatar heading copy chevron"
+    "avatar meta    copy chevron";
+  align-items: center;
+  gap: 5px 12px;
   border-radius: 9px;
-  padding: 8px 9px;
+  padding: 12px 10px;
+  font-size: calc(var(--ui-size) - 1px);
+  line-height: 1.45;
+  color: var(--muted);
   text-align: left;
   cursor: pointer;
   user-select: none;
@@ -470,32 +479,62 @@
   box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--blue) 62%, transparent);
 }
 
-.branch-commit-dot {
-  margin-top: 6px;
-  height: 7px;
-  width: 7px;
-  flex-shrink: 0;
-  border-radius: 99px;
-  background: var(--line-strong);
+.branch-commit-avatar {
+  grid-area: avatar;
+  display: grid;
+  place-items: center;
+  width: var(--avatar-size);
+  height: var(--avatar-size);
+  border-radius: 50%;
+  background: oklch(91% 0.062 var(--author-hue));
+  color: oklch(41% 0.13 var(--author-hue));
+  font-size: calc(var(--avatar-size) * 0.39);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
 }
 
-.branch-commit-dot[data-pushed="false"] {
-  background: var(--ok);
-  box-shadow: 0 0 0 3px var(--ok-soft);
+.branch-commit-avatar[data-single="true"] {
+  font-size: calc(var(--avatar-size) * 0.46);
 }
 
-/* Inline ellipsis pill next to commit subject to expand/collapse description */
+[data-theme="dark"] .branch-commit-avatar {
+  background: oklch(33% 0.065 var(--author-hue));
+  color: oklch(85% 0.1 var(--author-hue));
+}
+
+.branch-commit-heading {
+  grid-area: heading;
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: calc(var(--ui-size) + 1px);
+  font-weight: 500;
+  color: var(--ink-strong);
+}
+
+.branch-commit-subject {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.branch-commit[data-expanded="false"] .branch-commit-subject {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .branch-commit-more {
-  margin-top: 1px;
   display: inline-flex;
-  height: 18px;
+  height: 1.45em;
+  width: 22px;
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
   border: none;
   border-radius: 4px;
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
-  padding: 0 5px;
+  background: transparent;
   color: var(--muted);
   cursor: pointer;
   transition: background 100ms ease, color 100ms ease;
@@ -511,33 +550,45 @@
   color: var(--blue);
 }
 
-/* Inline short hash + copy icon directly next to it */
-.branch-commit-hash-group {
-  display: inline-flex;
-  flex-shrink: 0;
+.branch-commit-meta,
+.branch-commit-byline,
+.branch-commit-refs {
+  display: flex;
   align-items: center;
-  gap: 2px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.branch-commit-meta {
+  grid-area: meta;
+  gap: 14px;
+}
+
+.branch-commit-byline {
+  gap: 6px;
+}
+
+.branch-commit-refs {
+  /* Give long refs the remaining space without squeezing the author or time. */
+  flex: 1 0 8.5em;
+  gap: 9px;
+  font-size: calc(var(--ui-size) - 2px);
 }
 
 .branch-commit-copy {
+  grid-area: copy;
   display: inline-flex;
-  height: 18px;
-  width: 18px;
+  height: 26px;
   align-items: center;
-  justify-content: center;
+  justify-self: end;
+  gap: 7px;
   border: none;
-  border-radius: 4px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--subtle);
+  padding: 0 6px;
+  color: var(--muted);
   cursor: pointer;
-  opacity: 0.65;
-  transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
-}
-
-.branch-commit-row:hover .branch-commit-copy,
-.branch-commit-copy:hover,
-.branch-commit-copy:focus-visible {
-  opacity: 1;
+  transition: background 100ms ease, color 100ms ease;
 }
 
 .branch-commit-copy:hover {
@@ -545,8 +596,12 @@
   color: var(--ink-strong);
 }
 
+.branch-commit-chevron {
+  grid-area: chevron;
+}
+
 .branch-commit-body {
-  margin: 0 10px 6px 25px;
+  margin: 0 10px 6px 54px;
   max-height: 144px;
   overflow-y: auto;
   white-space: pre-wrap;
@@ -556,6 +611,92 @@
   font-size: calc(var(--ui-size) - 1px);
   line-height: 1.55;
   color: var(--muted);
+}
+
+/* Keep the subject full width when the history shares the pane with a diff. */
+@container commit (max-width: 600px) {
+  .branch-commit-row {
+    grid-template-areas:
+      "avatar heading heading chevron"
+      "avatar meta    copy    copy";
+    gap: 4px 10px;
+    padding-block: 10px;
+  }
+
+  .branch-commit-heading {
+    font-size: var(--ui-size);
+  }
+
+  .branch-commit-chevron {
+    align-self: start;
+    margin-top: 3px;
+  }
+
+  .branch-commit-copy {
+    height: 22px;
+    margin-right: -6px;
+    font-size: calc(var(--ui-size) - 2px);
+  }
+
+  .branch-commit-body {
+    margin-left: 52px;
+  }
+}
+
+@container commit (max-width: 33em) {
+  .branch-commit-row {
+    --avatar-size: 24px;
+    grid-template-areas:
+      "heading heading heading chevron"
+      "avatar  byline  copy    copy";
+    gap: 6px 7px;
+    padding-inline: 8px;
+  }
+
+  .branch-commit[data-expanded="false"] .branch-commit-subject {
+    display: -webkit-box;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .branch-commit-meta {
+    display: contents;
+  }
+
+  .branch-commit-byline {
+    grid-area: byline;
+    font-size: calc(var(--ui-size) - 2px);
+    gap: 4px;
+  }
+
+  .branch-commit-refs {
+    grid-column: 2 / -1;
+  }
+
+  .branch-commit-copy .font-mono {
+    max-width: 10ch;
+  }
+
+  .branch-commit-body {
+    margin-left: 8px;
+  }
+}
+
+@container commit (max-width: 21em) {
+  .branch-commit-row {
+    grid-template-areas:
+      "heading heading heading chevron"
+      "avatar  byline  byline  byline"
+      "refs    refs    copy    copy";
+    row-gap: 4px;
+  }
+
+  .branch-commit-refs {
+    grid-area: refs;
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
 }
 
 .branch-commit-detail {

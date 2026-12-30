@@ -13,6 +13,7 @@ import { checkoutRef, defaultReviewBase, reviewBases, reviewingCheckout } from "
 import { filterDistinctRefs, resolveCommitDiffBase } from "../git/commit-history";
 import { formatDisplayPath } from "../git/path-format";
 import { msg, useUiLanguage } from "../locale";
+import { fnv1aHex } from "../review/ledger";
 import { useReviewStore } from "../review/store";
 import { BranchDiffStream } from "./BranchDiffStream";
 import { writeClipboardText } from "./clipboard";
@@ -28,6 +29,7 @@ import {
   IconSearch, IconX,
 } from "./Icons";
 import { isImeComposing } from "./ime";
+import { firstCharacter } from "./project-avatar";
 import { REVIEW_ESCAPE_OVERLAY_SELECTOR, shouldConsumeReviewEscape } from "./review-selection";
 import { gitStatusFileNameClass, gitStatusLabel, LineCounts } from "./ReviewVisuals";
 import { useBranchComparison, useBranchHistory } from "./use-branch-history";
@@ -407,7 +409,28 @@ function Filter({ value, onChange, placeholder }: {
   );
 }
 
-function CommitRow({ commit, target, expanded, select, children }: {
+// Keep the palette independent of repository, page order and active filters.
+const AUTHOR_HUES = [20, 175, 260, 310, 90, 65, 345, 205, 235, 40, 145, 285, 115];
+
+function CommitAvatar({ author }: { author: string }) {
+  const name = author.trim().normalize().replace(/\s+/g, " ");
+  const words = name.split(/[ ._-]+/).filter(Boolean);
+  const initial = (word: string) => firstCharacter(word.toUpperCase());
+  const initials = name.match(/\p{Script=Han}{2}$/u)?.[0]
+    ?? (initial(words[0] ?? "?") + (words.length > 1 ? initial(words[words.length - 1]) : ""));
+  const hue = AUTHOR_HUES[parseInt(fnv1aHex(name.toLowerCase()), 16) % AUTHOR_HUES.length];
+  return (
+    <span
+      aria-hidden="true" className="branch-commit-avatar"
+      data-single={initials === firstCharacter(initials)}
+      style={{ "--author-hue": hue } as React.CSSProperties}
+    >
+      {initials}
+    </span>
+  );
+}
+
+export function CommitRow({ commit, target, expanded, select, children }: {
   commit: GitCommitItem; target: string; expanded: boolean; select: () => void; children?: ReactNode;
 }) {
   const lang = useUiLanguage();
@@ -421,20 +444,28 @@ function CommitRow({ commit, target, expanded, select, children }: {
 
   const refs = filterDistinctRefs(commit.refs, displayRef(target), target === "HEAD")
     .filter(r => r.kind !== "remote" || target !== `refs/remotes/${r.name}`);
-  const tag = refs.find(r => r.kind === "tag") ?? refs[0];
+  const ref = refs.find(r => r.kind === "tag") ?? refs[0];
+  const status = !commit.pushed ? <span className="text-ok">{msg("未推送")}</span>
+    : ref ? (
+      <span className="flex min-w-0 flex-1 items-center gap-1" title={ref.name}>
+        {ref.kind !== "tag" && <IconGitBranch size={12} />}
+        <span className="truncate">{ref.name}</span>
+      </span>
+    ) : commit.parents.length > 1 ? <span>{msg("合并")}</span> : null;
+  const author = commit.authorName.trim() || msg("未知");
   const timestamp = new Date(commit.authoredAtMs).toLocaleString(lang);
+  const copyLabel = msg("复制完整哈希 {hash}", { hash: commit.hash });
 
   const handleCopyHash = async (event: React.MouseEvent) => {
     event.stopPropagation();
-    try {
-      await writeClipboardText(commit.hash);
-      setCopied(true);
-      if (copyTimer.current) clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(false), 1500);
-      showToast(msg("已复制提交哈希"), "info");
-    } catch {
+    if (!await writeClipboardText(commit.hash)) {
       showToast(msg("复制哈希失败"), "error");
+      return;
     }
+    setCopied(true);
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopied(false), 1500);
+    showToast(msg("已复制提交哈希"), "info");
   };
 
   return (
@@ -453,76 +484,50 @@ function CommitRow({ commit, target, expanded, select, children }: {
             select();
           }
         }}
-        title={`${commit.subject}\n${commit.authorName} · ${timestamp}\n${commit.hash}`}
+        title={`${commit.subject}\n${author} · ${timestamp}\n${commit.hash}`}
       >
-        <span className="branch-commit-dot" data-pushed={commit.pushed} />
-        <div className="min-w-0 flex-1">
-          {expanded ? (
-            <div className="text-ui font-medium leading-snug text-ink-strong break-words">
-              <span>{commit.subject}</span>
-              {commit.body && (
-                <button
-                  type="button"
-                  aria-expanded={bodyOpen}
-                  aria-label={bodyOpen ? msg("收起提交说明") : msg("展开提交说明")}
-                  title={bodyOpen ? msg("收起说明") : msg("查看说明")}
-                  className="branch-commit-more ml-1.5 align-middle"
-                  onClick={e => {
-                    e.stopPropagation();
-                    setBodyOpen(v => !v);
-                  }}
-                >
-                  <IconMoreHorizontal size={12} />
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="min-w-0 truncate text-ui font-medium leading-snug text-ink-strong">
-                {commit.subject}
-              </span>
-              {commit.body && (
-                <button
-                  type="button"
-                  aria-expanded={bodyOpen}
-                  aria-label={bodyOpen ? msg("收起提交说明") : msg("展开提交说明")}
-                  title={bodyOpen ? msg("收起说明") : msg("查看说明")}
-                  className="branch-commit-more"
-                  onClick={e => {
-                    e.stopPropagation();
-                    setBodyOpen(v => !v);
-                  }}
-                >
-                  <IconMoreHorizontal size={12} />
-                </button>
-              )}
-            </div>
+        <CommitAvatar author={commit.authorName} />
+        <div className="branch-commit-heading">
+          <span className="branch-commit-subject">{commit.subject}</span>
+          {commit.body && (
+            <button
+              type="button"
+              aria-expanded={bodyOpen}
+              aria-label={bodyOpen ? msg("收起提交说明") : msg("展开提交说明")}
+              title={bodyOpen ? msg("收起说明") : msg("查看说明")}
+              className="branch-commit-more"
+              onClick={e => {
+                e.stopPropagation();
+                setBodyOpen(v => !v);
+              }}
+            >
+              <IconMoreHorizontal size={14} />
+            </button>
           )}
-          <div className="mt-1 flex min-w-0 items-center gap-1.5 text-ui-xs text-muted">
-            <span className="branch-commit-hash-group">
-              <span className="font-mono">{commit.shortHash}</span>
-              <button
-                type="button"
-                className="branch-commit-copy"
-                aria-label={msg("复制完整哈希 {hash}", { hash: commit.hash })}
-                title={msg("复制完整哈希 {hash}", { hash: commit.hash })}
-                onClick={e => void handleCopyHash(e)}
-              >
-                {copied ? <IconCheck size={11} className="text-ok" /> : <IconCopy size={11} />}
-              </button>
-            </span>
-            <span className="max-w-[84px] shrink-0 truncate">{commit.authorName}</span>
-            {commit.isHead && <span className="shrink-0 font-medium text-blue">HEAD</span>}
-            {!commit.pushed
-              ? <span className="shrink-0 text-ok">{msg("未推送")}</span>
-              : tag ? <span className="min-w-0 flex-1 truncate text-subtle" title={tag.name}>{tag.name}</span>
-                : commit.parents.length > 1 && <span className="shrink-0 text-subtle">{msg("合并")}</span>}
-            <time className="ml-auto shrink-0 tabular-nums text-subtle" title={timestamp}>
+        </div>
+        <div className="branch-commit-meta">
+          <span className="branch-commit-byline">
+            <span className="max-w-[16em] truncate font-medium text-ink" title={author}>{author}</span>
+            <span aria-hidden="true" className="text-subtle">·</span>
+            <time className="shrink-0 tabular-nums" title={timestamp}>
               {relativeTime(commit.authoredAtMs, undefined, lang)}
             </time>
-          </div>
+          </span>
+          {(commit.isHead || status) && (
+            <span className="branch-commit-refs">
+              {commit.isHead && <span className="font-medium text-blue">HEAD</span>}
+              {status}
+            </span>
+          )}
         </div>
-        <IconChevronRight size={12} className={`mt-1 shrink-0 text-subtle transition-transform ${expanded ? "rotate-90" : ""}`} />
+        <button
+          type="button" className="branch-commit-copy" aria-label={copyLabel} title={copyLabel}
+          onClick={e => void handleCopyHash(e)}
+        >
+          <span className="max-w-[12ch] truncate font-mono">{commit.shortHash}</span>
+          {copied ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
+        </button>
+        <IconChevronRight size={13} className={`branch-commit-chevron text-subtle transition-transform ${expanded ? "rotate-90" : ""}`} />
       </div>
       {bodyOpen && commit.body && (
         <p className="branch-commit-body">{commit.body}</p>
