@@ -138,12 +138,12 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
     if (busy) setOpen(false);
   }, [busy]);
 
-  const { models, efforts, mainModel, effort, autoEffort } = sideChatOptions(
+  const { models, efforts, mainModel, effort, autoEffort, supportsFast, fastActive } = sideChatOptions(
     { harnessCatalog: catalog, lastInit, initModelCache, provider, guardEnabled },
     tab,
     thread,
   );
-  const choose = (key: "model" | "effort", value: string) =>
+  const choose = (key: "model" | "effort" | "fast", value: string) =>
     useApp.getState().setSideChoice(tab.id, thread.id, key, value);
   const locked = thread.live && tab.harness === "claude";
   const sessionOptions = thread.live || thread.acpSessionId ? thread.chat.acp?.configOptions : undefined;
@@ -229,6 +229,10 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
       onEffortChange={visibleEfforts.length > 0 && !locked ? (value) => choose("effort", value) : undefined}
       onEffortReset={visibleEfforts.length > 0 && !locked ? () => choose("effort", "") : undefined}
       effortResetDisabled={!thread.effort}
+      showFastToggle={supportsFast}
+      fastActive={fastActive}
+      fastDisabled={locked}
+      onToggleFast={supportsFast && !locked ? () => choose("fast", fastActive ? "default" : "fast") : undefined}
       disabled={busy || (models.length === 0 && locked)}
       align="left"
       triggerTitle={triggerTitle}

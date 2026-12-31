@@ -5,6 +5,8 @@ import {
 } from "../chat/composer-model";
 import {
   getCaretVisualRect,
+  INLINE_CHIP_SELECTOR,
+  isCodeRefChipNode,
   isInlineChipNode,
   isMentionChipNode,
   isPasteChipNode,
@@ -36,7 +38,8 @@ export interface ResolvedDropTarget {
 type MentionSegment = Extract<DraftSegment, { type: "mention" }>;
 type QuoteSegment = Extract<DraftSegment, { type: "quote" }>;
 type PasteSegment = Extract<DraftSegment, { type: "paste" }>;
-type InlineChipSegment = MentionSegment | QuoteSegment | PasteSegment;
+type CodeRefSegment = Extract<DraftSegment, { type: "codeRef" }>;
+type InlineChipSegment = MentionSegment | QuoteSegment | PasteSegment | CodeRefSegment;
 
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
@@ -238,6 +241,22 @@ export function movePasteToSegmentCursor(
   return moveInlineChipToSegmentCursor(segments, sourceSeg, targetCursor);
 }
 
+/**
+ * Move the inline code reference chip with `sourceCodeRefId` to `targetCursor`.
+ * Returns `null` when the drop would leave the draft unchanged.
+ */
+export function moveCodeRefToSegmentCursor(
+  segments: readonly DraftSegment[],
+  sourceCodeRefId: string,
+  targetCursor: SegmentCursor,
+): { segments: DraftSegment[]; insertedSegmentIndex: number } | null {
+  const sourceSeg = segments.find(
+    (seg): seg is CodeRefSegment => seg.type === "codeRef" && seg.id === sourceCodeRefId,
+  );
+  if (!sourceSeg) return null;
+  return moveInlineChipToSegmentCursor(segments, sourceSeg, targetCursor);
+}
+
 function isBlockElement(el: HTMLElement): boolean {
   return el.nodeName === "DIV" || el.nodeName === "P";
 }
@@ -392,6 +411,29 @@ export function resolveDomPointToSegmentCursor(
         continue;
       }
 
+      if (isCodeRefChipNode(el)) {
+        if (el === targetNode && !found) {
+          found =
+            targetOffset === 0
+              ? { segmentIndex: raw.length, charOffset: 0 }
+              : { segmentIndex: raw.length + 1, charOffset: 0 };
+        }
+        const id = el.dataset.codeRefId || "";
+        const path = el.dataset.codeRefPath || "";
+        const startLine = Number(el.dataset.codeRefStart || "0");
+        const endLine = Number(el.dataset.codeRefEnd || el.dataset.codeRefStart || "0");
+        if (path && Number.isSafeInteger(startLine) && startLine >= 1) {
+          raw.push({
+            type: "codeRef",
+            id,
+            path,
+            startLine,
+            endLine: Number.isSafeInteger(endLine) && endLine >= startLine ? endLine : startLine,
+          });
+        }
+        continue;
+      }
+
       if (el.nodeName === "BR") {
         if (isTrailingSentinelBr(root, container, i, endsWithNewline())) {
           continue;
@@ -460,6 +502,12 @@ function findInlineChipSegmentIndex(editor: HTMLElement, chipEl: HTMLElement): n
     if (!pasteId) return -1;
     const segments = parseDomToSegments(editor);
     return segments.findIndex((seg) => seg.type === "paste" && seg.id === pasteId);
+  }
+  if (isCodeRefChipNode(chipEl)) {
+    const codeRefId = chipEl.dataset.codeRefId || "";
+    if (!codeRefId) return -1;
+    const segments = parseDomToSegments(editor);
+    return segments.findIndex((seg) => seg.type === "codeRef" && seg.id === codeRefId);
   }
   return -1;
 }
@@ -547,10 +595,8 @@ export function resolveInlineDropTarget(
     };
   }
 
-  // Check if hovering directly over any inline chip (mention, quote, or paste) -> snap cleanly to its left/right edge
-  const chips = Array.from(
-    editor.querySelectorAll<HTMLElement>(".mention-chip, .quote-chip, .paste-chip"),
-  );
+  // Check if hovering directly over any inline chip -> snap cleanly to its left/right edge
+  const chips = Array.from(editor.querySelectorAll<HTMLElement>(INLINE_CHIP_SELECTOR));
   for (const chip of chips) {
     const rect = chip.getBoundingClientRect();
     if (
@@ -585,7 +631,7 @@ export function resolveInlineDropTarget(
       hitRange.startContainer.nodeType === ELEMENT_NODE
         ? (hitRange.startContainer as HTMLElement)
         : hitRange.startContainer.parentElement;
-    const insideChip = hostEl?.closest?.(".mention-chip, .quote-chip, .paste-chip") as HTMLElement | null;
+    const insideChip = hostEl?.closest?.(INLINE_CHIP_SELECTOR) as HTMLElement | null;
     if (insideChip && editor.contains(insideChip)) {
       const rect = insideChip.getBoundingClientRect();
       const before = clientX < rect.left + rect.width / 2;

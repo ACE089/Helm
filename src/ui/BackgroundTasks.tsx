@@ -1,3 +1,4 @@
+import { MenuPresence } from "./MenuPresence";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import {
@@ -238,8 +239,8 @@ function BackgroundTaskBar({
 
   return (
     <div ref={root} className="relative z-20 mb-2 min-w-0">
-      {open && (
-        <div role="dialog" aria-label={msg("后台任务")} className="popover-panel absolute bottom-full left-0 mb-1.5 w-[min(440px,100%)] p-1.5">
+      <MenuPresence>{open && (
+        <div role="dialog" data-placement="top" aria-label={msg("后台任务")} className="popover-panel absolute bottom-full left-0 mb-1.5 w-[min(440px,100%)] p-1.5">
           <div className="max-h-[min(50vh,360px)] overflow-y-auto">
             {sections.map((section, index) => (
               <Fragment key={section.key}>
@@ -252,7 +253,7 @@ function BackgroundTaskBar({
             ))}
           </div>
         </div>
-      )}
+      )}</MenuPresence>
       <button
         type="button"
         data-mascot-perch=""
@@ -302,7 +303,7 @@ function BackgroundTaskBar({
             </Fragment>
           ))}
         </>}
-        <IconChevronRight size={12} className={`shrink-0 transition-transform ${open ? "rotate-90" : "-rotate-90"}`} />
+        <IconChevronRight size={12} className={`shrink-0 transition-transform motion-reduce:transition-none ${open ? "rotate-90" : "-rotate-90"}`} />
       </button>
     </div>
   );

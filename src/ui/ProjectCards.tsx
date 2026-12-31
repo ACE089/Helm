@@ -1,3 +1,4 @@
+import { MenuPresence } from "./MenuPresence";
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { msg } from "../locale";
@@ -243,7 +244,7 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onR
         className="project-avatar-edit absolute top-1/2 flex size-[23px] -translate-y-1/2 items-center justify-center rounded-[6px] bg-black/55 text-white opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100">
         <IconEdit size={13} />
       </button>
-      {menu && <div ref={panel} role="menu" data-sidebar-menu="" aria-label={name}
+      <MenuPresence>{menu && <div ref={panel} role="menu" data-sidebar-menu="" aria-label={name}
         className="popover-panel absolute z-20 flex flex-col gap-0.5 p-1 text-ui-sm text-ink"
         onClick={() => setMenu(false)}>
         <span className="truncate px-2 py-1 text-ui-xs text-muted" title={cwd}>{name}</span>
@@ -259,7 +260,7 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onR
         {onRemove && <button type="button" role="menuitem" className="menu-option text-danger" onClick={() => onRemove(cwd)}>
           <IconTrash size={14} />{msg("从项目列表移除")}
         </button>}
-      </div>}
+      </div>}</MenuPresence>
     </>}
     {editing && cwd && <AvatarEditor cwd={cwd} name={name} value={avatar} onClose={() => setEditing(false)}
       onSave={next => { saved.current = true; avatarCache.set(cwd, next); setAvatar(next); setEditing(false); }} />}

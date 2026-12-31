@@ -273,5 +273,7 @@
   "显示前 {count} 条": ["Showing first {count}","先頭 {count} 件を表示","상위 {count}개 표시"],
   "{count} 条结果": ["{count} results","{count} 件の結果","결과 {count}개"],
   "搜索模式": ["Search mode","検索モード","검색 모드"],
-  "搜索文本": ["Search text","テキストを検索","텍스트 검색"]
+  "搜索文本": ["Search text","テキストを検索","텍스트 검색"],
+  "添加到对话": ["Add to chat","チャットに追加","채팅에 추가"],
+  "已复制代码位置": ["Code location copied","コードの位置をコピーしました","코드 위치를 복사했습니다"]
 }

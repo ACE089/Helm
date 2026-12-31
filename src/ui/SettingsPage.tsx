@@ -599,7 +599,7 @@ function buildSettingsSections(): {
       label: msg("通用"),
       subtitle: msg("配置运行环境、改动审查视图与快捷键"),
       keywords:
-        "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 自动归档 会话 按天数 未活动天数 防休眠 休眠 唤醒 保持唤醒 运行任务 定时任务 定时消息 sleep wake awake caffeinate schedule process auto archive older sessions days start end general harness keyboard shortcut",
+        "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 词级 逐字 行内 高亮 高光 word inline highlight 过程展开位置 思考 折叠 开头 结尾 自动归档 会话 按天数 未活动天数 防休眠 休眠 唤醒 保持唤醒 运行任务 定时任务 定时消息 sleep wake awake caffeinate schedule process auto archive older sessions days start end general harness keyboard shortcut",
       icon: <IconSettings size={15} />,
     },
     {
@@ -710,7 +710,7 @@ function filterSettingsSections<
       item.subtitle.toLowerCase().includes(q) ||
       item.keywords.toLowerCase().includes(q) ||
       (item.id === "general" &&
-        `${msg("界面语言")} ${msg("自动归档会话")} ${msg("未活动天数")} ${msg("运行任务时防止系统休眠")} ${msg("有定时任务时防止系统休眠")}`
+        `${msg("界面语言")} ${msg("Diff 词级高亮")} ${msg("自动归档会话")} ${msg("未活动天数")} ${msg("运行任务时防止系统休眠")} ${msg("有定时任务时防止系统休眠")}`
           .toLowerCase()
           .includes(q)) ||
       (item.id === "claude" &&
@@ -1293,6 +1293,17 @@ export function SettingsPage() {
                           </button>
                         ))}
                       </div>
+                    }
+                  />
+                  <SettingRow
+                    title={msg("Diff 词级高亮")}
+                    description={msg("在修改行内标出具体改动的词句；关闭后仅保留整行增删底色")}
+                    control={
+                      <SettingSwitch
+                        ariaLabel={msg("Diff 词级高亮")}
+                        checked={settings.diffWordHighlight}
+                        onToggle={() => updateSettings({ diffWordHighlight: !settings.diffWordHighlight })}
+                      />
                     }
                   />
                   <SettingRow

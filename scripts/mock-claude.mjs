@@ -37,7 +37,7 @@ if (router) {
 }
 
 const MODELS = [
-  { value: "default", displayName: "Default (recommended)", description: "Mock default", supportedEffortLevels: ["low", "medium", "high"] },
+  { value: "default", displayName: "Default (recommended)", description: "Mock default", supportedEffortLevels: ["low", "medium", "high"], supportsFastMode: true },
   { value: "sonnet", displayName: "Sonnet", description: "Mock sonnet", supportedEffortLevels: ["low", "medium", "high", "max"] },
   { value: "haiku", displayName: "Haiku", description: "Mock haiku" },
 ];
@@ -88,6 +88,16 @@ function handleControl(message) {
       return;
     case "set_model":
       write({ type: "control_response", response: { subtype: "success", request_id: id, response: {} } });
+      return;
+    case "apply_flag_settings":
+      if (process.env.MOCK_CLAUDE_REJECT_FLAG_SETTINGS === "1") {
+        write({ type: "control_response", response: { subtype: "error", request_id: id, error: "Unsupported control request subtype: apply_flag_settings" } });
+        return;
+      }
+      write({ type: "control_response", response: { subtype: "success", request_id: id, response: { settings: request.settings ?? {} } } });
+      if (typeof request.settings?.fastMode === "boolean") {
+        write({ type: "system", subtype: "status", fast_mode_state: request.settings.fastMode ? "on" : "off", session_id: sessionId });
+      }
       return;
     case "get_task_output":
     case "stop_task":

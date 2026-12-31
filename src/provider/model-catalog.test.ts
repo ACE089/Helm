@@ -17,6 +17,7 @@ import {
   activeProviderProfile,
   deriveModelsFromProfile,
   isUntouchedNewChat,
+  modelSupportsFastMode,
   providerConfigFingerprint,
   providerSourceKey,
   resolveCatalogModels,
@@ -438,5 +439,30 @@ describe("resolveNewChatModelAndEffort", () => {
         models,
       }),
     ).toEqual({ model: null, effort: null });
+  });
+});
+
+describe("modelSupportsFastMode", () => {
+  it("resolves fast-mode support from explicit model flags, init /fast command, and fallback catalog", () => {
+    const opus: ModelInfo = { value: "opus", displayName: "Opus 4.6", supportsFastMode: true };
+    const sonnet: ModelInfo = { value: "sonnet", displayName: "Sonnet 4.6", supportsFastMode: false };
+    const haiku: ModelInfo = { value: "haiku", displayName: "Haiku 4.5" };
+    const custom: ModelInfo = { value: "custom-model", displayName: "Custom" };
+
+    expect(modelSupportsFastMode(opus)).toBe(true);
+    expect(modelSupportsFastMode(sonnet)).toBe(false);
+    expect(modelSupportsFastMode(haiku)).toBe(false);
+    expect(modelSupportsFastMode(undefined)).toBe(false);
+
+    // When CLI omits supportsFastMode but exposes /fast command, non-haiku models are allowed
+    const withFastCmd: InitResponse = { commands: [{ name: "fast", description: "Toggle fast mode" }] };
+    expect(modelSupportsFastMode(custom, withFastCmd)).toBe(true);
+    expect(modelSupportsFastMode(haiku, withFastCmd)).toBe(false);
+    // Explicit false always wins over /fast command fallback
+    expect(modelSupportsFastMode(sonnet, withFastCmd)).toBe(false);
+
+    // Official fallback catalog marks opus as supporting fast mode
+    expect(modelSupportsFastMode(OFFICIAL_FALLBACK_MODELS.find((m) => m.value === "opus"))).toBe(true);
+    expect(modelSupportsFastMode(OFFICIAL_FALLBACK_MODELS.find((m) => m.value === "sonnet"))).toBe(false);
   });
 });

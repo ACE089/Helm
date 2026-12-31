@@ -810,6 +810,7 @@ pub async fn start_session(
     strict_mcp_config: Option<bool>,
     session_name: Option<String>,
     pin_effort: Option<bool>,
+    fast_mode: Option<bool>,
     router: Option<bool>,
 ) -> Result<(), CommandError> {
     if !Path::new(&cwd).is_dir() {
@@ -855,6 +856,7 @@ pub async fn start_session(
                 strict_mcp_config: strict_mcp_config.unwrap_or(false),
                 session_name,
                 pin_effort: pin_effort.unwrap_or(false),
+                fast_mode,
             },
             launch.environment(),
             &launch.bin,
@@ -931,6 +933,15 @@ pub async fn set_model(state: State<'_, AppState>, tab_id: String, model: Option
     state
         .sessions
         .set_model(&tab_id, model.as_deref())
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn set_fast_mode(state: State<'_, AppState>, tab_id: String, enabled: bool) -> Result<bool, CommandError> {
+    state
+        .sessions
+        .set_fast_mode(&tab_id, enabled)
         .await
         .map_err(CommandError::from)
 }

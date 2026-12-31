@@ -25,7 +25,7 @@ export function rowFrame(host: Track, row: Bounds): Frame {
   };
 }
 
-function place(layer: HTMLElement, frame: Frame, slide: boolean) {
+export function placeHighlight(layer: HTMLElement, frame: Frame, slide: boolean) {
   layer.dataset.slide = String(slide);
   layer.style.width = frame.width + "px";
   layer.style.height = frame.height + "px";
@@ -44,7 +44,7 @@ export function isNearbyFrame(last: Frame | null, next: Frame): boolean {
 
 function isRowActive(row: HTMLElement): boolean {
   return row.matches(
-    '[aria-current="page"], [aria-pressed="true"], [data-active="true"], [aria-selected="true"]',
+    '[aria-current="page"], [aria-pressed="true"], [aria-checked="true"], [data-selected="true"], [data-active="true"], [aria-selected="true"]',
   );
 }
 
@@ -74,7 +74,7 @@ export function HoverHighlight({ selector = DEFAULT_ROW_SELECTOR }: { selector?:
       if (!current.isConnected || !current.matches(":hover")) return hide();
       const next = rowFrame(host, current);
       if (next.x !== last?.x || next.y !== last?.y || next.width !== last?.width || next.height !== last?.height) {
-        place(layer, next, false);
+        placeHighlight(layer, next, false);
         last = next;
       }
       if (isRowActive(current)) layer.dataset.onActive = "true";
@@ -85,7 +85,8 @@ export function HoverHighlight({ selector = DEFAULT_ROW_SELECTOR }: { selector?:
       if (event.pointerType === "touch" || event.buttons) return hide();
       const row = (event.target as Element).closest<HTMLElement>(selector);
       clearTimeout(hideTimer);
-      if (!row || !host.contains(row) || row.matches(":disabled")) {
+      if (!row || !host.contains(row) || row.matches(":disabled") ||
+        row.closest("[data-menu-state]") !== host.closest("[data-menu-state]")) {
         // Bridge the small gaps between consecutive rows or tabs.
         hideTimer = setTimeout(hide, 50);
         return;
@@ -98,7 +99,7 @@ export function HoverHighlight({ selector = DEFAULT_ROW_SELECTOR }: { selector?:
       clearTimeout(releaseTimer);
       if (current) resize.unobserve(current);
       const next = rowFrame(host, row);
-      place(layer, next, isNearbyFrame(last, next));
+      placeHighlight(layer, next, isNearbyFrame(last, next));
       if (isRowActive(row)) layer.dataset.onActive = "true";
       else layer.removeAttribute("data-on-active");
       layer.dataset.visible = "true";
@@ -129,31 +130,33 @@ export function HoverHighlight({ selector = DEFAULT_ROW_SELECTOR }: { selector?:
 
 // A segmented track can have unequal widths and wrap in narrow settings panes.
 // Only the backing moves. Text, focus rings and click targets stay in place.
-export function SelectionThumb({ value }: { value: string }) {
+export function SelectionThumb({ value, underline = false }: { value: string; underline?: boolean }) {
   const ref = useRef<HTMLSpanElement>(null);
   const previous = useRef<string>(undefined);
   useLayoutEffect(() => {
     const layer = ref.current!;
     const host = layer.parentElement!;
-    const row = host.querySelector<HTMLElement>(":scope > .seg-thumb");
+    const row = host.querySelector<HTMLElement>(
+      underline ? ':scope > [role="tab"][aria-selected="true"]' : ":scope > .seg-thumb",
+    );
     layer.hidden = !row;
     if (!row) {
       previous.current = undefined;
       return;
     }
     let frame = rowFrame(host, row);
-    place(layer, frame, previous.current !== undefined && previous.current !== value);
+    placeHighlight(layer, frame, previous.current !== undefined && previous.current !== value);
     previous.current = value;
     const resize = new ResizeObserver(() => {
       const next = rowFrame(host, row);
       if (next.x !== frame.x || next.y !== frame.y || next.width !== frame.width || next.height !== frame.height) {
         frame = next;
-        place(layer, frame, false);
+        placeHighlight(layer, frame, false);
       }
     });
     for (const item of host.children) if (item !== layer) resize.observe(item);
     resize.observe(host);
     return () => resize.disconnect();
-  }, [value]);
-  return <span ref={ref} className="selection-thumb" aria-hidden="true" />;
+  }, [value, underline]);
+  return <span ref={ref} className={underline ? "selection-underline" : "selection-thumb"} aria-hidden="true" />;
 }

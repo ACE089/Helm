@@ -1,3 +1,4 @@
+import { MenuPresence } from "./MenuPresence";
 import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
 import { AutomationEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 import {
@@ -1649,16 +1650,17 @@ export function Sidebar() {
                 newMenuOpen ? "bg-active text-ink opacity-100" : "opacity-60 group-hover/new:opacity-100"
               }`}
             >
-              <IconChevronDown size={13} />
+              <IconChevronDown size={13} className="menu-chevron" />
             </button>
           </div>
-          {newMenuOpen && (
+          <MenuPresence>{newMenuOpen && (
             <div data-sidebar-menu="" className="popover-panel absolute left-0 right-0 top-full z-20 mt-1.5 flex max-h-[260px] flex-col gap-0.5 overflow-y-auto p-1">
+              <HoverHighlight />
               {allProjects
                 .map((cwd) => (
                   <div
                     key={cwd}
-                    className="group/item flex items-center gap-1 rounded-[7px] transition-colors hover:bg-hover"
+                    className="group/item menu-option flex items-center gap-1 rounded-[7px] transition-colors"
                   >
                     <button
                       type="button"
@@ -1695,13 +1697,13 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={() => void chooseFolderForChat()}
-                className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                className="menu-option flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors"
               >
                 <IconFolderPlus size={14} className="text-muted" />
                 <span>{msg("选择文件夹…")}</span>
               </button>
             </div>
-          )}
+          )}</MenuPresence>
         </div>
         )}
 
@@ -1852,6 +1854,7 @@ export function Sidebar() {
                 <button
                   type="button"
                   onClick={() => setViewMenuOpen((open) => !open)}
+                  aria-expanded={viewMenuOpen}
                   title={msg("视图与排序")}
                   aria-label={msg("视图与排序")}
                   className={`relative flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-hover hover:text-ink ${
@@ -1861,12 +1864,13 @@ export function Sidebar() {
                   <IconSliders size={13.5} />
                   {harnessFilter !== "all" && <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-blue" />}
                 </button>
-                {viewMenuOpen && (
+                <MenuPresence>{viewMenuOpen && (
                   <div data-sidebar-menu="" className="popover-panel absolute right-0 top-full z-20 mt-1.5 max-h-[60vh] w-[176px] overflow-y-auto p-1.5">
+                    <HoverHighlight />
                     <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">{msg("智能体")}</div>
                     {["all" as const, ...BUILTINS.map(h => h.id), ...plugins.map(p => p.id)].map((id) => (
                       <button key={id} type="button" onClick={() => { setSidebarHarnessFilter(id); setViewMenuOpen(false); }}
-                        className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover">
+                        className="menu-option flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors">
                         {id !== "all" ? <HarnessIcon id={id} size={13.5} className="text-muted" /> : <span className="w-[13.5px]" />}
                         <span className="min-w-0 flex-1 truncate">{id === "all" ? msg("全部") : harnessLabel(id)}</span>
                         {harnessFilter === id && <IconCheck size={13} className="text-ink-strong" />}
@@ -1881,7 +1885,7 @@ export function Sidebar() {
                     ] as const).map(([view, label, Icon]) => (
                       <button key={view} type="button"
                         onClick={() => { setSidebarView(view); setViewMenuOpen(false); }}
-                        className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                        className="menu-option flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors"
                       >
                         <Icon size={13.5} className="text-muted" />
                         <span className="flex-1">{label}</span>
@@ -1896,7 +1900,7 @@ export function Sidebar() {
                         setSidebarSort("manual");
                         setViewMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                      className="menu-option flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors"
                     >
                       <span className="flex-1 pl-0.5">{msg("手动排序")}</span>
                       {workspace.sidebarSort === "manual" && <IconCheck size={13} className="text-ink-strong" />}
@@ -1907,7 +1911,7 @@ export function Sidebar() {
                         setSidebarSort("recent");
                         setViewMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                      className="menu-option flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors"
                     >
                       <span className="flex-1 pl-0.5">{msg("按最近活动")}</span>
                       {workspace.sidebarSort === "recent" && <IconCheck size={13} className="text-ink-strong" />}
@@ -1919,14 +1923,14 @@ export function Sidebar() {
                         <button
                           type="button"
                           onClick={toggleAllGroups}
-                          className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                          className="menu-option flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors"
                         >
                           <span className="flex-1 pl-0.5">{anyCollapsed ? msg("全部展开") : msg("全部折叠")}</span>
                         </button>
                       </>
                     )}
                   </div>
-                )}
+                )}</MenuPresence>
               </div>
           </div>
         </div>

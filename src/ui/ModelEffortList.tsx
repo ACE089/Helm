@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { IconCheck } from "./Icons";
 import { isImeComposing } from "./ime";
+import { HoverHighlight } from "./SelectionMotion";
 
 export interface ModelEffortOption {
   value: string;
@@ -41,7 +42,7 @@ export function ModelEffortList({
       ref={list}
       role="listbox"
       aria-label={label}
-      className={`relative min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain ${compact ? "max-h-[min(192px,32vh)]" : "max-h-[min(268px,40vh)]"}`}
+      className={`relative isolate min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain ${compact ? "max-h-[min(192px,32vh)]" : "max-h-[min(268px,40vh)]"}`}
       onKeyDown={(event) => {
         if (isImeComposing(event)) return;
         const items = event.currentTarget.querySelectorAll("button");
@@ -58,6 +59,7 @@ export function ModelEffortList({
         items[next]?.focus();
       }}
     >
+      <HoverHighlight />
       {options.map((item, index) => {
         const active = index === selected;
         const name = item.headerLabel ?? item.label;
@@ -72,7 +74,7 @@ export function ModelEffortList({
             aria-selected={active}
             title={item.description ? `${name} · ${item.description}` : name}
             onClick={() => onSelect(item.value)}
-            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ui transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue/60 ${active ? "bg-blue-soft font-medium" : "hover:bg-hover"}`}
+            className={`menu-option flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ui transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue/60 ${active ? "bg-blue-soft font-medium" : ""}`}
           >
             <span className={`min-w-0 flex-1 ${compact ? "flex items-baseline gap-1.5" : ""}`}>
               <span className={`block truncate text-ink ${compact && !item.value ? "shrink-0" : ""}`}>{name}</span>

@@ -54,7 +54,7 @@ describe("word-diff", () => {
     expect(computeWordDiff(megaLine, `${megaLine}_b`)).toEqual({ delRanges: [], addRanges: [] });
   });
 
-  it("skips intraline word highlights when paired lines are largely rewritten (< 30% unchanged)", () => {
+  it("skips intraline word highlights when paired lines are largely rewritten or heavily fragmented", () => {
     // Completely different code sharing only indentation and semicolon
     expect(
       computeWordDiff(
@@ -62,6 +62,38 @@ describe("word-diff", () => {
         "    throw new Error('Missing required endpoint configuration');",
       ),
     ).toEqual({ delRanges: [], addRanges: [] });
+
+    // Heavily rewritten prose comment sharing only sporadic keywords, spaces, and a coincidental CJK char ("会")
+    expect(
+      computeWordDiff(
+        "    // 保留接口请求原始执行 Schema，供校验规则在 parse() 后仍可区分默认会话 Schema 与显式对象 Schema",
+        "    // 记录请求传入的原始 Schema：下面 parse() 会把 query 里表的 Schema（如 A.B 的 A）写回 targetName，",
+      ),
+    ).toEqual({ delRanges: [], addRanges: [] });
+
+    // Heavily rewritten code sharing only keywords/punctuation (`const`, `=`, `(`, `,`, `);`)
+    expect(
+      computeWordDiff(
+        "    const result = fetchUserById(userId, options);",
+        "    const status = validateToken(session, fallback);",
+      ),
+    ).toEqual({ delRanges: [], addRanges: [] });
+
+    // Targeted tweak inside a long comment stays razor sharp
+    const commentOld = "    // 保留接口请求原始执行 Schema，供引擎 A 规则使用";
+    const commentNew = "    // 保留接口请求原始执行 Schema，供引擎 B 规则使用";
+    const commentDiff = computeWordDiff(commentOld, commentNew);
+    expect(commentDiff.delRanges.map((r) => commentOld.slice(r.start, r.end))).toEqual(["A"]);
+    expect(commentDiff.addRanges.map((r) => commentNew.slice(r.start, r.end))).toEqual(["B"]);
+
+    // Single-spot expansion from a short literal to a longer expression stays crisp
+    const expandOld = "const timeout = 3000;";
+    const expandNew = "const timeout = config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;";
+    const expandDiff = computeWordDiff(expandOld, expandNew);
+    expect(expandDiff.delRanges.map((r) => expandOld.slice(r.start, r.end))).toEqual(["3000"]);
+    expect(expandDiff.addRanges.map((r) => expandNew.slice(r.start, r.end))).toEqual([
+      "config.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS",
+    ]);
 
     // Partial edit adding a property keeps crisp word emphasis
     const partialOld = "  body: JSON.stringify({ orderId, amount }),";
@@ -71,6 +103,47 @@ describe("word-diff", () => {
     expect(partial.addRanges.map((r) => partialNew.slice(r.start, r.end)).join("")).toContain(
       "idempotencyKey: idemKey",
     );
+  });
+
+  it("bridges pure whitespace and coincidental single-char CJK islands between adjacent edits", () => {
+    // Space between two replaced words is bridged into one clean span instead of two noisy pills
+    const oldText = "return computeResult(alpha beta, keepTail, extraFlag);";
+    const newText = "return computeResult(gamma delta, keepTail, extraFlag);";
+    const diff = computeWordDiff(oldText, newText);
+    expect(diff.delRanges.map((r) => oldText.slice(r.start, r.end))).toEqual(["alpha beta"]);
+    expect(diff.addRanges.map((r) => newText.slice(r.start, r.end))).toEqual(["gamma delta"]);
+
+    // Coincidental single CJK character ("会" in "会话" vs "会把") is merged into one contiguous edit
+    const zhOld = "检查默认会话配置并更新当前缓存状态值";
+    const zhNew = "检查系统会把参数并更新当前缓存状态值";
+    const zhDiff = computeWordDiff(zhOld, zhNew);
+    expect(zhDiff.delRanges.map((r) => zhOld.slice(r.start, r.end))).toEqual(["默认会话配置"]);
+    expect(zhDiff.addRanges.map((r) => zhNew.slice(r.start, r.end))).toEqual(["系统会把参数"]);
+  });
+
+  it("matches similar lines in order inside uneven hunks and never highlights blank-line pairs", () => {
+    // Comment inserted above an edited code line: pair the edited code lines instead of del[0] with add[0]
+    const uneven = computeHunkWordDiffs([
+      { type: "del", text: "const result = computeScore(oldInput);" },
+      { type: "add", text: "// Explain why we normalize the score first" },
+      { type: "add", text: "const result = computeScore(newInput);" },
+    ]);
+    expect(uneven[0]).toEqual([{ start: 28, end: 36 }]);
+    expect(uneven[1]).toBeNull();
+    expect(uneven[2]).toEqual([{ start: 28, end: 36 }]);
+
+    // Deleting a blank line and adding a code line must not paint the entire code line dark green
+    const blankPair = computeHunkWordDiffs([
+      { type: "del", text: "   " },
+      { type: "add", text: "const addedLine = true;" },
+    ]);
+    expect(blankPair).toEqual([null, null]);
+
+    const splitBlank = computeSplitWordDiffs([
+      { left: { kind: "del", text: "" }, right: { kind: "add", text: "const addedLine = true;" } },
+    ]);
+    expect(splitBlank.left[0]).toBeNull();
+    expect(splitBlank.right[0]).toBeNull();
   });
 
   it("pairs contiguous del/add blocks in unified hunks and split rows", () => {

@@ -1,5 +1,5 @@
+import { MenuPresence } from "./MenuPresence";
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
-import { createPortal } from "react-dom";
 import { msg } from "../locale";
 import { IconChevronDown, IconX } from "./Icons";
 import { HoverHighlight } from "./SelectionMotion";
@@ -377,13 +377,11 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
             anchor ? "bg-hover text-ink" : "text-muted"
           }`}
         >
-          <IconChevronDown size={14} className={`transition-transform duration-150 ${anchor ? "rotate-180" : ""}`} />
+          <IconChevronDown size={14} className="menu-chevron" />
         </button>
       )}
-      {anchor &&
-        overflow &&
-        typeof document !== "undefined" &&
-        createPortal(
+      <MenuPresence portal>
+        {anchor && overflow && (
           <div
             ref={menuRef}
             role="menu"
@@ -430,9 +428,9 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
                 </div>
               );
             })}
-          </div>,
-          document.body,
+          </div>
         )}
+      </MenuPresence>
     </div>
   );
 }

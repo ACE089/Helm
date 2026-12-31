@@ -1,6 +1,6 @@
+import { MenuPresence } from "./MenuPresence";
 import { hasCapability } from "../harness";
 import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
-import { createPortal } from "react-dom";
 import { TabStrip, type StripTab } from "./TabStrip";
 import { HoverHighlight } from "./SelectionMotion";
 import { MAIN_CHAT_TAB, useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
@@ -286,10 +286,8 @@ function WorkbenchAddMenu({
       >
         <IconPlus size={14} />
       </button>
-      {open &&
-        pos &&
-        typeof document !== "undefined" &&
-        createPortal(
+      <MenuPresence portal>
+        {open && pos && (
           <div
             ref={menuRef}
             role="menu"
@@ -320,9 +318,9 @@ function WorkbenchAddMenu({
                 </button>
               );
             })}
-          </div>,
-          document.body,
+          </div>
         )}
+      </MenuPresence>
     </>
   );
 }

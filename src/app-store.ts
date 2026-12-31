@@ -50,6 +50,7 @@ import {
 import {
   alignedQueueIds,
   appendQueuedPrompt,
+  appendCodeRefSegment,
   appendQuoteSegment,
   attachmentsToUserImages,
   editQueuedPrompt,
@@ -99,10 +100,12 @@ import {
   buildDiscoveredAcpOptions,
   clampThoughtLevel,
   findAcpConfigOption,
+  findModelSupportsFast,
   findModelThoughtLevels,
   isAcpThoughtConfigId,
   mergeCatalogAcpOptions,
   orderAcpInitialConfig,
+  resolveAcpFastState,
   resolveEffectiveAcpOptions,
   resolveAcpThoughtChoices,
   sortThoughtLevels,
@@ -185,6 +188,7 @@ import {
   isUntouchedNewChat,
   providerConfigFingerprint,
   providerSourceKey,
+  modelSupportsFastMode,
   resolveCatalogModels,
   resolveNewChatModelAndEffort,
   activeProviderProfile,
@@ -247,8 +251,10 @@ export interface TabState {
   mode: UiMode;
   model: string | null;
   effort: string | null;
+  fastMode?: boolean;
   modelTouched?: boolean;
   effortTouched?: boolean;
+  fastModeTouched?: boolean;
   queueHold?: "restored" | "uncertain";
   queuedPrompts: string[];
   injectedPrompts: string[];
@@ -325,6 +331,7 @@ export interface SideChatThread {
   chat: ChatState;
   model?: string;
   effort?: string;
+  fastMode?: boolean;
   mode?: UiMode;
   acpConfig?: Record<string, string>;
   acpSkipPermissions?: boolean;
@@ -727,7 +734,7 @@ export interface AppState {
   addImages: (images: UserImage[]) => void;
   removeImage: (id: string) => void;
   addAttachments: (items: AttachmentItem[]) => void;
-  addFilePaths: (paths: string[]) => Promise<void>;
+  addFilePaths: (paths: string[]) => Promise<AttachmentItem[]>;
   hydrateAttachment: (tabId: string, attachmentId: string, path: string) => Promise<void>;
   removeAttachment: (id: string) => void;
   enqueuePrompt: (text: string, tabId?: string, images?: UserImage[], attachments?: AttachmentItem[]) => void;
@@ -754,6 +761,7 @@ export interface AppState {
   setMode: (mode: UiMode) => Promise<void>;
   setModel: (model: string | null) => Promise<void>;
   setEffort: (effort: string | null) => Promise<void>;
+  setFastMode: (enabled: boolean) => Promise<void>;
   respond: (requestId: string, decision: PermissionDecision, remember: boolean, target?: string, threadId?: string) => Promise<void>;
   updateSettings: (patch: Partial<Settings>) => void;
   setSettingsOpen: (open: boolean, section?: SettingsSection) => void;
@@ -770,7 +778,7 @@ export interface AppState {
   createSideChatThread: (tabId?: string) => string | null;
   selectSideChatThread: (threadId: string, tabId?: string) => void;
   closeSideChatThread: (threadId: string, tabId?: string) => void;
-  setSideChoice: (mainId: string, threadId: string, key: "model" | "effort", value: string) => void;
+  setSideChoice: (mainId: string, threadId: string, key: "model" | "effort" | "fast", value: string) => void;
   setSidePermission: (mainId: string, threadId: string, value: string) => Promise<void>;
   setSideChatDraft: (text: string, tabId?: string, threadId?: string) => void;
   applySideChatHistory: (
@@ -890,6 +898,10 @@ export interface AppState {
   setReviewDiffSplitRatio: (ratio: number) => void;
   insertTextIntoMainDraft: (text: string, tabId?: string) => void;
   insertQuoteIntoDraft: (text: string, tabId?: string) => void;
+  insertCodeRefIntoDraft: (
+    ref: { path: string; startLine: number; endLine: number },
+    tabId?: string,
+  ) => void;
   generateCommitMessage: (params: GenerateCommitMessageParams) => Promise<string>;
 
   forkFromMessage: (tabId: string, itemId: string | null) => Promise<void>;
@@ -2479,9 +2491,19 @@ function flushEvents() {
       if (recycleStaleTab) {
         staleTabsToRecycle.push({ tabId, harness: tab.harness });
       }
+      const fastModeFromEvent =
+        event.kind === "init" && typeof event.response.fast_mode_state === "string" && !tab.fastModeTouched
+          ? event.response.fast_mode_state === "on"
+          : event.kind === "cli" &&
+              event.value.type === "system" &&
+              event.value.subtype === "status" &&
+              typeof event.value.fast_mode_state === "string"
+            ? event.value.fast_mode_state === "on"
+            : undefined;
       tabs[tabId] = {
         ...tab,
         chat,
+        ...(fastModeFromEvent !== undefined ? { fastMode: fastModeFromEvent } : {}),
         ...(chat.acp?.title && chat.acp.title !== tab.chat.acp?.title ? { title: chat.acp.title } : {}),
         queueHold: prependedQueue ? "uncertain" : tab.queueHold,
         queuedPrompts: nextQueuedPrompts,
@@ -2769,8 +2791,10 @@ function makeTab(
     mode,
     model: defaults ? defaults.model : settings.defaultModel,
     effort: defaults ? defaults.effort : settings.defaultEffort,
+    fastMode: overrides.fastMode ?? false,
     modelTouched: false,
     effortTouched: false,
+    fastModeTouched: overrides.fastModeTouched ?? false,
     queuedPrompts: [],
     injectedPrompts: [],
     startingPrompt: null,
@@ -2947,11 +2971,42 @@ export function sideChatOptions(
   const autoEffort = inheritedEffort && efforts.some(e => e.value === inheritedEffort) ? inheritedEffort : undefined;
   const requested = thread.effort || (activeModel?.currentValue === model ? activeThought?.currentValue : undefined) || inheritedEffort;
   const effort = requested && efforts.some(e => e.value === requested) ? requested : undefined;
+  const primaryFast = findAcpConfigOption(primary, "service_tier");
+  const activeFast = findAcpConfigOption(active, "service_tier");
+  const catalogFast = findAcpConfigOption(catalog?.configOptions, "service_tier");
+  const rawSideFast = activeFast ?? primaryFast ?? catalogFast;
+  const claudeSelectedModel = claude ? claudeModels.find(m => m.value === model) : undefined;
+  const claudeFastSupported = claude && modelSupportsFastMode(claudeSelectedModel, tab.chat.init ?? state.lastInit);
+  const acpFast = !claude
+    ? resolveAcpFastState({
+        harness: tab.harness,
+        live: Boolean(thread.live),
+        sameSessionModel: !thread.model || thread.model === activeModel?.currentValue,
+        modelValue: model,
+        modelName,
+        rawFastOption: rawSideFast,
+        acpConfig: thread.fastMode !== undefined
+          ? { ...(tab.acpConfig ?? {}), [rawSideFast?.id ?? "service_tier"]: thread.fastMode ? "fast" : "default" }
+          : tab.acpConfig,
+        modelCapabilities: catalog?.modelCapabilities,
+      })
+    : null;
+  const supportsFast = claude ? claudeFastSupported : Boolean(acpFast?.supported);
+  const fastActive = supportsFast
+    ? (claude ? (thread.fastMode ?? Boolean(tab.fastMode)) : Boolean(acpFast?.active))
+    : false;
   const config: Record<string, string> = {};
   if (model) config[sideModel?.id ?? "model"] = model;
   if (effort) config[reported?.id ?? sideThought?.id ?? "thought_level"] = effort;
+  if (!claude && acpFast?.supported) {
+    config[acpFast.configId] = fastActive ? acpFast.onValue : acpFast.offValue;
+  }
   const initial = { ...tab.acpConfig };
   clearAcpThought(initial, thought?.id ?? "thought_level");
+  if (!claude && !acpFast?.supported) {
+    delete initial.service_tier;
+    if (rawSideFast) delete initial[rawSideFast.id];
+  }
   const permission = sideChatPermissionOptions(state, tab, thread);
   delete initial.mode;
   delete initial[permission.configId];
@@ -2962,7 +3017,18 @@ export function sideChatOptions(
   if (!permission.turbo && permission.configId === "mode" && permission.value === ACP_TURBO_MODE) {
     initialConfig.push({ configId: permission.configId, value: permission.value });
   }
-  return { models, efforts, model, mainModel, effort, autoEffort, config, initial: initialConfig };
+  return {
+    models,
+    efforts,
+    model,
+    mainModel,
+    effort,
+    autoEffort,
+    supportsFast,
+    fastActive,
+    config,
+    initial: initialConfig,
+  };
 }
 
 function makeSideChatThread(
@@ -5323,9 +5389,21 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       const nextHarnessDefaults = { ...state.acpDefaults[harness], [configId]: value };
+      const targetSupportsFast = isModelChange
+        ? findModelSupportsFast({
+            modelValue: value,
+            modelName: modelOption?.options.find((o) => o.value === value)?.name,
+            modelCapabilities: catalog?.modelCapabilities,
+          })
+        : null;
+      const fastOptionId = findAcpConfigOption(acpOptions, "service_tier")?.id ?? "service_tier";
       if (isModelChange) {
         if (clearThought) clearAcpThought(nextHarnessDefaults, thoughtId);
         if (nextThoughtToApply !== undefined) nextHarnessDefaults[thoughtId] = nextThoughtToApply;
+        if (targetSupportsFast === false) {
+          delete nextHarnessDefaults.service_tier;
+          delete nextHarnessDefaults[fastOptionId];
+        }
       }
       // Changing permissions in a chat must not enable automatic approval in a new project.
       const sessionOnly = (harness === "codex" && (isModeChange || configId === "collaboration")) ||
@@ -5338,6 +5416,10 @@ export const useApp = create<AppState>((set, get) => {
         if (isModelChange) {
           if (clearThought) clearAcpThought(nextAcpConfig, thoughtId);
           if (nextThoughtToApply !== undefined) nextAcpConfig[thoughtId] = nextThoughtToApply;
+          if (targetSupportsFast === false) {
+            delete nextAcpConfig.service_tier;
+            delete nextAcpConfig[fastOptionId];
+          }
         }
         return {
           ...t,
@@ -6251,7 +6333,7 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     addFilePaths: async (paths) => {
-      if (paths.length === 0) return;
+      if (paths.length === 0) return [];
       const built: AttachmentItem[] = [];
       for (const path of paths) {
         let meta: FileMeta;
@@ -6295,6 +6377,10 @@ export const useApp = create<AppState>((set, get) => {
         });
       }
       get().addAttachments(built);
+      const state = get();
+      const targetTab = state.activeTabId ? state.tabs[state.activeTabId] : state.welcomeTab;
+      const byId = new Map((targetTab?.attachments ?? []).map((item) => [item.id, item]));
+      return built.map((item) => byId.get(item.id) ?? item);
     },
 
     hydrateAttachment: async (tabId, attachmentId, path) => {
@@ -7418,16 +7504,88 @@ export const useApp = create<AppState>((set, get) => {
 
     setModel: async (model) => {
       const tabId = get().activeTabId;
+      const computeNextFast = (state: AppState, currentTab: TabState): boolean | undefined => {
+        if (!currentTab.fastMode) return currentTab.fastMode;
+        const catalog = resolveCatalogModels({
+          tabInit: currentTab.chat.init,
+          lastInit: state.lastInit,
+          initModelCache: state.initModelCache,
+          provider: state.provider,
+          guardEnabled: state.guardEnabled,
+        });
+        const entry = catalog.find((item) => item.value === (model ?? "default"));
+        return modelSupportsFastMode(entry, currentTab.chat.init ?? state.lastInit) ? currentTab.fastMode : false;
+      };
       if (!tabId) {
         set((state) => {
           const currentTab = state.welcomeTab;
-          const nextTab: TabState = { ...currentTab, model, modelTouched: true };
+          const nextFast = computeNextFast(state, currentTab);
+          const nextTab: TabState = { ...currentTab, model, fastMode: nextFast, modelTouched: true };
           const sourceKey = providerSourceKey(state.provider);
           const recentModelPrefs = {
             ...state.recentModelPrefs,
             [sourceKey]: {
               model,
               effort: currentTab.effort,
+              ...(nextFast !== undefined ? { fastMode: nextFast } : {}),
+              updatedAtMs: Date.now(),
+            },
+          };
+          saveRecentModelPrefs(recentModelPrefs);
+          return { welcomeTab: nextTab, recentModelPrefs };
+        });
+        return;
+      }
+      const prevTab = get().tabs[tabId];
+      const wasFast = Boolean(prevTab?.fastMode);
+      set((state) => {
+        const currentTab = state.tabs[tabId];
+        if (!currentTab) return {};
+        const nextFast = computeNextFast(state, currentTab);
+        const nextTab: TabState = { ...currentTab, model, fastMode: nextFast, modelTouched: true };
+        const tabs = { ...state.tabs, [tabId]: nextTab };
+        if (isUntouchedNewChat(currentTab)) {
+          const sourceKey = providerSourceKey(state.provider);
+          const recentModelPrefs = {
+            ...state.recentModelPrefs,
+            [sourceKey]: {
+              model,
+              effort: currentTab.effort,
+              ...(nextFast !== undefined ? { fastMode: nextFast } : {}),
+              updatedAtMs: Date.now(),
+            },
+          };
+          saveRecentModelPrefs(recentModelPrefs);
+          return { tabs, recentModelPrefs };
+        }
+        return { tabs };
+      });
+      const updatedTab = get().tabs[tabId];
+      if (updatedTab?.live) {
+        try {
+          await bridge.setModel(tabId, model);
+          if (wasFast && !updatedTab.fastMode && bridge.setFastMode) {
+            await bridge.setFastMode(tabId, false).catch(() => undefined);
+          }
+        } catch (error) {
+          notice(tabId, msg("无法切换模型：{error}", { error: errorText(error) }));
+        }
+      }
+    },
+
+    setFastMode: async (enabled) => {
+      const tabId = get().activeTabId;
+      if (!tabId) {
+        set((state) => {
+          const currentTab = state.welcomeTab;
+          const nextTab: TabState = { ...currentTab, fastMode: enabled, fastModeTouched: true };
+          const sourceKey = providerSourceKey(state.provider);
+          const recentModelPrefs = {
+            ...state.recentModelPrefs,
+            [sourceKey]: {
+              model: currentTab.model,
+              effort: currentTab.effort,
+              fastMode: enabled,
               updatedAtMs: Date.now(),
             },
           };
@@ -7439,15 +7597,16 @@ export const useApp = create<AppState>((set, get) => {
       set((state) => {
         const currentTab = state.tabs[tabId];
         if (!currentTab) return {};
-        const nextTab: TabState = { ...currentTab, model, modelTouched: true };
+        const nextTab: TabState = { ...currentTab, fastMode: enabled, fastModeTouched: true };
         const tabs = { ...state.tabs, [tabId]: nextTab };
         if (isUntouchedNewChat(currentTab)) {
           const sourceKey = providerSourceKey(state.provider);
           const recentModelPrefs = {
             ...state.recentModelPrefs,
             [sourceKey]: {
-              model,
+              model: currentTab.model,
               effort: currentTab.effort,
+              fastMode: enabled,
               updatedAtMs: Date.now(),
             },
           };
@@ -7456,11 +7615,26 @@ export const useApp = create<AppState>((set, get) => {
         }
         return { tabs };
       });
-      if (get().tabs[tabId]?.live) {
-        try {
-          await bridge.setModel(tabId, model);
-        } catch (error) {
-          notice(tabId, msg("无法切换模型：{error}", { error: errorText(error) }));
+      const tab = get().tabs[tabId];
+      if (tab?.live) {
+        let appliedLive = false;
+        if (bridge.setFastMode) {
+          try {
+            appliedLive = await bridge.setFastMode(tabId, enabled);
+          } catch {
+            appliedLive = false;
+          }
+        }
+        if (!appliedLive) {
+          dispatchLocal(tabId, { kind: "local_status", status: "exited" });
+          await bridge.stopSession(tabId);
+          set((state) =>
+            withTab(state, tabId, (t) => ({
+              ...restoreInjectedFields(t),
+              live: false,
+            })),
+          );
+          notice(tabId, msg("快速模式将在下一条消息生效（会话以 --resume 续接）"), "info");
         }
       }
     },
@@ -8027,10 +8201,15 @@ export const useApp = create<AppState>((set, get) => {
       withSideChatThread(state, mainId, threadId, thread => {
         if (thread.switchingPermission || isSideChatThreadBusy(thread)) return thread;
         if (key === "effort") return { ...thread, effort: value || undefined };
+        if (key === "fast") return { ...thread, fastMode: value === "fast" || value === "true" };
         const next = { ...thread, model: value || undefined };
         if (thread.live && thread.chat.harness === "claude") return next;
         const tab = state.tabs[mainId];
-        if (tab && thread.effort && !sideChatOptions(state, tab, next).effort) next.effort = undefined;
+        if (tab) {
+          const opts = sideChatOptions(state, tab, next);
+          if (thread.effort && !opts.effort) next.effort = undefined;
+          if (!opts.supportsFast) next.fastMode = undefined;
+        }
         return next;
       })),
 
@@ -8568,6 +8747,7 @@ export const useApp = create<AppState>((set, get) => {
               model: claudeModel,
               effort: selection.effort ?? null,
               pinEffort: Boolean(selection.effort),
+              fastMode: selection.supportsFast ? selection.fastActive : null,
               mode: permission.claudeMode,
               resumeSessionId: mainTab.chat.sessionId ?? null,
               forkSession: Boolean(mainTab.chat.sessionId),
@@ -10143,6 +10323,33 @@ export const useApp = create<AppState>((set, get) => {
       );
     },
 
+    insertCodeRefIntoDraft: (ref, tabId) => {
+      const path = ref.path.trim();
+      if (!path || ref.startLine < 1) return;
+      const codeRefId = `coderef-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      const apply = (tab: TabState): TabState => {
+        const nextSegments = appendCodeRefSegment(tab.segments, {
+          id: codeRefId,
+          path,
+          startLine: ref.startLine,
+          endLine: Math.max(ref.startLine, ref.endLine),
+        });
+        return {
+          ...tab,
+          segments: nextSegments,
+          draft: segmentsToPlainText(nextSegments),
+          composerHistory: null,
+          composerFocusSeq: (tab.composerFocusSeq ?? 0) + 1,
+        };
+      };
+      const targetId = tabId ?? get().activeTabId;
+      set((state) =>
+        targetId && state.tabs[targetId]
+          ? withTab(state, targetId, apply)
+          : { welcomeTab: apply(state.welcomeTab) },
+      );
+    },
+
     generateCommitMessage: async (params) => {
       const state = get();
       const sourceTab = params.tabId ? state.tabs[params.tabId] : state.activeTabId ? state.tabs[state.activeTabId] : undefined;
@@ -11605,6 +11812,7 @@ async function launchLiveProcess(
       model: tab.model === "default" ? null : tab.model,
       effort: tab.effort,
       pinEffort: !!tab.effortTouched && !!tab.effort,
+      fastMode: tab.fastModeTouched ? Boolean(tab.fastMode) : (tab.fastMode ? true : null),
       mode: tab.mode,
       resumeSessionId: tab.chat.sessionId ?? null,
       forwardSubagentText: true,

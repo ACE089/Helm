@@ -1,5 +1,5 @@
+import { MenuPresence } from "./MenuPresence";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import { formatTokens } from "../format";
 import { isAcp } from "../harness";
@@ -332,6 +332,7 @@ export function ContextUsageTrigger({
     <div
       id={dialogId}
       ref={popoverRef}
+      data-placement={layout?.top !== undefined ? "bottom" : "top"}
       role="dialog"
       aria-modal="false"
       aria-label={details}
@@ -460,7 +461,7 @@ export function ContextUsageTrigger({
         )}
       </button>
 
-      {panel && (isBrowser ? createPortal(panel, document.body) : panel)}
+      <MenuPresence portal>{panel}</MenuPresence>
     </div>
   );
 }

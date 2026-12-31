@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { IconCheck, IconChevronDown, IconFolder, IconFolderPlus, IconSearch, IconX } from "./Icons";
+import { HoverHighlight } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 import { useBoundedPopover } from "./use-bounded-popover";
+import { MenuPresence } from "./MenuPresence";
 import { msg } from "../locale";
 
 export function projectFolderName(cwd: string): string {
@@ -157,15 +159,16 @@ export function WorkspacePicker({
         </span>
         <IconChevronDown
           size={13}
-          className={`shrink-0 text-muted opacity-75 transition-transform motion-reduce:transition-none ${triggerClassName ? "ml-auto" : ""} ${open ? "rotate-180" : ""}`}
+          className={`menu-chevron shrink-0 text-muted opacity-75 ${triggerClassName ? "ml-auto" : ""}`}
         />
       </button>
 
-      {open && (
+      <MenuPresence>{open && (
         <div
           ref={panelRef}
           role="menu"
           aria-label={msg("选择工作区")}
+          data-placement={placement}
           style={{ maxHeight: menuMaxHeight }}
           className={`popover-panel absolute ${placement === "bottom" ? "top-full mt-1.5" : "bottom-full mb-1.5"} ${align === "right" ? "right-0" : "left-0"} z-30 flex w-[308px] max-w-[min(340px,calc(100vw-32px))] flex-col overflow-hidden p-1.5`}
         >
@@ -208,7 +211,8 @@ export function WorkspacePicker({
                 </div>
               )}
               {filteredProjects.length > 0 ? (
-                <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain">
+                <div className="relative isolate flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain">
+                  <HoverHighlight />
                   {filteredProjects.map((cwd) => {
                     const active = cwd === selectedCwd;
                     return (
@@ -223,7 +227,7 @@ export function WorkspacePicker({
                           setOpen(false);
                           triggerRef.current?.focus({ preventScroll: true });
                         }}
-                        className={`flex w-full shrink-0 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-hover ${
+                        className={`menu-option flex w-full shrink-0 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                           active ? "bg-hover/70" : ""
                         }`}
                       >
@@ -271,7 +275,7 @@ export function WorkspacePicker({
             <span>{msg("选择其他文件夹…")}</span>
           </button>
         </div>
-      )}
+      )}</MenuPresence>
     </div>
   );
 }

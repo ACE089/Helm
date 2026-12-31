@@ -270,6 +270,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   blockRevert?: DiffBlockRevertProps | null;
 }) {
   useUiLanguage();
+  const diffWordHighlight = useApp((s) => s.settings.diffWordHighlight);
   const hlClassName = useMemo(
     () => highlightContainerClass({ filePath }),
     [filePath],
@@ -278,7 +279,10 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
     () => highlightDiffHunkLines(hunk.lines, filePath),
     [hunk.lines, filePath],
   );
-  const wordDiffs = useMemo(() => computeHunkWordDiffs(hunk.lines), [hunk.lines]);
+  const wordDiffs = useMemo(
+    () => (diffWordHighlight ? computeHunkWordDiffs(hunk.lines) : null),
+    [diffWordHighlight, hunk.lines],
+  );
 
   const sectionLabel = hunk.sectionHeading.trim();
 

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
+import { useApp } from "../app-store";
 import type { FileChange } from "../bridge/types";
-import { applyWordHighlightsToHtml, computeWordDiff, type TextRange } from "../git/word-diff";
+import { applyWordHighlightsToHtml, computeBlockWordDiffs, type TextRange } from "../git/word-diff";
 import { msg, useUiLanguage } from "../locale";
 import { fileTag, toRows, type DiffRow } from "../provider/diff-rows";
 
@@ -28,13 +29,15 @@ function computeRowWordDiffs(rows: readonly DiffRow[]): (TextRange[] | null)[] {
       i += 1;
     }
 
-    const paired = Math.min(delIndices.length, addIndices.length);
-    for (let k = 0; k < paired; k += 1) {
-      const delIdx = delIndices[k];
-      const addIdx = addIndices[k];
-      const diff = computeWordDiff(rows[delIdx].text, rows[addIdx].text);
-      if (diff.delRanges.length > 0) result[delIdx] = diff.delRanges;
-      if (diff.addRanges.length > 0) result[addIdx] = diff.addRanges;
+    const matched = computeBlockWordDiffs(
+      delIndices.map((idx) => rows[idx].text),
+      addIndices.map((idx) => rows[idx].text),
+    );
+    for (let k = 0; k < delIndices.length; k += 1) {
+      if (matched.del[k]) result[delIndices[k]] = matched.del[k];
+    }
+    for (let k = 0; k < addIndices.length; k += 1) {
+      if (matched.add[k]) result[addIndices[k]] = matched.add[k];
     }
   }
 
@@ -91,9 +94,13 @@ function Row({ row, wordRanges }: { row: DiffRow; wordRanges: TextRange[] | null
 
 function FileBlock({ change, direction }: { change: FileChange; direction: "apply" | "restore" }) {
   const lang = useUiLanguage();
+  const diffWordHighlight = useApp((s) => s.settings.diffWordHighlight);
   const [expanded, setExpanded] = useState(false);
   const rows = useMemo(() => toRows(change, direction), [change, direction, lang]);
-  const wordDiffs = useMemo(() => computeRowWordDiffs(rows), [rows]);
+  const wordDiffs = useMemo(
+    () => (diffWordHighlight ? computeRowWordDiffs(rows) : []),
+    [diffWordHighlight, rows],
+  );
   const tag = fileTag(change, direction);
   const visible = expanded ? rows : rows.slice(0, COLLAPSE_AFTER);
   return (

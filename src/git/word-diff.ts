@@ -10,15 +10,42 @@ export interface WordDiffPairResult {
 
 export const MAX_WORD_DIFF_TOKENS = 300;
 export const MAX_WORD_DIFF_CHARS = 8_192;
-export const MIN_WORD_DIFF_SIMILARITY = 0.3;
+export const MIN_WORD_DIFF_SIMILARITY = 0.45;
+
+const MAX_WORD_DIFF_RANGES_PER_LINE = 5;
+const MAX_MULTI_EDIT_COVERAGE = 0.55;
+const MAX_OPTIMAL_PAIR_CELLS = 256;
 
 interface Token {
   text: string;
   start: number;
   end: number;
+  weight: number;
+}
+
+interface DiffBlock {
+  kind: "equal" | "edit";
+  oldStart: number;
+  oldEnd: number;
+  newStart: number;
+  newEnd: number;
 }
 
 const TOKEN_REGEX = /[A-Za-z0-9_]+|[ \t\r\n]+|[\u00C0-\u024F\u0400-\u04FF]+|./gu;
+const WHITESPACE_ONLY_RE = /^[ \t\r\n]+$/;
+const WORD_TOKEN_RE = /^[A-Za-z0-9_\u00C0-\u024F\u0400-\u04FF]+$/;
+const ASCII_IDENT_RE = /^[A-Za-z0-9_]+$/;
+const CJK_CHAR_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/;
+const COMMENT_LEAD_RE = /^[ \t]*(\/\/+|\/\*+|\*+|#+|--+)[ \t]*/;
+
+function tokenWeight(text: string): number {
+  if (WHITESPACE_ONLY_RE.test(text)) return 1;
+  if (WORD_TOKEN_RE.test(text)) {
+    return text.length >= 2 ? Math.min(text.length, 24) * 4 : 3;
+  }
+  if (CJK_CHAR_RE.test(text)) return 3;
+  return 2;
+}
 
 function tokenizeBounded(text: string): Token[] | null {
   if (text.length === 0) return [];
@@ -28,16 +55,55 @@ function tokenizeBounded(text: string): Token[] | null {
   TOKEN_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = TOKEN_REGEX.exec(text)) !== null) {
+    const tokText = match[0];
     tokens.push({
-      text: match[0],
+      text: tokText,
       start: match.index,
-      end: match.index + match[0].length,
+      end: match.index + tokText.length,
+      weight: tokenWeight(tokText),
     });
     if (tokens.length > MAX_WORD_DIFF_TOKENS) {
       return null;
     }
   }
   return tokens;
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+function countNonWs(text: string, start = 0, end = text.length): number {
+  let count = 0;
+  for (let i = start; i < end; i += 1) {
+    if (!isWhitespaceChar(text[i])) count += 1;
+  }
+  return count;
+}
+
+function countNonWsInRanges(
+  text: string,
+  ranges: readonly TextRange[],
+  bodyStart: number,
+): number {
+  let count = 0;
+  for (const r of ranges) {
+    const s = Math.max(bodyStart, r.start);
+    const e = Math.min(text.length, r.end);
+    for (let i = s; i < e; i += 1) {
+      if (!isWhitespaceChar(text[i])) count += 1;
+    }
+  }
+  return count;
+}
+
+function sharedCommentBodyStarts(oldText: string, newText: string): { oldStart: number; newStart: number } {
+  const mOld = COMMENT_LEAD_RE.exec(oldText);
+  const mNew = COMMENT_LEAD_RE.exec(newText);
+  if (mOld && mNew && mOld[1] === mNew[1]) {
+    return { oldStart: mOld[0].length, newStart: mNew[0].length };
+  }
+  return { oldStart: 0, newStart: 0 };
 }
 
 function mergeContiguousRanges(ranges: TextRange[]): TextRange[] {
@@ -68,19 +134,96 @@ function normalizeRanges(ranges: readonly TextRange[], maxLen: number): TextRang
   return mergeContiguousRanges(valid);
 }
 
-/**
- * Compute bounded token-level intraline diff ranges for a paired `del` and `add` line.
- * Falls back to empty ranges (whole-line tint) when either line exceeds token or character caps.
- */
-export function computeWordDiff(oldText: string, newText: string): WordDiffPairResult {
+function shouldAbsorbEqualIsland(
+  eqText: string,
+  leftNonWs: number,
+  rightNonWs: number,
+): boolean {
+  const eqCore = eqText.trim();
+  // Always bridge pure whitespace islands between two edits so spaces never fragment highlights.
+  if (eqCore.length === 0) return true;
+
+  // Single coincidental CJK character (e.g. "会" matching across unrelated words) or punctuation.
+  if (eqCore.length === 1) {
+    if (CJK_CHAR_RE.test(eqCore)) {
+      return leftNonWs >= 2 && rightNonWs >= 2;
+    }
+    if (!ASCII_IDENT_RE.test(eqCore)) {
+      if ((eqCore === "=" || eqCore === ";") && leftNonWs <= 4 && rightNonWs <= 4) {
+        return false;
+      }
+      return eqText.length <= 3 && leftNonWs >= 3 && rightNonWs >= 3;
+    }
+    return false;
+  }
+
+  // Tiny 2-char non-ASCII-identifier island (e.g. stray punctuation or 2 CJK chars) between large rewrites.
+  if (
+    eqCore.length === 2 &&
+    eqText.length <= 4 &&
+    !ASCII_IDENT_RE.test(eqCore) &&
+    leftNonWs >= 5 &&
+    rightNonWs >= 5
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function cleanupSemanticBlocks(
+  blocks: DiffBlock[],
+  oldText: string,
+  newText: string,
+): DiffBlock[] {
+  const out = blocks.map((b) => ({ ...b }));
+  let changed = true;
+
+  while (changed) {
+    changed = false;
+    for (let idx = 1; idx < out.length - 1; idx += 1) {
+      const curr = out[idx];
+      if (curr.kind !== "equal") continue;
+      const left = out[idx - 1];
+      const right = out[idx + 1];
+      if (left.kind !== "edit" || right.kind !== "edit") continue;
+
+      const eqText = oldText.slice(curr.oldStart, curr.oldEnd);
+      const leftNonWs = Math.max(
+        countNonWs(oldText, left.oldStart, left.oldEnd),
+        countNonWs(newText, left.newStart, left.newEnd),
+      );
+      const rightNonWs = Math.max(
+        countNonWs(oldText, right.oldStart, right.oldEnd),
+        countNonWs(newText, right.newStart, right.newEnd),
+      );
+
+      if (shouldAbsorbEqualIsland(eqText, leftNonWs, rightNonWs)) {
+        left.oldEnd = right.oldEnd;
+        left.newEnd = right.newEnd;
+        out.splice(idx, 2);
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  return out;
+}
+
+function computeWordDiffWithScore(
+  oldText: string,
+  newText: string,
+): { result: WordDiffPairResult; similarity: number } {
+  const empty = { result: { delRanges: [], addRanges: [] }, similarity: 0 };
   if (oldText === newText) {
-    return { delRanges: [], addRanges: [] };
+    return { result: { delRanges: [], addRanges: [] }, similarity: 1 };
   }
 
   const oldTokens = tokenizeBounded(oldText);
   const newTokens = tokenizeBounded(newText);
   if (!oldTokens || !newTokens) {
-    return { delRanges: [], addRanges: [] };
+    return empty;
   }
 
   const oldLen = oldTokens.length;
@@ -108,125 +251,324 @@ export function computeWordDiff(oldText: string, newText: string): WordDiffPairR
   const n = newLen - prefix - suffix;
 
   if (m === 0 && n === 0) {
-    return { delRanges: [], addRanges: [] };
+    return { result: { delRanges: [], addRanges: [] }, similarity: 1 };
   }
+
+  const blocks: DiffBlock[] = [];
+  const pushEqual = (oldStart: number, oldEnd: number, newStart: number, newEnd: number) => {
+    if (oldEnd <= oldStart && newEnd <= newStart) return;
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.kind === "equal") {
+      prev.oldEnd = oldEnd;
+      prev.newEnd = newEnd;
+    } else {
+      blocks.push({ kind: "equal", oldStart, oldEnd, newStart, newEnd });
+    }
+  };
+  const pushEdit = (oldStart: number, oldEnd: number, newStart: number, newEnd: number) => {
+    if (oldEnd <= oldStart && newEnd <= newStart) return;
+    const prev = blocks[blocks.length - 1];
+    if (prev && prev.kind === "edit") {
+      prev.oldEnd = Math.max(prev.oldEnd, oldEnd);
+      prev.newEnd = Math.max(prev.newEnd, newEnd);
+    } else {
+      blocks.push({ kind: "edit", oldStart, oldEnd, newStart, newEnd });
+    }
+  };
+
+  if (prefix > 0) {
+    pushEqual(
+      oldTokens[0].start,
+      oldTokens[prefix - 1].end,
+      newTokens[0].start,
+      newTokens[prefix - 1].end,
+    );
+  }
+
+  const midOldStart = prefix < oldLen ? oldTokens[prefix].start : oldText.length;
+  const midNewStart = prefix < newLen ? newTokens[prefix].start : newText.length;
+
+  if (m === 0) {
+    const addEnd = newTokens[prefix + n - 1].end;
+    pushEdit(midOldStart, midOldStart, midNewStart, addEnd);
+  } else if (n === 0) {
+    const delEnd = oldTokens[prefix + m - 1].end;
+    pushEdit(midOldStart, delEnd, midNewStart, midNewStart);
+  } else {
+    // Weighted LCS strongly prefers aligning real identifiers and meaningful text over stray spaces.
+    const cols = n + 1;
+    const dp = new Uint32Array((m + 1) * cols);
+
+    for (let i = m - 1; i >= 0; i -= 1) {
+      const oldTok = oldTokens[prefix + i];
+      const row = i * cols;
+      const nextRow = (i + 1) * cols;
+      for (let j = n - 1; j >= 0; j -= 1) {
+        const down = dp[nextRow + j];
+        const right = dp[row + j + 1];
+        let best = down >= right ? down : right;
+        if (oldTok.text === newTokens[prefix + j].text) {
+          const matchScore = dp[nextRow + j + 1] + oldTok.weight;
+          if (matchScore >= best) best = matchScore;
+        }
+        dp[row + j] = best;
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    let oldPos = midOldStart;
+    let newPos = midNewStart;
+
+    while (i < m && j < n) {
+      const oldTok = oldTokens[prefix + i];
+      const newTok = newTokens[prefix + j];
+      const cur = dp[i * cols + j];
+      if (
+        oldTok.text === newTok.text &&
+        cur === dp[(i + 1) * cols + (j + 1)] + oldTok.weight
+      ) {
+        pushEqual(oldTok.start, oldTok.end, newTok.start, newTok.end);
+        oldPos = oldTok.end;
+        newPos = newTok.end;
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+        pushEdit(oldTok.start, oldTok.end, newPos, newPos);
+        oldPos = oldTok.end;
+        i += 1;
+      } else {
+        pushEdit(oldPos, oldPos, newTok.start, newTok.end);
+        newPos = newTok.end;
+        j += 1;
+      }
+    }
+
+    while (i < m) {
+      const oldTok = oldTokens[prefix + i];
+      pushEdit(oldTok.start, oldTok.end, newPos, newPos);
+      oldPos = oldTok.end;
+      i += 1;
+    }
+
+    while (j < n) {
+      const newTok = newTokens[prefix + j];
+      pushEdit(oldPos, oldPos, newTok.start, newTok.end);
+      newPos = newTok.end;
+      j += 1;
+    }
+  }
+
+  if (suffix > 0) {
+    pushEqual(
+      oldTokens[oldLen - suffix].start,
+      oldTokens[oldLen - 1].end,
+      newTokens[newLen - suffix].start,
+      newTokens[newLen - 1].end,
+    );
+  }
+
+  const cleaned = cleanupSemanticBlocks(blocks, oldText, newText);
 
   const rawDel: TextRange[] = [];
   const rawAdd: TextRange[] = [];
-
-  if (m === 0) {
-    for (let j = 0; j < n; j += 1) {
-      const t = newTokens[prefix + j];
-      rawAdd.push({ start: t.start, end: t.end });
+  for (const b of cleaned) {
+    if (b.kind !== "edit") continue;
+    let oS = b.oldStart;
+    let oE = b.oldEnd;
+    let nS = b.newStart;
+    let nE = b.newEnd;
+    // Trim identical boundary whitespace that may have been pulled into a merged edit.
+    while (oS < oE && nS < nE && oldText[oS] === newText[nS] && isWhitespaceChar(oldText[oS])) {
+      oS += 1;
+      nS += 1;
     }
-    return { delRanges: [], addRanges: mergeContiguousRanges(rawAdd) };
+    while (
+      oE > oS &&
+      nE > nS &&
+      oldText[oE - 1] === newText[nE - 1] &&
+      isWhitespaceChar(oldText[oE - 1])
+    ) {
+      oE -= 1;
+      nE -= 1;
+    }
+    if (oE > oS) rawDel.push({ start: oS, end: oE });
+    if (nE > nS) rawAdd.push({ start: nS, end: nE });
   }
 
-  if (n === 0) {
-    for (let i = 0; i < m; i += 1) {
-      const t = oldTokens[prefix + i];
-      rawDel.push({ start: t.start, end: t.end });
-    }
-    return { delRanges: mergeContiguousRanges(rawDel), addRanges: [] };
+  const delRanges = mergeContiguousRanges(rawDel);
+  const addRanges = mergeContiguousRanges(rawAdd);
+
+  if (delRanges.length === 0 && addRanges.length === 0) {
+    return { result: { delRanges: [], addRanges: [] }, similarity: 1 };
   }
 
-  const cols = n + 1;
-  const dp = new Uint16Array((m + 1) * cols);
+  // Keep empty-vs-non-empty calls returning the full non-empty span cleanly.
+  if (oldText.length === 0 || newText.length === 0) {
+    return { result: { delRanges, addRanges }, similarity: 0 };
+  }
 
-  for (let i = m - 1; i >= 0; i -= 1) {
-    const oldTok = oldTokens[prefix + i].text;
-    const row = i * cols;
-    const nextRow = (i + 1) * cols;
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (oldTok === newTokens[prefix + j].text) {
-        dp[row + j] = dp[nextRow + j + 1] + 1;
-      } else {
-        const down = dp[nextRow + j];
-        const right = dp[row + j + 1];
-        dp[row + j] = down >= right ? down : right;
+  // Evaluate similarity and fragmentation on the meaningful body (excluding shared indentation
+  // and shared comment markers such as `// `, `* `, `# `, `-- `).
+  const { oldStart: bodyOldStart, newStart: bodyNewStart } = sharedCommentBodyStarts(
+    oldText,
+    newText,
+  );
+  const oldBodyNonWs = countNonWs(oldText, bodyOldStart);
+  const newBodyNonWs = countNonWs(newText, bodyNewStart);
+  const maxBodyNonWs = Math.max(oldBodyNonWs, newBodyNonWs);
+  const minBodyNonWs = Math.min(oldBodyNonWs, newBodyNonWs);
+
+  if (oldBodyNonWs > 0 && newBodyNonWs > 0) {
+    const delBodyNonWs = countNonWsInRanges(oldText, delRanges, bodyOldStart);
+    const addBodyNonWs = countNonWsInRanges(newText, addRanges, bodyNewStart);
+    const unchangedBodyNonWs = Math.max(
+      0,
+      Math.min(oldBodyNonWs - delBodyNonWs, newBodyNonWs - addBodyNonWs),
+    );
+    const similarity = unchangedBodyNonWs / maxBodyNonWs;
+    const minRetention = unchangedBodyNonWs / minBodyNonWs;
+    const maxSideRanges = Math.max(delRanges.length, addRanges.length);
+
+    // Suppress noisy confetti when too many disconnected spans appear on one line.
+    if (maxSideRanges > MAX_WORD_DIFF_RANGES_PER_LINE) {
+      return empty;
+    }
+
+    // Require at least 3 unchanged meaningful characters on non-trivial lines.
+    if (maxBodyNonWs >= 6 && unchangedBodyNonWs < 3) {
+      return empty;
+    }
+
+    // Adaptive similarity gate: tighter as fragmentation increases so rewritten lines stay clean.
+    if (maxSideRanges === 1) {
+      const passesSingleEdit =
+        similarity >= MIN_WORD_DIFF_SIMILARITY ||
+        (minRetention >= 0.65 && unchangedBodyNonWs >= 4 && similarity >= 0.2);
+      if (!passesSingleEdit) return empty;
+    } else {
+      const requiredSimilarity =
+        maxSideRanges === 2 ? 0.5 : maxSideRanges === 3 ? 0.62 : 0.75;
+      if (similarity < requiredSimilarity) return empty;
+
+      const delCoverage = delBodyNonWs / oldBodyNonWs;
+      const addCoverage = addBodyNonWs / newBodyNonWs;
+      if (delCoverage > MAX_MULTI_EDIT_COVERAGE || addCoverage > MAX_MULTI_EDIT_COVERAGE) {
+        return empty;
       }
+    }
+
+    return { result: { delRanges, addRanges }, similarity };
+  }
+
+  return { result: { delRanges, addRanges }, similarity: 1 };
+}
+
+/**
+ * Compute bounded, restrained token-level intraline diff ranges for a paired `del` and `add` line.
+ * Falls back to empty ranges (clean whole-line tint) when lines exceed caps or are largely rewritten / fragmented.
+ */
+export function computeWordDiff(oldText: string, newText: string): WordDiffPairResult {
+  return computeWordDiffWithScore(oldText, newText).result;
+}
+
+/**
+ * Match a contiguous block of deleted and added lines in order, pairing only genuinely similar
+ * non-blank lines so inserted lines above an edited line do not break intraline pairing.
+ */
+export function computeBlockWordDiffs(
+  delTexts: readonly string[],
+  addTexts: readonly string[],
+): { del: (TextRange[] | null)[]; add: (TextRange[] | null)[] } {
+  const dLen = delTexts.length;
+  const aLen = addTexts.length;
+  const delOut: (TextRange[] | null)[] = new Array(dLen).fill(null);
+  const addOut: (TextRange[] | null)[] = new Array(aLen).fill(null);
+
+  if (dLen === 0 || aLen === 0) {
+    return { del: delOut, add: addOut };
+  }
+
+  const applyPair = (di: number, ai: number, diff: WordDiffPairResult) => {
+    if (diff.delRanges.length > 0) delOut[di] = diff.delRanges;
+    if (diff.addRanges.length > 0) addOut[ai] = diff.addRanges;
+  };
+
+  if (dLen === 1 && aLen === 1) {
+    if (delTexts[0].trim().length > 0 && addTexts[0].trim().length > 0) {
+      applyPair(0, 0, computeWordDiff(delTexts[0], addTexts[0]));
+    }
+    return { del: delOut, add: addOut };
+  }
+
+  if (dLen * aLen > MAX_OPTIMAL_PAIR_CELLS) {
+    const paired = Math.min(dLen, aLen);
+    for (let k = 0; k < paired; k += 1) {
+      if (delTexts[k].trim().length === 0 || addTexts[k].trim().length === 0) continue;
+      applyPair(k, k, computeWordDiff(delTexts[k], addTexts[k]));
+    }
+    return { del: delOut, add: addOut };
+  }
+
+  type Candidate = { score: number; result: WordDiffPairResult };
+  const candidates: (Candidate | null)[][] = Array.from({ length: dLen }, () =>
+    new Array(aLen).fill(null),
+  );
+
+  for (let i = 0; i < dLen; i += 1) {
+    if (delTexts[i].trim().length === 0) continue;
+    for (let j = 0; j < aLen; j += 1) {
+      if (addTexts[j].trim().length === 0) continue;
+      const { result, similarity } = computeWordDiffWithScore(delTexts[i], addTexts[j]);
+      if (result.delRanges.length > 0 || result.addRanges.length > 0) {
+        const diagBonus = i === j ? 0.001 : 0;
+        candidates[i][j] = { score: similarity + diagBonus, result };
+      }
+    }
+  }
+
+  // Order-preserving maximum-similarity matching (monotone DP).
+  const cols = aLen + 1;
+  const dp = new Float64Array((dLen + 1) * cols);
+  const take = new Uint8Array((dLen + 1) * cols); // 1 = match, 2 = skip del, 3 = skip add
+
+  for (let i = dLen - 1; i >= 0; i -= 1) {
+    for (let j = aLen - 1; j >= 0; j -= 1) {
+      const skipDel = dp[(i + 1) * cols + j];
+      const skipAdd = dp[i * cols + (j + 1)];
+      let best = skipDel >= skipAdd ? skipDel : skipAdd;
+      let choice = skipDel >= skipAdd ? 2 : 3;
+
+      const cand = candidates[i][j];
+      if (cand) {
+        const matched = dp[(i + 1) * cols + (j + 1)] + cand.score;
+        if (matched > best) {
+          best = matched;
+          choice = 1;
+        }
+      }
+      dp[i * cols + j] = best;
+      take[i * cols + j] = choice;
     }
   }
 
   let i = 0;
   let j = 0;
-  while (i < m && j < n) {
-    const oldTok = oldTokens[prefix + i];
-    const newTok = newTokens[prefix + j];
-    if (oldTok.text === newTok.text) {
+  while (i < dLen && j < aLen) {
+    const choice = take[i * cols + j];
+    if (choice === 1) {
+      const cand = candidates[i][j];
+      if (cand) applyPair(i, j, cand.result);
       i += 1;
       j += 1;
-    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-      rawDel.push({ start: oldTok.start, end: oldTok.end });
+    } else if (choice === 2) {
       i += 1;
     } else {
-      rawAdd.push({ start: newTok.start, end: newTok.end });
       j += 1;
     }
   }
 
-  while (i < m) {
-    const oldTok = oldTokens[prefix + i];
-    rawDel.push({ start: oldTok.start, end: oldTok.end });
-    i += 1;
-  }
-
-  while (j < n) {
-    const newTok = newTokens[prefix + j];
-    rawAdd.push({ start: newTok.start, end: newTok.end });
-    j += 1;
-  }
-
-  const mergedDel = mergeContiguousRanges(rawDel);
-  const mergedAdd = mergeContiguousRanges(rawAdd);
-
-  // Skip intraline highlights when both lines are non-empty and largely rewritten
-  // (< 30% unchanged characters) so full replacements stay a clean single row tint.
-  if (oldText.length > 0 && newText.length > 0) {
-    let delChanged = 0;
-    for (const r of mergedDel) delChanged += r.end - r.start;
-    const unchangedChars = Math.max(0, oldText.length - delChanged);
-    const maxLen = Math.max(oldText.length, newText.length);
-
-    let oldNonWs = 0;
-    let unchangedNonWs = 0;
-    let delIdx = 0;
-    for (let idx = 0; idx < oldText.length; idx += 1) {
-      const ch = oldText[idx];
-      const isWs = ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
-      if (!isWs) {
-        oldNonWs += 1;
-        while (delIdx < mergedDel.length && mergedDel[delIdx].end <= idx) {
-          delIdx += 1;
-        }
-        const inDel =
-          delIdx < mergedDel.length &&
-          idx >= mergedDel[delIdx].start &&
-          idx < mergedDel[delIdx].end;
-        if (!inDel) unchangedNonWs += 1;
-      }
-    }
-    let newNonWs = 0;
-    for (let idx = 0; idx < newText.length; idx += 1) {
-      const ch = newText[idx];
-      if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
-        newNonWs += 1;
-      }
-    }
-    const maxNonWs = Math.max(oldNonWs, newNonWs);
-
-    if (
-      unchangedChars / maxLen < MIN_WORD_DIFF_SIMILARITY ||
-      (maxNonWs > 0 && unchangedNonWs / maxNonWs < MIN_WORD_DIFF_SIMILARITY)
-    ) {
-      return { delRanges: [], addRanges: [] };
-    }
-  }
-
-  return {
-    delRanges: mergedDel,
-    addRanges: mergedAdd,
-  };
+  return { del: delOut, add: addOut };
 }
 
 export interface UnifiedWordDiffLine {
@@ -261,13 +603,15 @@ export function computeHunkWordDiffs(
       i += 1;
     }
 
-    const paired = Math.min(delIndices.length, addIndices.length);
-    for (let k = 0; k < paired; k += 1) {
-      const delIdx = delIndices[k];
-      const addIdx = addIndices[k];
-      const diff = computeWordDiff(lines[delIdx].text, lines[addIdx].text);
-      if (diff.delRanges.length > 0) result[delIdx] = diff.delRanges;
-      if (diff.addRanges.length > 0) result[addIdx] = diff.addRanges;
+    const matched = computeBlockWordDiffs(
+      delIndices.map((idx) => lines[idx].text),
+      addIndices.map((idx) => lines[idx].text),
+    );
+    for (let k = 0; k < delIndices.length; k += 1) {
+      if (matched.del[k]) result[delIndices[k]] = matched.del[k];
+    }
+    for (let k = 0; k < addIndices.length; k += 1) {
+      if (matched.add[k]) result[addIndices[k]] = matched.add[k];
     }
   }
 
@@ -290,7 +634,12 @@ export function computeSplitWordDiffs(
 
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    if (row.left.kind === "del" && row.right.kind === "add") {
+    if (
+      row.left.kind === "del" &&
+      row.right.kind === "add" &&
+      row.left.text.trim().length > 0 &&
+      row.right.text.trim().length > 0
+    ) {
       const diff = computeWordDiff(row.left.text, row.right.text);
       if (diff.delRanges.length > 0) left[i] = diff.delRanges;
       if (diff.addRanges.length > 0) right[i] = diff.addRanges;

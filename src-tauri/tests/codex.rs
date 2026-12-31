@@ -1381,3 +1381,66 @@ async fn delete_sessions_permanently_deletes_threads_and_handles_missing_and_att
         .unwrap_err();
     assert_eq!(err.to_string(), "当前 Codex CLI 版本不支持永久删除会话，请先更新 Codex CLI");
 }
+
+#[tokio::test]
+async fn fast_mode_exposes_service_tier_only_for_supported_models_and_sends_it_per_turn() {
+    let mut cli = mock();
+    cli.env.insert("MOCK_CODEX_FAST".into(), "1".into());
+
+    let listed = codex::models(&cli).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed[0].supports_fast);
+    assert!(!listed[1].supports_fast);
+
+    let (manager, mut rx) = client();
+    let mut start = args();
+    start.initial_config = vec![AcpConfigChoice {
+        config_id: "service_tier".into(),
+        value: "fast".into(),
+    }];
+    manager.start(start, &cli).await.unwrap();
+    let SessionEvent::AcpReady { config_options, .. } = event(&mut rx).await else {
+        panic!("expected AcpReady");
+    };
+    let tier = config_options
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "service_tier")
+        .expect("service_tier option exposed for fast-capable model");
+    assert_eq!(tier["currentValue"], "fast");
+
+    async fn wait_turn_end(rx: &mut UnboundedReceiver<SessionEvent>) {
+        loop {
+            match event(rx).await {
+                SessionEvent::AcpTurnEnd { .. } => return,
+                SessionEvent::AcpError { message, .. } => panic!("unexpected AcpError: {message}"),
+                _ => {}
+            }
+        }
+    }
+
+    manager.prompt("main", "check-tier-fast", &[]).await.unwrap();
+    wait_turn_end(&mut rx).await;
+
+    manager.set_config("main", "service_tier", "default").await.unwrap();
+    let SessionEvent::AcpConfig { config_options } = event(&mut rx).await else {
+        panic!("expected AcpConfig");
+    };
+    let tier = config_options.as_array().unwrap().iter().find(|o| o["id"] == "service_tier").unwrap();
+    assert_eq!(tier["currentValue"], "default");
+
+    manager.prompt("main", "check-tier-default", &[]).await.unwrap();
+    wait_turn_end(&mut rx).await;
+
+    // Switching to a model without fast support hides service_tier and omits serviceTier on turn/start.
+    manager.set_config("main", "model", "plain").await.unwrap();
+    let SessionEvent::AcpConfig { config_options } = event(&mut rx).await else {
+        panic!("expected AcpConfig");
+    };
+    assert!(!config_options.as_array().unwrap().iter().any(|o| o["id"] == "service_tier"));
+
+    manager.prompt("main", "check-tier-none", &[]).await.unwrap();
+    wait_turn_end(&mut rx).await;
+    manager.stop_all();
+}

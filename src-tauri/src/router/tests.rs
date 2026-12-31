@@ -534,6 +534,7 @@ async fn exercise_router_mcp(guarded: bool) {
         strict_mcp_config: false,
         session_name: None,
         pin_effort: false,
+        fast_mode: None,
     };
     let mut env = HashMap::from([
         ("PATH".into(), std::env::var("PATH").unwrap()),

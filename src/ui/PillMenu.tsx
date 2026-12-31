@@ -3,6 +3,7 @@ import { HoverHighlight } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 import { IconCheck, IconChevronDown } from "./Icons";
 import { useBoundedPopover } from "./use-bounded-popover";
+import { MenuPresence } from "./MenuPresence";
 
 export const PILL_TRIGGER_CLASS = "inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px]";
 
@@ -110,12 +111,13 @@ export function PillMenu({
       >
         {icon && <span className="inline-flex shrink-0 items-center">{icon}</span>}
         <span className="truncate">{label}</span>
-        <IconChevronDown size={13} className="shrink-0 opacity-70" />
+        <IconChevronDown size={13} className="menu-chevron shrink-0 opacity-70" />
       </button>
-      {open && (
+      <MenuPresence>{open && (
         <div
           ref={panelRef}
           role="menu"
+          data-placement={placement}
           className={`popover-panel absolute ${placementClass} ${
             align === "right" ? "right-0" : "left-0"
           } z-30 ${menuWidthClass} p-1`}
@@ -173,7 +175,7 @@ export function PillMenu({
             );
           })}
         </div>
-      )}
+      )}</MenuPresence>
     </div>
   );
 }

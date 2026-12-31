@@ -16,6 +16,7 @@ import {
   shouldConsumeDiscardEscape,
 } from "./GitDiffViewer";
 import { mergeRepoFiles } from "./ReviewPane";
+import { pendingComparisonTips } from "./use-branch-history";
 import { diffTargetKey } from "./use-file-diff";
 
 function makeChange(overrides: Partial<RepoFileChange>): RepoFileChange {
@@ -80,6 +81,28 @@ function makeRepo(overrides: Partial<RepoSummary> = {}): RepoSummary {
   };
 }
 
+describe("branch comparison while loading", () => {
+  const refs = { cwd: "/path/to/workspace", rel: ".", target: "refs/heads/main", base: "refs/heads/topic", revision: 3 };
+  const targetTip = { hash: "a".repeat(40), shortHash: "aaaaaaa", subject: "First", authorName: "Test", authoredAtMs: 1 };
+  const baseTip = { ...targetTip, hash: "b".repeat(40), shortHash: "bbbbbbb", subject: "Second" };
+  const previous = { ...refs, data: { targetTip, baseTip, files: [] } };
+
+  it("swaps just the tip cards and never presents the previous diff in reverse", () => {
+    expect(pendingComparisonTips(previous, { ...refs, target: refs.base, base: refs.target }))
+      .toEqual({ targetTip: baseTip, baseTip: targetTip });
+    expect(pendingComparisonTips(previous, { ...refs, base: "refs/heads/other" }))
+      .toEqual({ targetTip, baseTip: undefined });
+  });
+
+  it("does not recycle stale tips across revisions, workspaces or repositories", () => {
+    for (const change of [{ cwd: "/path/to/another" }, { rel: "repo-b" }, { revision: 4 }, { base: null }]) {
+      expect(pendingComparisonTips(previous, { ...refs, ...change })).toEqual({});
+    }
+    expect(pendingComparisonTips({ ...previous, rel: "repo-a" }, { ...refs, rel: "repo-b" })).toEqual({});
+    expect(pendingComparisonTips(undefined, refs)).toEqual({});
+  });
+});
+
 describe("branch review commit rows", () => {
   function renderRow(overrides: Partial<GitCommitItem>, expanded = false) {
     const hash = overrides.hash ?? "a".repeat(40);
@@ -92,6 +115,11 @@ describe("branch review commit rows", () => {
       commit, target: "refs/heads/main", expanded, select: () => {},
     }));
   }
+
+  it("mounts commit details only for the expanded row", () => {
+    expect(renderRow({})).not.toContain("branch-commit-detail");
+    expect(renderRow({}, true)).toContain("branch-commit-detail");
+  });
 
   it("keeps the same author color across commits and distinguishes authors with matching initials", () => {
     const hue = (html: string) => html.match(/--author-hue:(\d+)/)?.[1];

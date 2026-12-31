@@ -77,6 +77,10 @@ it("offers exactly four modes and never silently carries full access to another 
   expect(codexMode.currentValue).toBe("review");
   expect(codexOptions([]).map(o => o.id)).toEqual(["mode", "collaboration"]);
   expect(codexOptions([])[1].currentValue).toBe("default");
+  expect(codexOptions([{ id: "gpt-fast", name: "GPT Fast", thoughtLevels: ["low", "high"], supportsFast: true }]).map(o => o.id))
+    .toEqual(["mode", "model", "thought_level", "collaboration", "service_tier"]);
+  expect(codexOptions([{ id: "gpt-std", name: "GPT Std", thoughtLevels: ["low", "high"], supportsFast: false }]).map(o => o.id))
+    .toEqual(["mode", "model", "thought_level", "collaboration"]);
   useApp.setState({ activeTabId: null });
   useApp.getState().setHarness("codex");
   await useApp.getState().setAcpConfig("mode", "full");

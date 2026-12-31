@@ -38,12 +38,25 @@ export const codexCollaboration: AcpConfigOption = {
 
 export function codexOptions(models: HarnessModelCapability[]): AcpConfigOption[] {
   if (!models.length) return [codexMode, codexCollaboration];
-  return [
+  const options: AcpConfigOption[] = [
     codexMode,
     { id: "model", name: msg("模型"), currentValue: models[0].id, options: models.map(m => ({ value: m.id, name: m.name })) },
     { id: "thought_level", name: msg("推理强度"), currentValue: models[0].defaultEffort ?? "", options: models[0].thoughtLevels.map(value => ({ value, name: value })) },
     codexCollaboration,
   ];
+  if (models[0].supportsFast) {
+    options.push({
+      id: "service_tier",
+      name: msg("快速模式"),
+      category: "service_tier",
+      currentValue: "default",
+      options: [
+        { value: "default", name: msg("标准") },
+        { value: "fast", name: msg("快速") },
+      ],
+    });
+  }
+  return options;
 }
 
 const key = "helm.codex.thread-ids";

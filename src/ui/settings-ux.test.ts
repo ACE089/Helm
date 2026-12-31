@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderState } from "../bridge/types";
-import { DEFAULT_SETTINGS, type SettingsSection } from "../settings";
+import { DEFAULT_SETTINGS, loadSettings, saveSettings, type SettingsSection } from "../settings";
 
 const stateRef: {
   settings: typeof DEFAULT_SETTINGS;
@@ -185,6 +185,33 @@ describe("Settings UX & accessibility regressions", () => {
 
     expect(searchSettingsSectionIds("侧边栏布局")).toContain("appearance");
     expect(searchSettingsSectionIds("项目卡片")).toContain("appearance");
+  });
+
+  it("renders Diff word highlight toggle in General, persists preference, and routes search keywords", () => {
+    const on = renderSection("general");
+    expect(on).toContain('role="switch" aria-label="Diff 词级高亮" aria-checked="true"');
+
+    const off = renderSection("general", { diffWordHighlight: false });
+    expect(off).toContain('role="switch" aria-label="Diff 词级高亮" aria-checked="false"');
+
+    for (const query of ["Diff 词级高亮", "词级", "逐字", "高光", "inline", "word"]) {
+      expect(searchSettingsSectionIds(query), query).toContain("general");
+    }
+
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => store.set(key, value),
+      removeItem: (key: string) => store.delete(key),
+    });
+    try {
+      expect(DEFAULT_SETTINGS.diffWordHighlight).toBe(true);
+      expect(loadSettings().diffWordHighlight).toBe(true);
+      saveSettings({ ...DEFAULT_SETTINGS, diffWordHighlight: false });
+      expect(loadSettings().diffWordHighlight).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders both sleep-prevention switches in General and routes search keywords to General", () => {

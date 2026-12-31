@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bridge } from "../bridge";
-import type { GitBranchComparison, GitCommitDetail, GitCommitLogPage } from "../bridge/types";
+import type { GitBranchComparison, GitBranchTip, GitCommitDetail, GitCommitLogPage } from "../bridge/types";
 import { formatGitError } from "../git/branch-actions";
 import { appendHistoryPage } from "../git/branch-review";
 import { filterCommits } from "../git/commit-history";
@@ -154,10 +154,33 @@ export function useBranchHistory(
 }
 
 export interface BranchComparisonState {
+  targetTip?: GitBranchTip;
+  baseTip?: GitBranchTip;
   data?: GitBranchComparison;
   error?: string;
   loading: boolean;
   reload: () => void;
+}
+
+interface ComparisonRefs {
+  cwd: string;
+  rel: string;
+  revision: number;
+  target: string;
+  base: string | null;
+}
+
+// Reuse only the labels of unchanged refs while fetching a new comparison.
+// In particular, swapping the two refs still requires a fresh directional diff.
+export function pendingComparisonTips(
+  previous: (ComparisonRefs & { data?: Pick<GitBranchComparison, "targetTip" | "baseTip"> }) | undefined,
+  next: ComparisonRefs,
+) {
+  if (!previous?.data || !next.base || previous.cwd !== next.cwd ||
+    previous.rel !== next.rel || previous.revision !== next.revision) return {};
+  const tipFor = (ref: string) => ref === previous.target ? previous.data?.targetTip
+    : ref === previous.base ? previous.data?.baseTip : undefined;
+  return { targetTip: tipFor(next.target), baseTip: tipFor(next.base) };
 }
 
 export function useBranchComparison(
@@ -168,12 +191,7 @@ export function useBranchComparison(
   revision: number,
   active: boolean,
 ): BranchComparisonState {
-  const [result, setResult] = useState<{
-    cwd: string;
-    rel: string;
-    target: string;
-    base: string;
-    revision: number;
+  const [result, setResult] = useState<ComparisonRefs & {
     attempt: number;
     data?: GitBranchComparison;
     error?: string;
@@ -197,10 +215,14 @@ export function useBranchComparison(
     );
     return () => { cancelled = true; };
   }, [cwd, rel, target, base, revision, retry, active, cached]);
+  const loading = Boolean(active && base && !current);
+  const tips = loading ? pendingComparisonTips(result, { cwd, rel, revision, target, base }) : current?.data;
   return {
+    targetTip: tips?.targetTip,
+    baseTip: tips?.baseTip,
     data: current?.data,
     error: current?.error,
-    loading: Boolean(active && base && !current),
+    loading,
     reload: () => { setResult(undefined); setRetry(n => n + 1); },
   };
 }

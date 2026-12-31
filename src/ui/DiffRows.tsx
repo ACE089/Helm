@@ -544,6 +544,7 @@ function DiffRunTextarea({
   return (
     <textarea
       ref={textareaRef}
+      data-diff-run-start={run.startLine}
       value={run.text}
       onChange={(e) => {
         const ta = e.currentTarget;

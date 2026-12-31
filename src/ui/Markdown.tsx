@@ -37,7 +37,8 @@ import { FileTypeBadge } from "./FileTypeBadge";
 import { IconCheck, IconChevronRight, IconCopy } from "./Icons";
 import { MediaLightbox, isRasterImagePath, type MediaPreviewItem } from "./MediaPreview";
 import { isMermaidBlock } from "./mermaid";
-import { MermaidBlock } from "./MermaidBlock";
+import { MermaidBlock, SvgDiagramBlock, TextDiagramBlock } from "./MermaidBlock";
+import { isSvgDiagramBlock, isTextBoxDiagram } from "./text-diagram";
 import { parseMarkdownDetails, type MarkdownSegment } from "./details-markdown";
 import {
   hastTableToMarkdown,
@@ -650,12 +651,28 @@ export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
 
   const source = <pre className="!my-0 overflow-x-auto p-3 font-mono text-code leading-[1.6]" {...props} />;
   const code = isValidElement<{ className?: string }>(props.children) ? props.children : null;
-  if (previewDiagrams && code && isMermaidBlock(text, code.props.className)) {
-    return (
-      <InsidePreContext.Provider value={true}>
-        <MermaidBlock key={text} text={text} source={source} copied={copied} onCopy={() => void handleCopy()} />
-      </InsidePreContext.Provider>
-    );
+  if (previewDiagrams && code) {
+    if (isMermaidBlock(text, code.props.className)) {
+      return (
+        <InsidePreContext.Provider value={true}>
+          <MermaidBlock key={text} text={text} source={source} copied={copied} onCopy={() => void handleCopy()} />
+        </InsidePreContext.Provider>
+      );
+    }
+    if (isSvgDiagramBlock(text, code.props.className)) {
+      return (
+        <InsidePreContext.Provider value={true}>
+          <SvgDiagramBlock key={text} text={text} source={source} copied={copied} onCopy={() => void handleCopy()} />
+        </InsidePreContext.Provider>
+      );
+    }
+    if (isTextBoxDiagram(text, code.props.className)) {
+      return (
+        <InsidePreContext.Provider value={true}>
+          <TextDiagramBlock key={text} text={text} source={source} copied={copied} onCopy={() => void handleCopy()} />
+        </InsidePreContext.Provider>
+      );
+    }
   }
   return (
     <InsidePreContext.Provider value={true}>

@@ -16,9 +16,9 @@ use crate::external_subagent::{Bridge, Harness, History};
 use crate::router::{self, RouterSession, TurnMode};
 use crate::protocol::{
     allow_response, classify, deny_response, error_response, initialize_request, interrupt,
-    set_model, set_permission_mode, spawn_args, success_response, user_message, ImageInput,
-    CommandInfo, PermissionRequest, Routed, SessionEvent, SpawnOptions, UiMode, INIT_REQUEST_ID,
-    TOOLS_NEEDING_HUMAN,
+    set_fast_mode, set_model, set_permission_mode, spawn_args, success_response, user_message,
+    ImageInput, CommandInfo, PermissionRequest, Routed, SessionEvent, SpawnOptions, UiMode,
+    INIT_REQUEST_ID, TOOLS_NEEDING_HUMAN,
 };
 
 const STDOUT_BUFFER_BYTES: usize = 1024 * 1024;
@@ -110,6 +110,8 @@ pub struct StartArgs {
     pub session_name: Option<String>,
     /// Keep `effort` even when settings.json sets `CLAUDE_CODE_EFFORT_LEVEL`.
     pub pin_effort: bool,
+    /// Per-process fast mode override passed via `--settings`.
+    pub fast_mode: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -235,6 +237,7 @@ impl SessionManager {
             strict_mcp_config: args.strict_mcp_config,
             session_name: args.session_name.as_deref(),
             pinned_effort: if args.pin_effort && router.is_none() { args.effort.as_deref() } else { None },
+            fast_mode: if router.is_none() { args.fast_mode } else { None },
         });
         if let Some(router) = &router {
             // User settings supply the existing provider configuration. All project settings,
@@ -394,6 +397,28 @@ impl SessionManager {
         let shared = self.live(tab_id)?;
         let id = shared.next_request_id();
         write_line(&shared, &set_model(&id, model)).await
+    }
+
+    pub async fn set_fast_mode(&self, tab_id: &str, enabled: bool) -> Result<bool, SessionError> {
+        let shared = self.live(tab_id)?;
+        if shared.router.is_some() {
+            return Err(SessionError::Refused("Router 不支持快速模式".into()));
+        }
+        let id = shared.next_request_id();
+        let request = set_fast_mode(&id, enabled);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        shared.task_replies.lock().unwrap().insert(id.clone(), tx);
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            write_line(&shared, &request).await?;
+            let reply = rx.await.map_err(|_| SessionError::NotRunning)?;
+            Ok(reply["subtype"] == "success")
+        })
+        .await;
+        shared.task_replies.lock().unwrap().remove(&id);
+        match result {
+            Ok(inner) => inner,
+            Err(_) => Ok(false),
+        }
     }
 
     pub async fn shell_task(&self, tab_id: &str, task_id: &str, stop: bool) -> Result<Value, SessionError> {
@@ -875,7 +900,7 @@ wait
                 mode: UiMode::Default, resume_session_id: None, fork_session: false,
                 no_session_persistence: true, disable_tools: false, allow_questions: false,
                 forward_subagent_text: false, prompt_suggestions: false, disable_slash_commands: false,
-                strict_mcp_config: false, session_name: None, pin_effort: false,
+                strict_mcp_config: false, session_name: None, pin_effort: false, fast_mode: None,
             }, CliEnvironment::Local(&env), &script, None).await.unwrap();
             let pid = manager.tabs.lock().unwrap()["tree"].pid.unwrap();
             // Also clean up if an assertion fails, including against the old implementation.

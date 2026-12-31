@@ -4,16 +4,21 @@ import {
   clearEditorContentsNative,
   clearPasteTextCacheForTest,
   clearRangeNative,
+  deleteCodeRefChipNative,
   deletePasteChipNative,
   deleteQuoteChipNative,
+  deleteRangeInPlace,
   extractSelectedSegments,
+  findAdjacentChipElementForDeletion,
   findAdjacentQuoteForDeletion,
   findAdjacentRemovableChipForDeletion,
+  insertCodeRefChipAtRange,
   insertMentionAtRange,
   insertPasteChipAtRange,
   insertPlainTextAtRange,
   insertSegmentsAtRange,
   isCaretOnVisualEdgeLine,
+  isCodeRefChipNode,
   isHistoryInputType,
   isPasteChipNode,
   isQuoteChipNode,
@@ -26,9 +31,12 @@ import {
   readComposerCaretPosition,
   reconcilePastedSegments,
   registerPasteText,
+  removeChipElementInPlace,
+  removeTrailingSpaceAfterChip,
   resolvePasteText,
   shouldHandlePlusMenuKey,
   stripOrphanMentions,
+  syncSelectedChipHighlights,
   type RectLike,
 } from "./composer-editor";
 import type { AttachmentItem, DraftSegment } from "../chat/composer-model";
@@ -97,6 +105,7 @@ class FakeElement implements FakeNode {
   parentNode: FakeElement | null = null;
   childNodes: FakeNode[] = [];
   dataset: Record<string, string> = {};
+  attributes = new Map<string, string>();
   classList: { contains: (cls: string) => boolean };
   private classes = new Set<string>();
   rect: RectLike | null = null;
@@ -113,12 +122,47 @@ class FakeElement implements FakeNode {
     };
   }
 
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+    if (name === "data-selected") this.dataset.selected = value;
+    if (name === "data-armed-delete") this.dataset.armedDelete = value;
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "data-selected") delete this.dataset.selected;
+    if (name === "data-armed-delete") delete this.dataset.armedDelete;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+
   append(...nodes: FakeNode[]): this {
     for (const node of nodes) {
       node.parentNode = this;
       this.childNodes.push(node);
     }
     return this;
+  }
+
+  appendChild(node: FakeNode): FakeNode {
+    node.parentNode = this;
+    this.childNodes.push(node);
+    return node;
+  }
+
+  removeChild(node: FakeNode): FakeNode {
+    const idx = this.childNodes.indexOf(node);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      node.parentNode = null;
+    }
+    return node;
   }
 
   focus(): void {
@@ -165,13 +209,15 @@ class FakeElement implements FakeNode {
     const wantMention = selector.includes(".mention-chip");
     const wantQuote = selector.includes(".quote-chip");
     const wantPaste = selector.includes(".paste-chip");
+    const wantCodeRef = selector.includes(".code-ref-chip");
     const walk = (el: FakeElement) => {
       for (const child of el.childNodes) {
         if (child instanceof FakeElement) {
           if (
             (wantMention && child.classList.contains("mention-chip")) ||
             (wantQuote && child.classList.contains("quote-chip")) ||
-            (wantPaste && child.classList.contains("paste-chip"))
+            (wantPaste && child.classList.contains("paste-chip")) ||
+            (wantCodeRef && child.classList.contains("code-ref-chip"))
           ) {
             out.push(child);
           }
@@ -226,11 +272,50 @@ class FakeRange {
     }
   }
 
+  setStartAfter(node: FakeNode): void {
+    if (node.parentNode) {
+      this.startContainer = node.parentNode;
+      this.startOffset = node.parentNode.childNodes.indexOf(node) + 1;
+    }
+  }
+
   setEndAfter(node: FakeNode): void {
     if (node.parentNode) {
       this.endContainer = node.parentNode;
       this.endOffset = node.parentNode.childNodes.indexOf(node) + 1;
     }
+  }
+
+  get collapsed(): boolean {
+    return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
+  }
+
+  intersectsNode(node: FakeNode): boolean {
+    if (this.collapsed) return false;
+    if (this.startContainer === this.endContainer && this.startContainer instanceof FakeElement) {
+      const idx = this.startContainer.childNodes.indexOf(node);
+      if (idx >= 0) return idx >= this.startOffset && idx < this.endOffset;
+    }
+    if (this.startContainer === node || this.endContainer === node) return true;
+    const parent = node.parentNode;
+    if (!parent) return false;
+    const nodeIdx = parent.childNodes.indexOf(node);
+    const startIdx =
+      this.startContainer === parent
+        ? this.startOffset
+        : this.startContainer.parentNode === parent
+          ? parent.childNodes.indexOf(this.startContainer)
+          : -1;
+    const endIdx =
+      this.endContainer === parent
+        ? this.endOffset
+        : this.endContainer.parentNode === parent
+          ? parent.childNodes.indexOf(this.endContainer) + 1
+          : -1;
+    if (startIdx >= 0 && endIdx >= 0) {
+      return nodeIdx >= startIdx && nodeIdx < endIdx;
+    }
+    return false;
   }
 
   selectNodeContents(node: FakeElement): void {
@@ -266,7 +351,47 @@ class FakeRange {
       this.startContainer.textContent =
         text.slice(0, this.startOffset) + text.slice(this.endOffset);
       this.endOffset = this.startOffset;
+      return;
     }
+    if (this.startContainer instanceof FakeElement && this.startContainer === this.endContainer) {
+      const count = Math.max(0, this.endOffset - this.startOffset);
+      const removed = this.startContainer.childNodes.splice(this.startOffset, count);
+      for (const n of removed) n.parentNode = null;
+      this.endOffset = this.startOffset;
+      return;
+    }
+    // Cross-node deletion sharing the same parent element (e.g. text -> chip -> text).
+    const parent =
+      this.startContainer instanceof FakeElement
+        ? this.startContainer
+        : this.startContainer.parentNode;
+    if (!parent) return;
+    let startIdx: number;
+    if (this.startContainer === parent) {
+      startIdx = this.startOffset;
+    } else if (this.startContainer instanceof FakeText && this.startContainer.parentNode === parent) {
+      this.startContainer.textContent = this.startContainer.textContent.slice(0, this.startOffset);
+      startIdx = parent.childNodes.indexOf(this.startContainer) + 1;
+    } else {
+      return;
+    }
+    let endIdx: number;
+    if (this.endContainer === parent) {
+      endIdx = this.endOffset;
+    } else if (this.endContainer instanceof FakeText && this.endContainer.parentNode === parent) {
+      this.endContainer.textContent = this.endContainer.textContent.slice(this.endOffset);
+      endIdx = parent.childNodes.indexOf(this.endContainer);
+    } else {
+      return;
+    }
+    if (endIdx > startIdx) {
+      const removed = parent.childNodes.splice(startIdx, endIdx - startIdx);
+      for (const n of removed) n.parentNode = null;
+    }
+    this.startContainer = parent;
+    this.startOffset = startIdx;
+    this.endContainer = parent;
+    this.endOffset = startIdx;
   }
 
   insertNode(node: FakeNode): void {
@@ -336,6 +461,7 @@ function makeSelectionEnv(range: FakeRange | null) {
   };
   const doc = {
     createRange: () => new FakeRange(new FakeElement("div"), 0),
+    createElement: (tag: string) => new FakeElement(tag),
     createTextNode: (text: string) => new FakeText(text),
     createDocumentFragment: () => {
       const frag = new FakeElement("#fragment");
@@ -503,7 +629,7 @@ describe("composer-editor utilities", () => {
     expect(editor.textContent).toBe("hello world");
   });
 
-  it("uses native execCommand(insertHTML) for mention insertion and ensures trailing space", () => {
+  it("inserts mention chip directly via DOM Range without execCommand(insertHTML) and places caret after trailing space", () => {
     const editor = new FakeElement("div");
     const textNode = new FakeText("see @app");
     editor.append(textNode);
@@ -511,34 +637,11 @@ describe("composer-editor utilities", () => {
       classes: ["mention-chip"],
       dataset: { attachmentId: "a1", label: "app.ts", kind: "code" },
     });
-    chip.outerHTML = '<span class="mention-chip" data-attachment-id="a1">app.ts</span>';
 
     const range = new FakeRange(textNode, 4, textNode, 8);
-    const { doc, win } = makeSelectionEnv(range);
-    const commands: Array<[string, string | undefined]> = [];
-
-    doc.execCommand = vi.fn((command: string, _showUi?: boolean, value?: string) => {
-      commands.push([command, value]);
-      if (command === "insertHTML") {
-        // Simulate an engine that inserts the chip but drops trailing ASCII space.
-        editor.childNodes = [];
-        const before = new FakeText("see ");
-        editor.append(before, chip);
-        const sel = win.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(new FakeRange(editor, 2));
-        return true;
-      }
-      if (command === "insertText" && value === " ") {
-        const sp = new FakeText(" ");
-        editor.append(sp);
-        const sel = win.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(new FakeRange(sp, 1));
-        return true;
-      }
-      return false;
-    });
+    const { doc, win, sel } = makeSelectionEnv(range);
+    const execSpy = vi.fn(() => true);
+    doc.execCommand = execSpy;
 
     const res = insertMentionAtRange(
       editor as unknown as HTMLElement,
@@ -548,16 +651,17 @@ describe("composer-editor utilities", () => {
       win as unknown as Window,
     );
 
-    expect(res.usedNative).toBe(true);
-    expect(commands).toEqual([
-      ["insertHTML", `${chip.outerHTML} `],
-      ["insertText", " "],
-    ]);
+    expect(res.usedNative).toBe(false);
+    expect(execSpy).not.toHaveBeenCalled();
     expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
       { type: "text", text: "see " },
       { type: "mention", attachmentId: "a1", label: "app.ts", kind: "code" },
       { type: "text", text: " " },
     ]);
+    // Caret sits cleanly after the auto-inserted trailing space.
+    const caret = sel.getRangeAt();
+    expect(caret.startContainer.textContent).toBe(" ");
+    expect(caret.startOffset).toBe(1);
   });
 
   it("clears editor contents natively when supported and falls back to innerHTML", () => {
@@ -964,57 +1068,58 @@ describe("isCaretOnVisualEdgeLine", () => {
     ]);
   });
 
-  it("inserts mixed-tag segments in a single native insertHTML step with undo coalescing breaks", () => {
+  it("inserts mixed-tag segments directly via DOM Range without calling execCommand(insertHTML)", () => {
     const editor = new FakeElement("div");
     const existing = new FakeText("prefix ");
     editor.append(existing);
     const range = new FakeRange(existing, 7);
-    const { doc, win } = makeSelectionEnv(range);
+    const { doc, win, sel } = makeSelectionEnv(range);
 
     const mentionChip = new FakeElement("span", {
       classes: ["mention-chip"],
       dataset: { attachmentId: "a1", label: "App.tsx", kind: "code" },
     });
-    mentionChip.outerHTML = '<span class="mention-chip" data-attachment-id="a1">App.tsx</span>';
-
     const quoteChip = new FakeElement("span", {
       classes: ["quote-chip"],
       dataset: { quoteId: "q1", quoteText: "line" },
     });
-    quoteChip.outerHTML = '<span class="quote-chip" data-quote-id="q1" data-quote-text="line">line</span>';
-
-    doc.execCommand = vi.fn((command: string) => {
-      if (command === "insertHTML") {
-        editor.append(mentionChip, new FakeText(" "), quoteChip);
-        const sel = win.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(new FakeRange(editor, editor.childNodes.length));
-        return true;
-      }
-      return false;
+    const codeRefChip = new FakeElement("span", {
+      classes: ["code-ref-chip"],
+      dataset: { codeRefId: "cr1", codeRefPath: "/path/to/App.tsx", codeRefStart: "10", codeRefEnd: "20" },
     });
+
+    const execSpy = vi.fn(() => true);
+    doc.execCommand = execSpy;
 
     const segments: DraftSegment[] = [
       { type: "mention", attachmentId: "a1", label: "App.tsx", kind: "code" },
       { type: "text", text: " " },
       { type: "quote", id: "q1", text: "line" },
+      { type: "text", text: " " },
+      { type: "codeRef", id: "cr1", path: "/path/to/App.tsx", startLine: 10, endLine: 20 },
     ];
     const res = insertSegmentsAtRange(
       editor as unknown as HTMLElement,
       range as unknown as Range,
       segments,
-      (seg) => (seg.type === "quote" ? quoteChip : mentionChip) as unknown as HTMLSpanElement,
+      (seg) =>
+        (seg.type === "quote"
+          ? quoteChip
+          : seg.type === "codeRef"
+            ? codeRefChip
+            : mentionChip) as unknown as HTMLSpanElement,
       doc as unknown as Document,
       win as unknown as Window,
     );
 
-    expect(res.usedNative).toBe(true);
-    expect(doc.execCommand).toHaveBeenCalledTimes(1);
-    expect(doc.execCommand).toHaveBeenCalledWith(
-      "insertHTML",
-      false,
-      `${mentionChip.outerHTML} ${quoteChip.outerHTML}`,
-    );
+    expect(res.usedNative).toBe(false);
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "prefix " },
+      ...segments,
+    ]);
+    expect(sel.getRangeAt().startContainer).toBe(editor);
+    expect(sel.getRangeAt().startOffset).toBe(editor.childNodes.length);
   });
 
   it("checks chip count increment when inserting a repeated mention for the same attachment", () => {
@@ -1050,7 +1155,7 @@ describe("isCaretOnVisualEdgeLine", () => {
     expect(editor.querySelectorAll(".mention-chip")).toHaveLength(2);
   });
 
-  it("deletes a quote chip natively via execCommand(delete) while tidying boundary space and keeping caret in place", () => {
+  it("deletes a quote chip directly in place while tidying boundary space and keeping caret in place", () => {
     const editor = new FakeElement("div");
     const quote = new FakeElement("span", {
       classes: ["quote-chip"],
@@ -1060,18 +1165,8 @@ describe("isCaretOnVisualEdgeLine", () => {
     editor.append(quote, after);
 
     const { doc, win, sel } = makeSelectionEnv(new FakeRange(after, 1));
-    doc.execCommand = vi.fn((cmd: string) => {
-      if (cmd !== "delete") return false;
-      const cur = sel.getRangeAt();
-      expect(cur.startContainer).toBe(editor);
-      expect(cur.startOffset).toBe(0);
-      expect(cur.endContainer).toBe(after);
-      expect(cur.endOffset).toBe(1);
-      // Perform deletion of quote + leading space
-      editor.childNodes.splice(0, 1);
-      after.textContent = after.textContent.slice(1);
-      return true;
-    });
+    const execSpy = vi.fn(() => true);
+    doc.execCommand = execSpy;
 
     const deleted = deleteQuoteChipNative(
       editor as unknown as HTMLElement,
@@ -1080,9 +1175,12 @@ describe("isCaretOnVisualEdgeLine", () => {
       win as unknown as Window,
     );
     expect(deleted).toBe(true);
+    expect(execSpy).not.toHaveBeenCalled();
     expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
       { type: "text", text: "后续内容" },
     ]);
+    expect(sel.getRangeAt().startContainer).toBe(after);
+    expect(sel.getRangeAt().startOffset).toBe(0);
   });
 
   it("clears a trigger range via native execCommand(delete) and falls back cleanly", () => {
@@ -1306,8 +1404,8 @@ describe("isCaretOnVisualEdgeLine", () => {
     expect(composerSrc).toContain("if (!canLaunch && hasAnyContent) {\n        if (lockReason) showToast(lockReason, \"warn\");");
     expect(composerSrc).toContain("disabled={submitMode === \"disabled\" && !softDisabled}");
     expect(composerSrc).toContain("aria-disabled={softDisabled ? true : undefined}");
-    expect(composerSrc).toContain("clearRangeNative(editor, expandedRange ?? range);");
-    expect(composerSrc).toContain("setPlusOpen(false);\n  }, [tab.id]);");
+    expect(composerSrc).toContain("deleteRangeInPlace(editor, expandedRange ?? range);");
+    expect(composerSrc).toContain("setPlusOpen(false);\n  }, [tab.id, setArmedChip]);");
     expect(composerSrc).toContain("if (!visible) setPlusOpen(false);");
     expect(composerSrc).toContain("isPlusSearchImeEvent");
     expect(composerSrc).toContain('document.addEventListener("focusin", onFocusIn, true);');
@@ -1317,7 +1415,7 @@ describe("isCaretOnVisualEdgeLine", () => {
     expect(composerSrc).toContain('[role="menu"], [role="listbox"], [data-sidebar-menu]');
   });
 
-  it("inserts, parses, deletes, and reconciles paste chips via in-memory cache with native 1-step undo", () => {
+  it("inserts, parses, deletes, and reconciles paste and codeRef chips directly in place", () => {
     clearPasteTextCacheForTest();
     const longLog = Array.from({ length: 200 }, (_, i) => `log line ${i + 1}: event payload`).join("\n");
     registerPasteText("p-1", longLog);
@@ -1331,36 +1429,12 @@ describe("isCaretOnVisualEdgeLine", () => {
       classes: ["paste-chip"],
       dataset: { pasteId: "p-1", pasteLines: "200", pasteChars: String(longLog.length) },
     });
-    chip.outerHTML = '<span class="paste-chip" data-paste-id="p-1">已粘贴 · 200 行</span>';
     expect(isPasteChipNode(chip as unknown as Node)).toBe(true);
 
     const range = new FakeRange(prefix, 6);
     const { doc, win } = makeSelectionEnv(range);
-    const commands: string[] = [];
-    let trailingSpace: FakeText | null = null;
-    doc.execCommand = vi.fn((command: string, _showUi?: boolean, _value?: string) => {
-      commands.push(command);
-      if (command === "insertHTML") {
-        trailingSpace = new FakeText(" ");
-        editor.append(chip, trailingSpace);
-        const sel = win.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(new FakeRange(trailingSpace, 1));
-        return true;
-      }
-      if (command === "delete") {
-        const sel = win.getSelection();
-        const cur = sel.getRangeAt();
-        expect(cur.startContainer).toBe(editor);
-        expect(cur.startOffset).toBe(1);
-        expect(cur.endContainer).toBe(trailingSpace);
-        expect(cur.endOffset).toBe(1);
-        editor.childNodes.splice(1, 1);
-        if (trailingSpace) trailingSpace.textContent = trailingSpace.textContent.slice(1);
-        return true;
-      }
-      return false;
-    });
+    const execSpy = vi.fn(() => true);
+    doc.execCommand = execSpy;
 
     const inserted = insertPasteChipAtRange(
       editor as unknown as HTMLElement,
@@ -1369,8 +1443,8 @@ describe("isCaretOnVisualEdgeLine", () => {
       doc as unknown as Document,
       win as unknown as Window,
     );
-    expect(inserted.usedNative).toBe(true);
-    expect(commands).toEqual(["insertHTML"]);
+    expect(inserted.usedNative).toBe(false);
+    expect(execSpy).not.toHaveBeenCalled();
 
     // Parse resolves the full 200-line payload from cache without storing it in DOM attributes.
     expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
@@ -1390,7 +1464,7 @@ describe("isCaretOnVisualEdgeLine", () => {
       ),
     ).toEqual({ kind: "paste", id: "p-1" });
 
-    // Native delete removes the paste chip cleanly (1-step Cmd+Z undoable).
+    // Direct in-place delete removes the paste chip cleanly and keeps caret after "check ".
     const deleted = deletePasteChipNative(
       editor as unknown as HTMLElement,
       "p-1",
@@ -1402,15 +1476,59 @@ describe("isCaretOnVisualEdgeLine", () => {
       { type: "text", text: "check " },
     ]);
 
-    // Clipboard round-trip deduplicates paste IDs and registers reconciled text.
+    // CodeRef chip direct insert + parse + delete
+    const codeChip = new FakeElement("span", {
+      classes: ["code-ref-chip"],
+      dataset: {
+        codeRefId: "cr-1",
+        codeRefPath: "/path/to/workspace/src/App.tsx",
+        codeRefStart: "12",
+        codeRefEnd: "24",
+      },
+    });
+    expect(isCodeRefChipNode(codeChip as unknown as Node)).toBe(true);
+    const endRange = new FakeRange(editor, editor.childNodes.length);
+    insertCodeRefChipAtRange(
+      editor as unknown as HTMLElement,
+      endRange as unknown as Range,
+      codeChip as unknown as HTMLSpanElement,
+      doc as unknown as Document,
+      win as unknown as Window,
+    );
+    expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "check " },
+      {
+        type: "codeRef",
+        id: "cr-1",
+        path: "/path/to/workspace/src/App.tsx",
+        startLine: 12,
+        endLine: 24,
+      },
+      { type: "text", text: " " },
+    ]);
+    expect(
+      deleteCodeRefChipNative(
+        editor as unknown as HTMLElement,
+        "cr-1",
+        doc as unknown as Document,
+        win as unknown as Window,
+      ),
+    ).toBe(true);
+    expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "check " },
+    ]);
+
+    // Clipboard round-trip deduplicates paste and codeRef IDs and registers reconciled text.
     const rawClip = JSON.stringify([
       { type: "paste", id: "p-1", text: "a\r\nb" },
-      { type: "text", text: " tail" },
+      { type: "text", text: " " },
+      { type: "codeRef", id: "cr-1", path: "/path/to/a.ts", startLine: 5, endLine: 9 },
     ]);
     const parsedClip = parseClipboardDraftSegments(rawClip);
     expect(parsedClip).toEqual([
       { type: "paste", id: "p-1", text: "a\r\nb" },
-      { type: "text", text: " tail" },
+      { type: "text", text: " " },
+      { type: "codeRef", id: "cr-1", path: "/path/to/a.ts", startLine: 5, endLine: 9 },
     ]);
     let seq = 0;
     const reconciled = reconcilePastedSegments(
@@ -1420,10 +1538,13 @@ describe("isCaretOnVisualEdgeLine", () => {
       () => `q-${++seq}`,
       new Set(["p-1"]),
       () => `p-new-${++seq}`,
+      new Set(["cr-1"]),
+      () => `cr-new-${++seq}`,
     );
     expect(reconciled).toEqual([
       { type: "paste", id: "p-new-1", text: "a\nb" },
-      { type: "text", text: " tail" },
+      { type: "text", text: " " },
+      { type: "codeRef", id: "cr-new-2", path: "/path/to/a.ts", startLine: 5, endLine: 9 },
     ]);
     expect(resolvePasteText("p-new-1")).toBe("a\nb");
   });
@@ -1534,5 +1655,146 @@ describe("isCaretOnVisualEdgeLine", () => {
         envLine2.win as unknown as Window,
       ),
     ).toEqual({ kind: "text", segmentIndex: 1, charOffset: 7 });
+  });
+
+  it("supports 2-step Backspace deletion after @ mention without jumping caret to line start", () => {
+    const editor = new FakeElement("div");
+    const line1 = new FakeElement("div");
+    line1.append(new FakeText("第一行内容"));
+    const line2 = new FakeElement("div");
+    const before = new FakeText("请看");
+    const imgChip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "img-1", label: "图片 1", kind: "image" },
+    });
+    const trailingSpace = new FakeText(" ");
+    line2.append(before, imgChip, trailingSpace);
+    editor.append(line1, line2);
+
+    // Step 1: Caret is right after the auto-inserted trailing space following the chip.
+    const env1 = makeSelectionEnv(new FakeRange(trailingSpace, 1));
+    const adj1 = findAdjacentChipElementForDeletion(
+      editor as unknown as HTMLElement,
+      "backward",
+      env1.win as unknown as Window,
+    );
+    expect(adj1).toEqual({
+      chip: imgChip,
+      trailingSpace: { node: trailingSpace, index: 0 },
+    });
+
+    // Removing the trailing space places the caret flush right after the chip (still on line 2).
+    removeTrailingSpaceAfterChip(
+      editor as unknown as HTMLElement,
+      imgChip as unknown as HTMLElement,
+      adj1!.trailingSpace!,
+      env1.doc as unknown as Document,
+      env1.win as unknown as Window,
+    );
+    expect(line2.childNodes).toEqual([before, imgChip]);
+    expect(env1.sel.getRangeAt().startContainer).toBe(line2);
+    expect(env1.sel.getRangeAt().startOffset).toBe(2);
+
+    // Step 2: Second Backspace finds the chip flush behind caret and deletes it in place.
+    const adj2 = findAdjacentChipElementForDeletion(
+      editor as unknown as HTMLElement,
+      "backward",
+      env1.win as unknown as Window,
+    );
+    expect(adj2).toEqual({ chip: imgChip });
+
+    expect(
+      removeChipElementInPlace(
+        editor as unknown as HTMLElement,
+        imgChip as unknown as HTMLElement,
+        env1.doc as unknown as Document,
+        env1.win as unknown as Window,
+      ),
+    ).toBe(true);
+    expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "第一行内容\n请看" },
+    ]);
+    // Caret stays at the exact end of "请看" (offset 2), NEVER jumping to line start (0)!
+    expect(env1.sel.getRangeAt().startContainer).toBe(before);
+    expect(env1.sel.getRangeAt().startOffset).toBe(2);
+  });
+
+  it("merges surrounding text nodes and preserves exact caret seam when deleting a mid-sentence chip or range", () => {
+    const editor = new FakeElement("div");
+    const left = new FakeText("前半句");
+    const chip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "img-2", label: "图片 2", kind: "image" },
+    });
+    const right = new FakeText("后半句");
+    editor.append(left, chip, right);
+
+    const env = makeSelectionEnv(new FakeRange(right, 0));
+    expect(
+      removeChipElementInPlace(
+        editor as unknown as HTMLElement,
+        chip as unknown as HTMLElement,
+        env.doc as unknown as Document,
+        env.win as unknown as Window,
+      ),
+    ).toBe(true);
+    expect(editor.childNodes).toEqual([left]);
+    expect(left.textContent).toBe("前半句后半句");
+    expect(env.sel.getRangeAt().startContainer).toBe(left);
+    expect(env.sel.getRangeAt().startOffset).toBe(3);
+
+    // Non-collapsed range spanning text -> chip -> text deletes cleanly in place.
+    const editor2 = new FakeElement("div");
+    const a = new FakeText("hello ");
+    const c = new FakeElement("span", {
+      classes: ["code-ref-chip"],
+      dataset: { codeRefId: "cr-2", codeRefPath: "/path/to/a.ts", codeRefStart: "1", codeRefEnd: "3" },
+    });
+    const b = new FakeText(" world");
+    editor2.append(a, c, b);
+    const range = new FakeRange(a, 2, b, 3);
+    const env2 = makeSelectionEnv(range);
+    expect(
+      deleteRangeInPlace(
+        editor2 as unknown as HTMLElement,
+        range as unknown as Range,
+        env2.doc as unknown as Document,
+        env2.win as unknown as Window,
+      ),
+    ).toBe(true);
+    expect(editor2.textContent).toBe("herld");
+    expect(env2.sel.getRangeAt().startContainer).toBe(a);
+    expect(env2.sel.getRangeAt().startOffset).toBe(2);
+  });
+
+  it("toggles atomic data-selected highlights on inline chips intersecting a non-collapsed selection", () => {
+    const editor = new FakeElement("div");
+    const t1 = new FakeText("2、");
+    const imgChip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "img-2", label: "图片 2", kind: "image" },
+    });
+    const t2 = new FakeText("这个图片");
+    const otherChip = new FakeElement("span", {
+      classes: ["code-ref-chip"],
+      dataset: { codeRefId: "cr-9", codeRefPath: "/path/to/a.ts", codeRefStart: "1", codeRefEnd: "2" },
+    });
+    editor.append(t1, imgChip, t2, otherChip);
+
+    // Non-collapsed selection covering t1..t2 highlights imgChip only
+    const envSelected = makeSelectionEnv(new FakeRange(editor, 0, editor, 3));
+    expect(
+      syncSelectedChipHighlights(editor as unknown as HTMLElement, envSelected.win as unknown as Window),
+    ).toBe(true);
+    expect(imgChip.dataset.selected).toBe("true");
+    expect(otherChip.dataset.selected).toBeUndefined();
+
+    // Collapsed caret clears all data-selected attributes
+    const envCollapsed = makeSelectionEnv(new FakeRange(t2, 1));
+    expect(
+      syncSelectedChipHighlights(editor as unknown as HTMLElement, envCollapsed.win as unknown as Window),
+    ).toBe(false);
+    expect(imgChip.dataset.selected).toBeUndefined();
+    expect(otherChip.dataset.selected).toBeUndefined();
   });
 });

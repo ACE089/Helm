@@ -85,6 +85,8 @@ export interface StartSessionArgs {
    * Applies only to the launched process. Nothing on disk is changed.
    */
   pinEffort?: boolean;
+  /** Per-process fast mode override passed via `--settings` without touching ~/.claude/settings.json. */
+  fastMode?: boolean | null;
 }
 
 export interface SkillItem {
@@ -422,6 +424,7 @@ export interface HarnessModelCapability {
   name: string;
   thoughtLevels: string[];
   defaultEffort?: string;
+  supportsFast?: boolean;
 }
 
 export interface HarnessCatalogResponse {
@@ -510,6 +513,7 @@ export interface ModelInfo {
   resolvedModel?: string;
   description?: string;
   supportedEffortLevels?: string[];
+  supportsFastMode?: boolean;
 }
 
 export interface CommandInfo {
@@ -524,6 +528,7 @@ export interface InitResponse {
   commands?: CommandInfo[];
   account?: { tokenSource?: string; apiProvider?: string };
   current_permission_mode?: string;
+  fast_mode_state?: string;
 }
 
 export interface ProjectFileImage extends ImagePayload {
@@ -1270,6 +1275,7 @@ export interface Bridge {
   respondPermission(tabId: string, requestId: string, decision: PermissionDecision, rememberTool: boolean): Promise<void>;
   setPermissionMode(tabId: string, mode: UiMode): Promise<void>;
   setModel(tabId: string, model: string | null): Promise<void>;
+  setFastMode?(tabId: string, enabled: boolean): Promise<boolean>;
   /** The end of a Claude background command's log file, also after the command has finished. */
   readTaskOutput?(path: string, taskId: string): Promise<{ output: string; truncated: boolean }>;
   shellTask?(tabId:string,taskId:string,stop:boolean): Promise<{output?:string;truncated?:boolean}>;

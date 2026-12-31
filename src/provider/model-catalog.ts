@@ -20,6 +20,7 @@ export const OFFICIAL_FALLBACK_MODELS: ModelInfo[] = [
     value: "opus",
     displayName: "Opus",
     supportedEffortLevels: ["low", "medium", "high", "max"],
+    supportsFastMode: true,
   },
   {
     value: "sonnet",
@@ -163,6 +164,23 @@ export function resolveCatalogModels(args: {
   }
 
   return OFFICIAL_FALLBACK_MODELS;
+}
+
+export function modelSupportsFastMode(
+  model: ModelInfo | undefined,
+  init?: InitResponse | null,
+): boolean {
+  if (!model) return false;
+  if (typeof model.supportsFastMode === "boolean") {
+    return model.supportsFastMode;
+  }
+  const hasFastCommand = Boolean(
+    init?.commands?.some((c) => c.name.replace(/^\//, "").toLowerCase() === "fast"),
+  );
+  if (hasFastCommand) {
+    return !model.value.toLowerCase().includes("haiku");
+  }
+  return false;
 }
 
 export function isUntouchedNewChat(tab: {

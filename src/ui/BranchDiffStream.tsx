@@ -12,6 +12,7 @@ import { computeHunkWordDiffs, computeSplitWordDiffs } from "../git/word-diff";
 import { msg } from "../locale";
 import { useReviewStore } from "../review/store";
 import { writeClipboardText } from "./clipboard";
+import { DiffBlameProvider } from "./DiffBlame";
 import { DiffCommentProvider } from "./DiffComments";
 import { DiffContextBlock, useDiffContextExpansion } from "./DiffContextBlock";
 import { SplitDiffView, UnifiedDiffRows } from "./DiffRows";
@@ -93,7 +94,7 @@ export interface BranchDiffStreamProps {
 
 const StreamFileCard = memo(function StreamFileCard({
   cwd, tabId, repo, baseTree, targetTree, stat, progressKey,
-  shouldLoad, collapsed, diffMode, diffWrap, diffSplitRatio,
+  shouldLoad, collapsed, diffMode, diffWrap, onToggleWrap, diffSplitRatio,
   onToggleCollapse, onSplitRatioChange, onJumpToFile, loadTreeDiff, registerRef,
 }: {
   cwd: string;
@@ -107,6 +108,7 @@ const StreamFileCard = memo(function StreamFileCard({
   collapsed: boolean;
   diffMode: "unified" | "split";
   diffWrap: boolean;
+  onToggleWrap: () => void;
   diffSplitRatio: number;
   onToggleCollapse: (path: string) => void;
   onSplitRatioChange: (ratio: number) => void;
@@ -115,6 +117,7 @@ const StreamFileCard = memo(function StreamFileCard({
   registerRef: (path: string, el: HTMLElement | null) => void;
 }) {
   const { showToast } = useApp.getState();
+  const diffWordHighlight = useApp((s) => s.settings.diffWordHighlight);
   const isRead = useReviewStore(s => Boolean(s.readProgressBySession[progressKey]?.[stat.path]?.fileRead));
   const { markFileRead } = useReviewStore.getState();
   const [state, setState] = useState<{
@@ -172,7 +175,7 @@ const StreamFileCard = memo(function StreamFileCard({
           hunk,
           splitRows,
           splitHighlight: highlightSplitDiffRows(splitRows, stat.path),
-          splitWordDiffs: computeSplitWordDiffs(splitRows),
+          splitWordDiffs: diffWordHighlight ? computeSplitWordDiffs(splitRows) : null,
           unifiedHighlight: null,
           unifiedWordDiffs: null,
         };
@@ -183,10 +186,10 @@ const StreamFileCard = memo(function StreamFileCard({
         splitHighlight: null,
         splitWordDiffs: null,
         unifiedHighlight: highlightDiffHunkLines(hunk.lines, stat.path),
-        unifiedWordDiffs: computeHunkWordDiffs(hunk.lines),
+        unifiedWordDiffs: diffWordHighlight ? computeHunkWordDiffs(hunk.lines) : null,
       };
     });
-  }, [diffData, showSplit, stat.path]);
+  }, [diffData, showSplit, stat.path, diffWordHighlight]);
 
   const handleCopyDiff = async () => {
     if (!diffData || diffData.isBinary) return;
@@ -326,8 +329,20 @@ const StreamFileCard = memo(function StreamFileCard({
               snapshot
               staged={false}
             >
-              <div
-                data-diff-split-scope={showSplit ? "true" : undefined}
+              <DiffBlameProvider
+                cwd={cwd}
+                tabId={tabId}
+                repoRelPath={repo.relPath}
+                filePath={stat.path}
+                oldPath={diffData?.oldPath ?? stat.oldPath}
+                diff={diffData}
+                source={null}
+                disableBlame
+                wrap={diffWrap}
+                onToggleWrap={onToggleWrap}
+              >
+                <div
+                  data-diff-split-scope={showSplit ? "true" : undefined}
                 style={
                   showSplit
                     ? ({ "--diff-split-left": formatDiffSplitLeftCss(diffSplitRatio), "--diff-sticky-top": "35px" } as CSSProperties)
@@ -363,7 +378,7 @@ const StreamFileCard = memo(function StreamFileCard({
                         onExpand={diffContext.expandGap}
                         onCollapse={diffContext.collapseGap}
                       />
-                      {showSplit && splitRows && splitWordDiffs ? (
+                      {showSplit && splitRows ? (
                         <SplitDiffView
                           rows={splitRows}
                           navHunkIdx={hunkIdx}
@@ -389,7 +404,8 @@ const StreamFileCard = memo(function StreamFileCard({
                     </div>
                   );
                 })}
-              </div>
+                </div>
+              </DiffBlameProvider>
             </DiffCommentProvider>
           )}
         </div>
@@ -772,6 +788,7 @@ export function BranchDiffStream({
             collapsed={collapsedMap[stat.path] === true}
             diffMode={effectiveMode}
             diffWrap={diffWrap}
+            onToggleWrap={() => setReviewDiffWrap(!diffWrap)}
             diffSplitRatio={diffSplitRatio}
             onToggleCollapse={toggleFileCollapsed}
             onSplitRatioChange={setReviewDiffSplitRatio}

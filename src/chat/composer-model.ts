@@ -34,7 +34,242 @@ export type DraftSegment =
       type: "paste";
       id: string;
       text: string;
+    }
+  | {
+      type: "codeRef";
+      id: string;
+      path: string;
+      startLine: number;
+      endLine: number;
     };
+
+export interface CodeRefData {
+  path: string;
+  startLine: number;
+  endLine: number;
+}
+
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  "Makefile",
+  "Dockerfile",
+  "Jenkinsfile",
+  "Procfile",
+  "Gemfile",
+  "Rakefile",
+  "Vagrantfile",
+  "Brewfile",
+  "BUILD",
+  "WORKSPACE",
+  "LICENSE",
+  "README",
+]);
+
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const MAX_CODE_REF_LINE = 10_000_000;
+
+export function formatCodeRefRange(startLine: number, endLine: number): string {
+  const s = Math.max(1, Math.trunc(startLine));
+  const e = Math.max(s, Math.trunc(endLine));
+  return s === e ? `${s}` : `${s}-${e}`;
+}
+
+export function formatCodeRefText(path: string, startLine: number, endLine: number): string {
+  return `${path}:${formatCodeRefRange(startLine, endLine)}`;
+}
+
+export function formatCodeRefLabel(
+  path: string,
+  startLine: number,
+  endLine: number,
+): { fileName: string; lineRange: string; label: string } {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const slashIdx = normalized.lastIndexOf("/");
+  const fileName = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+  const lineRange = formatCodeRefRange(startLine, endLine);
+  return {
+    fileName: fileName || path,
+    lineRange,
+    label: `${fileName || path}:${lineRange}`,
+  };
+}
+
+function isPlausibleCodeRefPath(path: string): boolean {
+  if (!path || path.length > 1024) return false;
+  if (URL_SCHEME_RE.test(path)) return false;
+  if (/[\r\n\t]/.test(path)) return false;
+  const normalized = path.replace(/\\/g, "/");
+  if (normalized.endsWith("/")) return false;
+  const slashIdx = normalized.lastIndexOf("/");
+  if (slashIdx < 0) return false;
+  const fileName = normalized.slice(slashIdx + 1);
+  if (!fileName || fileName === "." || fileName === "..") return false;
+  const isAbsOrHome =
+    normalized.startsWith("/") ||
+    normalized.startsWith("~/") ||
+    /^[a-zA-Z]:\//.test(normalized);
+  if (isAbsOrHome) {
+    // Reject bare "/123" or "/foo" unless it has a nested directory or extension/known filename.
+    const segments = normalized.split("/").filter(Boolean);
+    if (segments.length < 2 && !fileName.includes(".") && !KNOWN_EXTENSIONLESS_FILES.has(fileName)) {
+      return false;
+    }
+    return true;
+  }
+  // Relative path must look like a real file path (extension or known filename, no leading colon).
+  if (normalized.startsWith(":")) return false;
+  const dotIdx = fileName.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < fileName.length - 1) {
+    const ext = fileName.slice(dotIdx + 1);
+    return /^[a-zA-Z0-9_+-]{1,16}$/.test(ext);
+  }
+  return KNOWN_EXTENSIONLESS_FILES.has(fileName);
+}
+
+/**
+ * Parse a single code reference string such as:
+ * - `/path/to/File.java:915-923`
+ * - `/path/to/File.java:915`
+ * - `src/ui/App.tsx:10-25`
+ * - `/path/to/File.java#L915-L923`
+ * - `@/path/to/File.java:915-923`
+ */
+export function parseCodeReferenceToken(raw: string): CodeRefData | null {
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  if (candidate.startsWith("@")) {
+    candidate = candidate.slice(1);
+  }
+  if (
+    (candidate.startsWith('"') && candidate.endsWith('"')) ||
+    (candidate.startsWith("'") && candidate.endsWith("'")) ||
+    (candidate.startsWith("`") && candidate.endsWith("`"))
+  ) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+  if (!candidate || URL_SCHEME_RE.test(candidate)) return null;
+
+  const match = candidate.match(/^(.*?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L?(\d+))?)$/);
+  if (!match) return null;
+  const rawPath = match[1].trim();
+  const startStr = match[2] ?? match[4];
+  const endStr = match[3] ?? match[5];
+  if (!startStr || !isPlausibleCodeRefPath(rawPath)) return null;
+
+  const startLine = Number(startStr);
+  const endLine = endStr ? Number(endStr) : startLine;
+  if (
+    !Number.isSafeInteger(startLine) ||
+    !Number.isSafeInteger(endLine) ||
+    startLine < 1 ||
+    endLine < startLine ||
+    endLine > MAX_CODE_REF_LINE
+  ) {
+    return null;
+  }
+  return { path: rawPath, startLine, endLine };
+}
+
+const INLINE_CODE_REF_RE =
+  /(^|[\s([{"'（【「『，。！？；：、])(@?(?:\/|~\/|[A-Za-z]:[\\/]|[A-Za-z0-9._-]+\/)[^\s"'<>`()[\]{}，。！？；：、]+?(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?))(?=$|[\s)\]}"'）】」』，。！？；：、])/g;
+
+/**
+ * Split plain text into `text` and `codeRef` segments. Handles both a standalone
+ * pasted reference (including paths with spaces) and inline references inside prose,
+ * while leaving fenced code blocks untouched.
+ */
+export function parseTextWithCodeRefsToSegments(
+  text: string,
+  makeId: (index: number) => string = (index) => `parsed-coderef-${index}`,
+): DraftSegment[] {
+  if (!text) return [];
+  let count = 0;
+
+  if (!text.includes("\n")) {
+    const trimmed = text.trim();
+    const whole = parseCodeReferenceToken(trimmed);
+    if (whole) {
+      const leadLen = text.indexOf(trimmed);
+      const trailStart = leadLen + trimmed.length;
+      const out: DraftSegment[] = [];
+      if (leadLen > 0) out.push({ type: "text", text: text.slice(0, leadLen) });
+      count += 1;
+      out.push({ type: "codeRef", id: makeId(count), ...whole });
+      if (trailStart < text.length) out.push({ type: "text", text: text.slice(trailStart) });
+      return out;
+    }
+  }
+
+  const lines = text.split("\n");
+  const out: DraftSegment[] = [];
+  let activeFence: string | null = null;
+
+  const pushText = (chunk: string) => {
+    if (!chunk) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += chunk;
+    } else {
+      out.push({ type: "text", text: chunk });
+    }
+  };
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    if (lineIdx > 0) pushText("\n");
+    const line = lines[lineIdx];
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!activeFence) {
+        activeFence = marker[0];
+      } else if (
+        marker[0] === activeFence &&
+        line.trim().replace(new RegExp(`^\\${activeFence}+`), "") === ""
+      ) {
+        activeFence = null;
+      }
+      pushText(line);
+      continue;
+    }
+    if (activeFence) {
+      pushText(line);
+      continue;
+    }
+
+    const wholeLine = parseCodeReferenceToken(line);
+    if (wholeLine) {
+      const trimmed = line.trim();
+      const leadLen = line.indexOf(trimmed);
+      const trailStart = leadLen + trimmed.length;
+      if (leadLen > 0) pushText(line.slice(0, leadLen));
+      count += 1;
+      out.push({ type: "codeRef", id: makeId(count), ...wholeLine });
+      if (trailStart < line.length) pushText(line.slice(trailStart));
+      continue;
+    }
+
+    INLINE_CODE_REF_RE.lastIndex = 0;
+    let lastPos = 0;
+    let match: RegExpExecArray | null;
+    while ((match = INLINE_CODE_REF_RE.exec(line)) !== null) {
+      const prefix = match[1];
+      const token = match[2];
+      const parsed = parseCodeReferenceToken(token);
+      if (!parsed) continue;
+      const tokenStart = match.index + prefix.length;
+      if (tokenStart > lastPos) {
+        pushText(line.slice(lastPos, tokenStart));
+      }
+      count += 1;
+      out.push({ type: "codeRef", id: makeId(count), ...parsed });
+      lastPos = tokenStart + token.length;
+    }
+    if (lastPos < line.length) {
+      pushText(line.slice(lastPos));
+    }
+  }
+
+  return count > 0 ? out : textToSegments(text);
+}
 
 export const LONG_PASTE_LINE_THRESHOLD = 10;
 export const LONG_PASTE_CHAR_THRESHOLD = 1000;
@@ -82,7 +317,7 @@ function hasNonWhitespaceChar(text: string): boolean {
 export function hasDraftSegmentsContent(segments: readonly DraftSegment[]): boolean {
   for (let i = 0; i < segments.length; i += 1) {
     const seg = segments[i];
-    if (seg.type === "mention" || seg.type === "quote") return true;
+    if (seg.type === "mention" || seg.type === "quote" || seg.type === "codeRef") return true;
     if (hasNonWhitespaceChar(seg.text)) return true;
   }
   return false;
@@ -142,6 +377,15 @@ export function segmentsStructurallyEqual(
       if (sa.id !== sb.id || sa.text !== sb.text) return false;
     } else if (sa.type === "paste" && sb.type === "paste") {
       if (sa.id !== sb.id || sa.text !== sb.text) return false;
+    } else if (sa.type === "codeRef" && sb.type === "codeRef") {
+      if (
+        sa.id !== sb.id ||
+        sa.path !== sb.path ||
+        sa.startLine !== sb.startLine ||
+        sa.endLine !== sb.endLine
+      ) {
+        return false;
+      }
     }
   }
   return true;
@@ -381,6 +625,8 @@ export function formatQuoteMarkdown(text: string): string {
 function joinSerializedSegments(
   segments: readonly DraftSegment[],
   formatMention: (segment: Extract<DraftSegment, { type: "mention" }>) => string,
+  formatCodeRef: (segment: Extract<DraftSegment, { type: "codeRef" }>) => string = (segment) =>
+    formatCodeRefText(segment.path, segment.startLine, segment.endLine),
 ): string {
   let out = "";
   let prevWasQuote = false;
@@ -398,7 +644,9 @@ function joinSerializedSegments(
     const chunk =
       segment.type === "text" || segment.type === "paste"
         ? segment.text
-        : formatMention(segment);
+        : segment.type === "codeRef"
+          ? formatCodeRef(segment)
+          : formatMention(segment);
     if (!chunk) continue;
 
     if (prevWasQuote) {
@@ -496,10 +744,27 @@ export function parseMarkdownQuotesToSegments(text: string): DraftSegment[] {
   flushQuote();
   flushText(false);
 
+  const expandCodeRefs = (input: DraftSegment[]): DraftSegment[] => {
+    let refCounter = 0;
+    const expanded: DraftSegment[] = [];
+    for (const seg of input) {
+      if (seg.type !== "text") {
+        expanded.push(seg);
+        continue;
+      }
+      const parsed = parseTextWithCodeRefsToSegments(seg.text, () => {
+        refCounter += 1;
+        return `parsed-coderef-${refCounter}`;
+      });
+      expanded.push(...parsed);
+    }
+    return expanded;
+  };
+
   if (quoteCount === 0) {
-    return textToSegments(text);
+    return expandCodeRefs(textToSegments(text));
   }
-  return out;
+  return expandCodeRefs(out);
 }
 
 export function segmentsToPlainText(segments: DraftSegment[]): string {
@@ -517,6 +782,84 @@ export function appendQuoteSegment(
   next.push({ type: "quote", id, text });
   next.push({ type: "text", text: " " });
   return next;
+}
+
+export function appendCodeRefSegment(
+  segments: DraftSegment[],
+  ref: { id: string; path: string; startLine: number; endLine: number },
+): DraftSegment[] {
+  const path = ref.path.trim();
+  if (!path || ref.startLine < 1) return segments;
+  const startLine = Math.trunc(ref.startLine);
+  const endLine = Math.max(startLine, Math.trunc(ref.endLine));
+  const next: DraftSegment[] = segments.map((seg) => ({ ...seg }));
+  const last = next[next.length - 1];
+  if (last && last.type === "text" && last.text.length > 0 && !/[\s\u00A0]$/.test(last.text)) {
+    next[next.length - 1] = { type: "text", text: `${last.text} ` };
+  }
+  next.push({ type: "codeRef", id: ref.id, path, startLine, endLine });
+  next.push({ type: "text", text: " " });
+  return next;
+}
+
+export function removeCodeRefSegment(
+  segments: DraftSegment[],
+  codeRefId: string,
+): DraftSegment[] {
+  let removedAny = false;
+  const out: DraftSegment[] = [];
+
+  const pushText = (text: string) => {
+    if (!text) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += text;
+    } else {
+      out.push({ type: "text", text });
+    }
+  };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "codeRef" && seg.id === codeRefId) {
+      removedAny = true;
+      continue;
+    }
+    const prevSeg = i > 0 ? segments[i - 1] : null;
+    if (
+      seg.type === "text" &&
+      prevSeg?.type === "codeRef" &&
+      prevSeg.id === codeRefId &&
+      /^[ \u00A0]/.test(seg.text)
+    ) {
+      const prevOut = out[out.length - 1];
+      const nextSeg = segments[i + 1];
+      const atLeftBoundary =
+        out.length === 0 || (prevOut?.type === "text" && /[\s\u00A0]$/.test(prevOut.text));
+      const atRightBoundary = /^[ \u00A0]$/.test(seg.text) && !nextSeg;
+      pushText(atLeftBoundary || atRightBoundary ? seg.text.slice(1) : seg.text);
+      continue;
+    }
+    if (seg.type === "text") {
+      pushText(seg.text);
+    } else {
+      out.push(seg);
+    }
+  }
+
+  if (!removedAny) return segments;
+
+  const hasStructured = out.some(
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
+  );
+  if (!hasStructured && !hasDraftSegmentsContent(out)) {
+    return [];
+  }
+  return out;
 }
 
 export function removeQuoteSegment(
@@ -567,7 +910,11 @@ export function removeQuoteSegment(
   if (!removedAny) return segments;
 
   const hasStructured = out.some(
-    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
   );
   if (!hasStructured && !hasDraftSegmentsContent(out)) {
     return [];
@@ -623,7 +970,11 @@ export function removePasteSegment(
   if (!removedAny) return segments;
 
   const hasStructured = out.some(
-    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
   );
   if (!hasStructured && !hasDraftSegmentsContent(out)) {
     return [];
@@ -743,7 +1094,11 @@ export function removeMentionSegments(
   if (!removedAny) return segments;
 
   const hasStructured = out.some(
-    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
   );
   if (!hasStructured && !hasDraftSegmentsContent(out)) {
     return [];
@@ -762,13 +1117,21 @@ export function normalizeAfterEditorInput(
 ): DraftSegment[] {
   if (nextSegments.length === 0) return nextSegments;
   const prevHadStructured = prevSegments.some(
-    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
   );
   const prevHadNonWhitespaceText = prevSegments.some(
     (seg) => seg.type === "text" && hasNonWhitespaceChar(seg.text),
   );
   const nextHasStructured = nextSegments.some(
-    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
   );
   if (
     prevHadStructured &&
@@ -819,6 +1182,14 @@ function formatUnreferencedAttachment(attachment: AttachmentItem, cwd: string): 
   return `[${attachmentDisplayLabel(attachment)}]`;
 }
 
+function formatCodeRefForPrompt(
+  segment: Extract<DraftSegment, { type: "codeRef" }>,
+  cwd: string,
+): string {
+  const relOrFull = formatRelativeOrFullPath(segment.path, cwd);
+  return formatCodeRefText(relOrFull, segment.startLine, segment.endLine);
+}
+
 export function serializeDraftForSend(
   segments: DraftSegment[],
   attachments: AttachmentItem[],
@@ -830,17 +1201,25 @@ export function serializeDraftForSend(
   }
 
   const mentionedIds = new Set<string>();
-  const bodyText = joinSerializedSegments(segments, (segment) => {
-    mentionedIds.add(segment.attachmentId);
-    const attachment = byId.get(segment.attachmentId);
-    return formatMentionForPrompt(segment, attachment, cwd);
-  }).trim();
+  const bodyText = joinSerializedSegments(
+    segments,
+    (segment) => {
+      mentionedIds.add(segment.attachmentId);
+      const attachment = byId.get(segment.attachmentId);
+      return formatMentionForPrompt(segment, attachment, cwd);
+    },
+    (segment) => formatCodeRefForPrompt(segment, cwd),
+  ).trim();
 
-  const displayText = joinSerializedSegments(segments, (segment) => {
-    const attachment = byId.get(segment.attachmentId);
-    const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
-    return `@${label}`;
-  }).trim();
+  const displayText = joinSerializedSegments(
+    segments,
+    (segment) => {
+      const attachment = byId.get(segment.attachmentId);
+      const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
+      return `@${label}`;
+    },
+    (segment) => formatCodeRefText(segment.path, segment.startLine, segment.endLine),
+  ).trim();
 
   const unreferencedNonImages: string[] = [];
   const images: ImagePayload[] = [];
@@ -891,11 +1270,15 @@ export function prepareDraftForQueue(
   }
 
   const mentionedIds = new Set<string>();
-  const promptText = joinSerializedSegments(segments, (segment) => {
-    mentionedIds.add(segment.attachmentId);
-    const attachment = byId.get(segment.attachmentId);
-    return formatMentionForPrompt(segment, attachment, cwd);
-  }).trim();
+  const promptText = joinSerializedSegments(
+    segments,
+    (segment) => {
+      mentionedIds.add(segment.attachmentId);
+      const attachment = byId.get(segment.attachmentId);
+      return formatMentionForPrompt(segment, attachment, cwd);
+    },
+    (segment) => formatCodeRefForPrompt(segment, cwd),
+  ).trim();
 
   const kept: AttachmentItem[] = [];
   const seen = new Set<string>();

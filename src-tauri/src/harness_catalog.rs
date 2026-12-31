@@ -206,11 +206,15 @@ fn parse_kimi_models(stdout: &str) -> Option<Vec<HarnessModelCapability>> {
                 .and_then(Value::as_str)
                 .filter(|effort| thought_levels.iter().any(|level| level == effort))
                 .map(str::to_owned);
+            let supports_fast = field("supports_fast", "supportsFast")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Some(HarnessModelCapability {
                 id,
                 name,
                 thought_levels,
                 default_effort,
+                supports_fast,
             })
         })
         .collect();
@@ -223,6 +227,7 @@ fn unannotated_model(id: String, name: String) -> HarnessModelCapability {
         name,
         thought_levels: Vec::new(),
         default_effort: None,
+        supports_fast: false,
     }
 }
 

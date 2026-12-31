@@ -875,6 +875,17 @@ fn levels(m: &Value) -> Vec<String> {
         .filter_map(|e| e["reasoningEffort"].as_str().map(str::to_owned))
         .collect()
 }
+fn supports_fast(m: &Value) -> bool {
+    items(&m["serviceTiers"])
+        .iter()
+        .any(|t| string(&t["id"]).eq_ignore_ascii_case("fast"))
+        || items(&m["additionalSpeedTiers"])
+            .iter()
+            .any(|t| t.as_str().is_some_and(|s| s.eq_ignore_ascii_case("fast")))
+        || m["defaultServiceTier"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("fast"))
+}
 pub async fn models(launch: &AcpLaunch) -> Result<Vec<HarnessModelCapability>, SessionError> {
     let result = query(launch, None, "model/list", json!({"limit":100})).await?;
     Ok(model_list(&result)
@@ -884,6 +895,7 @@ pub async fn models(launch: &AcpLaunch) -> Result<Vec<HarnessModelCapability>, S
             name: string(&m["displayName"]).into(),
             thought_levels: levels(m),
             default_effort: m["defaultReasoningEffort"].as_str().map(str::to_owned),
+            supports_fast: supports_fast(m),
         })
         .collect())
 }
@@ -1057,6 +1069,7 @@ fn config(
     effort: &str,
     mode: &str,
     collaboration: &str,
+    service_tier: &str,
 ) -> Vec<Value> {
     let choices: Vec<_> = models
         .iter()
@@ -1075,12 +1088,26 @@ fn config(
         .iter()
         .map(|e| json!({"value":e,"name":e}))
         .collect();
-    vec![
+    let mut out = vec![
         json!({"id":"mode","name":"权限","currentValue":mode,"options":[]}),
         json!({"id":"model","name":"模型","currentValue":model,"options":choices}),
         json!({"id":"thought_level","name":"推理强度","currentValue":effort,"options":efforts}),
         json!({"id":"collaboration","name":"协作模式","currentValue":collaboration,"options":[{"value":"default","name":"默认","description":"直接处理任务"},{"value":"plan","name":"规划","description":"先澄清需求并制订计划"}]}),
-    ]
+    ];
+    if selected.is_some_and(supports_fast) {
+        let tier = if service_tier.eq_ignore_ascii_case("fast") { "fast" } else { "default" };
+        out.push(json!({
+            "id": "service_tier",
+            "name": "快速模式",
+            "category": "service_tier",
+            "currentValue": tier,
+            "options": [
+                {"value": "default", "name": "标准"},
+                {"value": "fast", "name": "快速"}
+            ]
+        }));
+    }
+    out
 }
 
 async fn fetch_models(shared: &Shared) -> Result<Vec<Value>, RpcError> {
@@ -1160,18 +1187,30 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
     }
     // With no override a resume uses the thread's own model. Only start
     // replay once both requests succeed, even if responses arrive out of order.
+    let requested_fast = router.is_none()
+        && choice("service_tier").is_some_and(|v| v.eq_ignore_ascii_case("fast"));
     let (models, result) = if method == "thread/resume" && choice("model").is_none() && router.is_none() {
+        if requested_fast {
+            params["serviceTier"] = json!("fast");
+        }
         tokio::try_join!(fetch_models(shared), shared.request(method, params))?
     } else {
         let models = fetch_models(shared).await?;
-        if let Some(model) = choice("model") {
+        let target_model = if let Some(model) = choice("model") {
             if !models.iter().any(|m| m["model"] == model) {
                 return Err(RpcError::io("当前 Codex 账号不支持所选模型，请重新选择模型"));
             }
             params["model"] = json!(model);
+            models.iter().find(|m| m["model"] == model)
         } else if method == "thread/start" {
             // The user's global default may be unavailable for this account.
             params["model"] = models[0]["model"].clone();
+            models.first()
+        } else {
+            None
+        };
+        if requested_fast && target_model.is_none_or(supports_fast) {
+            params["serviceTier"] = json!("fast");
         }
         (models, shared.request(method, params).await?)
     };
@@ -1245,7 +1284,25 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
             string(&selected["defaultReasoningEffort"])
         }
     });
-    let mut options = config(&models, model, effort, mode, collaboration);
+    let service_tier = if supports_fast(selected) {
+        choice("service_tier")
+            .map(|v| if v.eq_ignore_ascii_case("fast") { "fast" } else { "default" })
+            .unwrap_or_else(|| {
+                if result["serviceTier"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("fast"))
+                    || (method != "thread/resume"
+                        && selected["defaultServiceTier"]
+                            .as_str()
+                            .is_some_and(|v| v.eq_ignore_ascii_case("fast")))
+                {
+                    "fast"
+                } else {
+                    "default"
+                }
+            })
+    } else {
+        "default"
+    };
+    let mut options = config(&models, model, effort, mode, collaboration, service_tier);
     if router.is_some() { options.retain(|option| option["id"].as_str().is_some_and(router_config)); }
     let supports_images = models
         .iter()
@@ -1333,7 +1390,14 @@ pub(super) async fn set_config(shared: &Shared, id: &str, value: &str) -> Result
     let models = shared.codex.as_ref().unwrap().models.lock().unwrap();
     let selected = |id: &str| cfg.0.iter().find(|option| option["id"] == id)
         .map(|option| string(&option["currentValue"])).unwrap_or_default();
-    let mut options = config(&models, selected("model"), selected("thought_level"), selected("mode"), selected("collaboration"));
+    let mut options = config(
+        &models,
+        selected("model"),
+        selected("thought_level"),
+        selected("mode"),
+        selected("collaboration"),
+        selected("service_tier"),
+    );
     if shared.router.is_some() { options.retain(|option| option["id"].as_str().is_some_and(router_config)); }
     cfg.0 = options;
     shared.emit(SessionEvent::AcpConfig {
@@ -1419,6 +1483,7 @@ pub(super) async fn prompt(
     let mut params = json!({"threadId":session_id,"input":input});
     let options = shared.config.lock().unwrap().0.clone();
     let mut collaboration = "default";
+    let mut service_tier: Option<&str> = None;
     for opt in &options {
         let v = string(&opt["currentValue"]);
         if !v.is_empty() {
@@ -1426,9 +1491,17 @@ pub(super) async fn prompt(
                 "model" => params["model"] = json!(v),
                 "thought_level" => params["effort"] = json!(v),
                 "collaboration" => collaboration = v,
+                "service_tier" => service_tier = Some(v),
                 _ => (),
             }
         }
+    }
+    if let Some(tier) = service_tier {
+        params["serviceTier"] = if tier.eq_ignore_ascii_case("fast") {
+            json!("fast")
+        } else {
+            Value::Null
+        };
     }
     if !matches!(collaboration, "default" | "plan") {
         shared.in_flight.store(false, Ordering::SeqCst);

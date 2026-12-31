@@ -770,6 +770,18 @@ export function IconGitGraph(props: IconProps) {
   );
 }
 
+export function IconDiagram(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="8.25" y="3.25" width="7.5" height="4.5" rx="1.5" />
+      <rect x="3.25" y="16.25" width="6.5" height="4.5" rx="1.5" />
+      <rect x="14.25" y="16.25" width="6.5" height="4.5" rx="1.5" />
+      <path d="M12 7.75v4" />
+      <path d="M6.5 16.25v-2.25a2.25 2.25 0 0 1 2.25-2.25h6.5a2.25 2.25 0 0 1 2.25 2.25v2.25" />
+    </Svg>
+  );
+}
+
 export function IconGitBranchPlus(props: IconProps) {
   return (
     <Svg {...props}>

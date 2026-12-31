@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { isNearbyFrame, rowFrame } from "./SelectionMotion";
+import { isNearbyFrame, placeHighlight, rowFrame } from "./SelectionMotion";
 
 it("keeps a highlight under a nested row when the host scrolls or the window moves", () => {
   const host = {
@@ -22,4 +22,16 @@ it("glides between nearby rows in vertical lists and horizontal tab strips, but 
   expect(isNearbyFrame(tabA, tabB)).toBe(true);
   expect(isNearbyFrame(tabA, farRow)).toBe(false);
   expect(isNearbyFrame(null, tabA)).toBe(false);
+});
+
+it("places Git menu highlights without rounding away fractional row offsets", () => {
+  const layer = { dataset: {}, style: {} } as HTMLElement;
+  const frame = { x: 6, y: 29.75, width: 290.5, height: 30.75 };
+  placeHighlight(layer, frame, true);
+  expect(layer.dataset.slide).toBe("true");
+  expect(layer.style.transform).toBe("translate3d(6px, 29.75px, 0)");
+  expect(layer.style.height).toBe("30.75px");
+  placeHighlight(layer, { ...frame, y: 0 }, false);
+  expect(layer.dataset.slide).toBe("false");
+  expect(layer.style.transform).toBe("translate3d(6px, 0px, 0)");
 });

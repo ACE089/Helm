@@ -1982,7 +1982,7 @@ export function createMockBridge(scenario: string): Bridge {
   const latestMockVersion = (id: BuiltinHarnessId): string =>
     activeScenario() === "no-updates" ? mockVersions[id] : MOCK_HARNESS_UPDATE_META[id].latest;
   const codexModels = [
-    { id: "gpt-test", name: "GPT Test", thoughtLevels: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+    { id: "gpt-test", name: "GPT Test", thoughtLevels: ["low", "medium", "high", "xhigh", "max", "ultra"], supportsFast: true },
     { id: "gpt-small", name: "GPT Small", thoughtLevels: ["low", "medium"] },
   ];
   const codexHistory = scenario === "codex" ? ["检查登录流程", "排查构建失败", "整理项目结构"].map((title, i) => ({
@@ -4100,6 +4100,7 @@ export function createMockBridge(scenario: string): Bridge {
     respondPermission: async (tabId, requestId, decision) => finishPermission(tabId, requestId, decision),
     setPermissionMode: async () => undefined,
     setModel: async () => undefined,
+    setFastMode: async () => true,
     interrupt: async (tabId) => {
       const reqId = `mock-ctl-${++mockControlSeq}`;
       const state = running.get(tabId);

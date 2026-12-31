@@ -71,6 +71,7 @@ impl Harness {
             strict_mcp_config: false,
             session_name: None,
             pin_effort: false,
+            fast_mode: None,
         };
         self.manager
             .start(args, &env, &mock_path())
@@ -429,6 +430,7 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
         strict_mcp_config: true,
         session_name: Some("My Named Session".into()),
         pin_effort: true,
+        fast_mode: None,
     };
     harness.manager.start(args, &env, &mock_path()).await.expect("starts");
     let SessionEvent::Init { response } = harness.wait_for("init", is_init).await else {
@@ -589,4 +591,54 @@ async fn background_commands_are_scoped_to_live_sessions() {
     assert!(manager.shell_task("missing", "server", true).await.is_err());
     assert_eq!(manager.shell_task("b", "other", false).await.unwrap()["output"], "other");
     manager.stop_all();
+}
+
+#[tokio::test]
+async fn fast_mode_passes_settings_flag_and_toggles_live_via_apply_flag_settings() {
+    let harness = Harness::new("fast-mode");
+    let env: HashMap<String, String> = [
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", std::env::var("HOME").unwrap_or_default()),
+        ("HTTP_PROXY", "http://127.0.0.1:17899".to_string()),
+        ("HTTPS_PROXY", "http://127.0.0.1:17899".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+
+    let args = StartArgs {
+        tab_id: "tab-fast".into(),
+        cwd: harness.cwd.clone(),
+        model: Some("default".into()),
+        effort: Some("high".into()),
+        mode: UiMode::Default,
+        resume_session_id: None,
+        fork_session: false,
+        no_session_persistence: true,
+        disable_tools: false,
+        allow_questions: false,
+        forward_subagent_text: false,
+        prompt_suggestions: false,
+        disable_slash_commands: false,
+        strict_mcp_config: false,
+        session_name: None,
+        pin_effort: true,
+        fast_mode: Some(true),
+    };
+    harness.manager.start(args, &env, &mock_path()).await.expect("starts");
+    harness.wait_for("init", is_init).await;
+
+    harness.manager.send_user("tab-fast", "echo-flags", &[]).await.unwrap();
+    let SessionEvent::Cli { value } = harness.wait_for("result", is_result).await else {
+        unreachable!()
+    };
+    let echoed: Value = serde_json::from_str(value["result"].as_str().unwrap()).unwrap();
+    let argv: Vec<&str> = echoed["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let settings_pos = argv.iter().position(|a| *a == "--settings").expect("--settings present");
+    let settings_json: Value = serde_json::from_str(argv[settings_pos + 1]).unwrap();
+    assert_eq!(settings_json["fastMode"], true);
+    assert_eq!(settings_json["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "high");
+
+    assert_eq!(harness.manager.set_fast_mode("tab-fast", false).await.unwrap(), true);
+    harness.manager.stop("tab-fast");
 }

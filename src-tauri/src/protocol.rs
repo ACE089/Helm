@@ -66,6 +66,8 @@ pub struct SpawnOptions<'a> {
     pub session_name: Option<&'a str>,
     /// Effort level that must survive a `CLAUDE_CODE_EFFORT_LEVEL` entry in settings.json.
     pub pinned_effort: Option<&'a str>,
+    /// Per-process fast mode override passed via `--settings` without touching `~/.claude/settings.json`.
+    pub fast_mode: Option<bool>,
 }
 
 pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
@@ -92,13 +94,19 @@ pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
     if let Some(effort) = options.effort {
         args.extend(["--effort".to_string(), effort.to_string()]);
     }
-    if let Some(effort) = options.pinned_effort {
+    if options.pinned_effort.is_some() || options.fast_mode.is_some() {
         // `--effort` loses to `CLAUDE_CODE_EFFORT_LEVEL` in ~/.claude/settings.json, which a
         // model-source profile with a default thinking level writes. The same key in `--settings`
         // wins instead, so this one process keeps the effort it was started with. Nothing on disk
         // changes: `--settings` is read from the argument.
-        let settings = json!({ "env": { "CLAUDE_CODE_EFFORT_LEVEL": effort } });
-        args.extend(["--settings".to_string(), settings.to_string()]);
+        let mut settings = serde_json::Map::new();
+        if let Some(effort) = options.pinned_effort {
+            settings.insert("env".to_string(), json!({ "CLAUDE_CODE_EFFORT_LEVEL": effort }));
+        }
+        if let Some(fast_mode) = options.fast_mode {
+            settings.insert("fastMode".to_string(), json!(fast_mode));
+        }
+        args.extend(["--settings".to_string(), Value::Object(settings).to_string()]);
     }
     if let Some(session) = options.resume_session_id {
         args.extend(["--resume".to_string(), session.to_string()]);
@@ -179,6 +187,16 @@ pub fn set_model(request_id: &str, model: Option<&str>) -> Value {
         request["model"] = json!(model);
     }
     control_request(request_id, request)
+}
+
+pub fn set_fast_mode(request_id: &str, enabled: bool) -> Value {
+    control_request(
+        request_id,
+        json!({
+            "subtype": "apply_flag_settings",
+            "settings": { "fastMode": enabled }
+        }),
+    )
 }
 
 pub fn interrupt(request_id: &str) -> Value {
@@ -469,6 +487,35 @@ mod tests {
         });
         assert!(!unpinned.contains(&"--settings".to_string()));
         assert!(!unpinned.iter().any(|arg| arg.contains("CLAUDE_CODE_EFFORT_LEVEL")));
+    }
+
+    #[test]
+    fn fast_mode_is_merged_into_a_single_settings_argument() {
+        let fast_only = spawn_args(&SpawnOptions {
+            fast_mode: Some(true),
+            ..Default::default()
+        });
+        let pos = fast_only.iter().position(|arg| arg == "--settings").unwrap();
+        let parsed: Value = serde_json::from_str(&fast_only[pos + 1]).unwrap();
+        assert_eq!(parsed, json!({ "fastMode": true }));
+        assert_eq!(fast_only.iter().filter(|arg| *arg == "--settings").count(), 1);
+
+        let combined = spawn_args(&SpawnOptions {
+            effort: Some("high"),
+            pinned_effort: Some("high"),
+            fast_mode: Some(false),
+            ..Default::default()
+        });
+        let pos = combined.iter().position(|arg| arg == "--settings").unwrap();
+        let parsed: Value = serde_json::from_str(&combined[pos + 1]).unwrap();
+        assert_eq!(parsed, json!({ "env": { "CLAUDE_CODE_EFFORT_LEVEL": "high" }, "fastMode": false }));
+        assert_eq!(combined.iter().filter(|arg| *arg == "--settings").count(), 1);
+
+        let req = set_fast_mode("ctl-9", true);
+        assert_eq!(req["type"], "control_request");
+        assert_eq!(req["request_id"], "ctl-9");
+        assert_eq!(req["request"]["subtype"], "apply_flag_settings");
+        assert_eq!(req["request"]["settings"]["fastMode"], true);
     }
 
     #[test]

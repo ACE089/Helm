@@ -161,6 +161,8 @@
   "图表无法预览，已显示源码": ["Diagram unavailable. Showing source.","図を表示できないためソースを表示します","다이어그램을 표시할 수 없어 소스를 표시합니다"],
   "复制源码": ["Copy source","ソースをコピー","소스 복사"],
   "Mermaid 图表": ["Mermaid diagram","Mermaid 図","Mermaid 다이어그램"],
+  "图表": ["Diagram","図","다이어그램"],
+  "SVG 图表": ["SVG diagram","SVG 図","SVG 다이어그램"],
   "正在准备发送": ["Preparing to send","送信を準備中","전송 준비 중"],
   "恢复未发送的消息": ["Restore unsent message","未送信のメッセージを復元","전송하지 못한 메시지 복원"],
   "发送结果未确认，请检查会话后再决定是否重发。{error}": ["Delivery unconfirmed. Check the conversation before resending. {error}","送信結果を確認できません。再送信する前に会話をご確認ください。{error}","전송 결과를 확인할 수 없습니다. 다시 보내기 전에 대화를 확인하세요. {error}"],

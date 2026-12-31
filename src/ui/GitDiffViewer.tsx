@@ -360,6 +360,7 @@ export function InlineGitDiffPreview({
   onAfterMutate,
 }: InlineGitDiffPreviewProps) {
   const { jumpToChatTurn, showToast } = useApp.getState();
+  const diffWordHighlight = useApp((state) => state.settings.diffWordHighlight);
   const [revertingBlockKey, setRevertingBlockKey] = useState<string | null>(null);
   const hasBothStages = !readOnlySnapshot && Boolean(stagedFile && unstagedFile);
   const [stageView, setStageView] = useState<"unstaged" | "staged">(
@@ -460,9 +461,9 @@ export function InlineGitDiffPreview({
           ? attributeHunkToTurns(normWsPath, hunk, sessionTurns)
           : [],
       highlighted: highlightDiffHunkLines(hunk.lines, activeFile.path),
-      wordDiffs: computeHunkWordDiffs(hunk.lines),
+      wordDiffs: diffWordHighlight ? computeHunkWordDiffs(hunk.lines) : null,
     }));
-  }, [diffData, activeFile.path, readOnlySnapshot, sessionTurns, normWsPath]);
+  }, [diffData, activeFile.path, readOnlySnapshot, sessionTurns, normWsPath, diffWordHighlight]);
 
   const canRevertBlocks = Boolean(
     !readOnlySnapshot &&
@@ -713,6 +714,7 @@ export function InlineGitDiffPreview({
       >
         <DiffBlameProvider
           cwd={cwd}
+          tabId={tabId}
           repoRelPath={repo.relPath}
           filePath={activeFile.path}
           oldPath={diffData?.oldPath ?? activeFile.oldPath}
@@ -895,6 +897,7 @@ export function GitDiffViewer({
   const diffMode = useApp((state) => state.workspace.reviewDiffMode);
   const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
   const diffSplitRatio = useApp((state) => state.workspace.reviewDiffSplitRatio);
+  const diffWordHighlight = useApp((state) => state.settings.diffWordHighlight);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [revertingBlockKey, setRevertingBlockKey] = useState<string | null>(null);
@@ -1424,7 +1427,7 @@ export function GitDiffViewer({
       if (showSplit) {
         const splitRows = buildSplitDiffRows(hunk);
         const splitHighlight = highlightSplitDiffRows(splitRows, activeFile.path);
-        const splitWordDiffs = computeSplitWordDiffs(splitRows);
+        const splitWordDiffs = diffWordHighlight ? computeSplitWordDiffs(splitRows) : null;
         return {
           hunk,
           fp,
@@ -1438,7 +1441,7 @@ export function GitDiffViewer({
         };
       }
       const unifiedHighlight = highlightDiffHunkLines(hunk.lines, activeFile.path);
-      const unifiedWordDiffs = computeHunkWordDiffs(hunk.lines);
+      const unifiedWordDiffs = diffWordHighlight ? computeHunkWordDiffs(hunk.lines) : null;
       return {
         hunk,
         fp,
@@ -1460,6 +1463,7 @@ export function GitDiffViewer({
     readOnlySnapshot,
     sessionTurns,
     normWsPath,
+    diffWordHighlight,
   ]);
 
   // All editable runs in document order (for ArrowUp/ArrowDown run stepping!)
@@ -2627,6 +2631,7 @@ export function GitDiffViewer({
       >
         <DiffBlameProvider
           cwd={cwd}
+          tabId={tabId}
           repoRelPath={repo.relPath}
           filePath={activeFile.path}
           oldPath={diffData?.oldPath ?? activeFile.oldPath}
@@ -2784,7 +2789,7 @@ export function GitDiffViewer({
                               hunkRead ? "opacity-60 transition-opacity hover:opacity-95" : ""
                             }
                           >
-                            {showSplit && splitRows && splitWordDiffs ? (
+                            {showSplit && splitRows ? (
                               <SplitDiffView
                                 rows={splitRows}
                                 navHunkIdx={hunkIdx}

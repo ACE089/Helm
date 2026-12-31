@@ -6,6 +6,79 @@
   --nav-hover: var(--hover);
 }
 
+/* Anchor the moving edge to the trigger. Translation keeps hit testing and
+   list measurements at their natural size, even during the first frame. */
+[data-menu-state] {
+  --menu-offset: -5px;
+  animation: none;
+}
+[data-menu-state][data-placement="top"] { --menu-offset: 5px; }
+[data-menu-state="closing"] {
+  pointer-events: none;
+  opacity: 0;
+  translate: 0 var(--menu-offset);
+}
+[aria-expanded="true"] > .menu-chevron { rotate: 180deg; }
+@media (prefers-reduced-motion: no-preference) {
+  .menu-chevron { transition: rotate 180ms var(--ease-glide); }
+  [data-menu-state="open"] {
+    transition: opacity 140ms var(--ease-out), translate 185ms var(--ease-glide);
+  }
+  @starting-style {
+    [data-menu-state="open"] {
+      opacity: 0;
+      translate: 0 var(--menu-offset);
+    }
+  }
+  [data-menu-state="closing"] {
+    transition: opacity 105ms ease-in, translate 105ms ease-in;
+  }
+  /* Older WebKit versions without @starting-style. */
+  @supports not (transition-behavior: allow-discrete) {
+    [data-menu-state="open"] { animation: menu-arrive 165ms var(--ease-out); }
+  }
+}
+@keyframes menu-arrive {
+  from { opacity: 0; translate: 0 var(--menu-offset); }
+}
+
+.animated-height {
+  overflow: clip;
+  flex-shrink: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .animated-height { transition: height 190ms var(--ease-out); }
+  .animated-height[data-expanded] {
+    height: 0;
+    transition: height 190ms var(--ease-out), opacity 145ms var(--ease-out);
+  }
+  .animated-height[data-expanded="false"] {
+    opacity: 0;
+    transition-duration: 160ms, 100ms;
+  }
+  @starting-style {
+    .animated-height[data-expanded="true"] { opacity: 0; }
+  }
+}
+
+.model-picker-view {
+  display: flex;
+  flex-direction: column;
+}
+.model-picker-view:has(> [role="listbox"]) {
+  max-height: calc(var(--popover-max-height, 100vh) - 1rem);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .model-picker-view > :is([role="listbox"], [data-effort-energy]),
+  .model-picker-view [data-effort-energy] > [role="listbox"] {
+    animation: picker-view-enter 155ms var(--ease-out);
+  }
+  .model-picker-view > [data-effort-energy] { --view-shift: -5px; }
+}
+@keyframes picker-view-enter {
+  from { opacity: .45; translate: var(--view-shift, 5px) 0; }
+}
+
 /* Unified low-contrast active pill across the rail, expanded sidebar, and Settings. */
 .nav-row {
   color: var(--nav-ink);
@@ -361,7 +434,7 @@ body[data-helm-dragging="true"] .hover-highlight { opacity: 0; }
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .hover-highlight[data-slide], .selection-thumb[data-slide], .nav-row,
+  .hover-highlight, .hover-highlight[data-slide], .selection-thumb[data-slide], .nav-row,
   .sidebar-row, .sidebar-row-actions, .sidebar-row-meta, .composer-card,
   .settings-page button, .seg-track > button, .menu-option, .tab-strip-item {
     transition: none;

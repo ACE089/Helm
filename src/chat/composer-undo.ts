@@ -69,6 +69,7 @@ const MAX_DELETE_COALESCE_CHARS = 16;
 const CHIP_SENTINEL_MENTION = "\uE001";
 const CHIP_SENTINEL_QUOTE = "\uE002";
 const CHIP_SENTINEL_PASTE = "\uE003";
+const CHIP_SENTINEL_CODE_REF = "\uE004";
 
 const HORIZONTAL_PUNCTUATION_RE = /^[,.!?;:，。！？；：、]+$/;
 const HORIZONTAL_SPACE_RE = /^[ \t]+$/;
@@ -101,7 +102,7 @@ function isClauseBoundaryChar(ch: string): boolean {
 function containsChipSentinel(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
-    if (code >= 0xe001 && code <= 0xe003) return true;
+    if (code >= 0xe001 && code <= 0xe004) return true;
   }
   return false;
 }
@@ -509,6 +510,8 @@ function projectSegmentsForUndo(segments: readonly DraftSegment[]): string {
       out += `${CHIP_SENTINEL_MENTION}[${seg.attachmentId}]`;
     } else if (seg.type === "quote") {
       out += `${CHIP_SENTINEL_QUOTE}[${seg.id}:${seg.text.length}]`;
+    } else if (seg.type === "codeRef") {
+      out += `${CHIP_SENTINEL_CODE_REF}[${seg.id}:${seg.path}:${seg.startLine}-${seg.endLine}]`;
     } else {
       out += `${CHIP_SENTINEL_PASTE}[${seg.id}:${seg.text.length}]`;
     }

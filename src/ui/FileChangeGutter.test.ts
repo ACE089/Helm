@@ -1,7 +1,23 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../app-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../app-store")>();
+  const useApp = Object.assign(
+    <T>(selector: (state: ReturnType<typeof actual.useApp.getState>) => T) =>
+      selector(actual.useApp.getState()),
+    actual.useApp,
+  );
+  return { ...actual, useApp };
+});
+
+import { useApp } from "../app-store";
 import { draftGutterMarkers } from "../git/hunk-revert";
+
+afterEach(() => {
+  useApp.setState((s) => ({ settings: { ...s.settings, diffWordHighlight: true } }));
+});
 import { FileChangeGutter, GutterPreviewBody } from "./FileChangeGutter";
 import { coalesceLineSegments } from "./OverviewRuler";
 import { measureHighlightRects } from "./CodeHighlightLayer";
@@ -50,6 +66,12 @@ describe("file gutter", () => {
     expect(html).toContain("&lt;img");
     expect(html).toContain("oldLabel");
     expect(html).toContain("newLabel");
+
+    useApp.setState((s) => ({ settings: { ...s.settings, diffWordHighlight: false } }));
+    const offHtml = renderToStaticMarkup(createElement(GutterPreviewBody, { marker, language: "typescript", target: 0 }));
+    expect(offHtml).not.toContain("code-change-word");
+    expect(offHtml).toContain("oldLabel");
+    expect(offHtml).toContain("newLabel");
   });
 
   it("includes all lines of additions and removals beyond the previous preview limit", () => {

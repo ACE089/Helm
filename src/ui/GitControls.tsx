@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -9,6 +10,8 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { MenuPresence } from "./MenuPresence";
+import { HoverHighlight, isNearbyFrame, placeHighlight, rowFrame } from "./SelectionMotion";
 import { useAnchorScroll } from "./use-anchor-scroll";
 import { remoteShortName } from "../git/branch-actions";
 import { msg } from "../locale";
@@ -76,7 +79,7 @@ export function GitModal({
       if (event.key !== "Escape") return;
       if (isImeComposing(event)) return;
       // A floating .git-menu, context menu, or child modal overlay owns Escape while open.
-      if (document.querySelector(".git-menu, [data-app-context-menu], [data-modal-overlay='true']")) {
+      if (document.querySelector(".git-menu:not([inert]), [data-app-context-menu], [data-modal-overlay='true']")) {
         return;
       }
       // Allow an opt-in search input to consume the first Escape to clear its query.
@@ -96,7 +99,7 @@ export function GitModal({
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
       // Focus inside a child anchored menu or overlay (portaled outside the panel) is fine.
-      if (target.closest(".git-menu, [data-app-context-menu], [data-modal-overlay='true']")) return;
+      if (target.closest(".git-menu:not([inert]), [data-app-context-menu], [data-modal-overlay='true']")) return;
       if (panel && !panel.contains(target)) {
         const first = panel.querySelector<HTMLElement>(
           'input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
@@ -134,7 +137,7 @@ export function GitModal({
             event.key === "Enter" &&
             !event.repeat &&
             !isImeComposing(event) &&
-            !document.querySelector(".git-menu")
+            !document.querySelector(".git-menu:not([inert])")
           ) {
             event.preventDefault();
             onConfirm?.();
@@ -172,7 +175,7 @@ export function GitModal({
 // ---------------------------------------------------------------------------
 
 export interface AnchoredMenuProps {
-  anchor: HTMLButtonElement;
+  anchor: HTMLButtonElement | null;
   width?: number;
   onClose: () => void;
   children: ReactNode;
@@ -196,12 +199,23 @@ export function menuPlacement(rect: Pick<DOMRect, "left" | "top" | "bottom">, wi
 
 export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel }: AnchoredMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<ReturnType<typeof menuPlacement> | null>(null);
+  const [position, setPosition] = useState<{
+    anchor: HTMLButtonElement;
+    placement: "top" | "bottom";
+    style: ReturnType<typeof menuPlacement>;
+  } | null>(null);
   useAnchorScroll(anchor, onClose);
 
   // Anchor one edge so filtering the results never flips the menu mid-search.
   useLayoutEffect(() => {
-    const compute = () => setPos(menuPlacement(anchor.getBoundingClientRect(), width, window.innerWidth, window.innerHeight));
+    if (!anchor) {
+      setPosition(null);
+      return;
+    }
+    const compute = () => {
+      const style = menuPlacement(anchor.getBoundingClientRect(), width, window.innerWidth, window.innerHeight);
+      setPosition({ anchor, style, placement: "bottom" in style ? "top" : "bottom" });
+    };
     compute();
     const observer = new ResizeObserver(compute);
     observer.observe(anchor.closest(".git-modal") ?? anchor);
@@ -212,18 +226,20 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
     };
   }, [anchor, width]);
 
-  // `autoFocus` on inputs inside the menu fires while `visibility: hidden` (before `pos` is ready)
-  // and is ignored by browsers; focus the search input once the menu becomes visible.
+  const pos = anchor && position?.anchor === anchor ? position : null;
+
+  // A fast reopen can reuse an exiting input, so autoFocus alone is insufficient.
   const menuVisible = pos !== null;
-  useEffect(() => {
-    if (!menuVisible) return;
+  useLayoutEffect(() => {
+    if (!anchor || !menuVisible) return;
     const el = ref.current;
     if (!el || el.contains(document.activeElement)) return;
     const field = el.querySelector<HTMLElement>(".git-menu-search input, [role=option]:not(:disabled)");
     field?.focus({ preventScroll: true });
-  }, [menuVisible]);
+  }, [anchor, menuVisible]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!anchor) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (isImeComposing(event)) return;
@@ -245,19 +261,23 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
     };
   }, [anchor, onClose]);
 
-  return createPortal(
-    <div
-      ref={ref}
-      role="menu"
-      aria-label={ariaLabel}
-      className="git-menu"
-      style={pos ?? { width, visibility: "hidden" }}
-      onKeyDown={(event) => event.stopPropagation()}
-      onMouseDown={(event) => event.stopPropagation()}
-    >
-      {children}
-    </div>,
-    document.body,
+  return (
+    <MenuPresence portal>
+      {anchor && pos ? (
+        <div
+          ref={ref}
+          role="menu"
+          aria-label={ariaLabel}
+          className="git-menu"
+          data-placement={pos.placement}
+          style={pos.style}
+          onKeyDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          {children}
+        </div>
+      ) : null}
+    </MenuPresence>
   );
 }
 
@@ -285,62 +305,102 @@ export interface RefListProps {
 
 export function RefOptionList({ options, activeIndex, onPick, onHover, emptyHint }: RefListProps) {
   const listRef = useRef<HTMLDivElement>(null);
-
+  const highlightRef = useRef<HTMLSpanElement>(null);
+  const previous = useRef<{ frame: ReturnType<typeof rowFrame>; firstKey?: string; count: number } | null>(null);
   const hovered = useRef<number | null>(null);
   const firstKey = options[0]?.key;
+  const activeKey = options[activeIndex]?.key;
+  const count = options.length;
   useLayoutEffect(() => {
     // Moving across a partially visible row should never pull the list under the pointer.
     const fromPointer = hovered.current === activeIndex;
     hovered.current = null;
-    if (fromPointer) return;
-    if (activeIndex === 0 && listRef.current) {
-      listRef.current.scrollTop = 0;
+    const list = listRef.current;
+    const layer = highlightRef.current;
+    const active = list?.querySelector<HTMLElement>(`[data-ref-index="${activeIndex}"]`);
+    if (!list || !layer || !active) {
+      previous.current = null;
       return;
     }
-    const active = listRef.current?.querySelector<HTMLElement>('[data-active="true"]');
-    active?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex, firstKey, options.length]);
+    if (!fromPointer) {
+      if (activeIndex === 0) list.scrollTop = 0;
+      else active.scrollIntoView({ block: "nearest" });
+    }
 
-  let lastGroup: string | undefined;
-  const groups: { group?: string; option: RefOption; index: number }[] = [];
-  options.forEach((option, index) => {
-    groups.push({ group: option.group === lastGroup ? undefined : option.group, option, index });
-    lastGroup = option.group;
-  });
+    const sync = (allowSlide: boolean) => {
+      const frame = rowFrame(list, active);
+      const last = previous.current;
+      const before = last?.frame;
+      const sameList = last && last.firstKey === firstKey && last.count === count;
+      if (sameList && before && frame.x === before.x && frame.y === before.y &&
+        frame.width === before.width && frame.height === before.height) return;
+      placeHighlight(layer, frame, Boolean(allowSlide && sameList && isNearbyFrame(last.frame, frame)));
+      previous.current = { frame, firstKey, count };
+    };
+    sync(true);
+    const observer = new ResizeObserver(() => sync(false));
+    observer.observe(list);
+    observer.observe(active);
+    return () => observer.disconnect();
+  }, [activeIndex, activeKey, firstKey, count]);
+
+  const optionIndex = (target: EventTarget) => {
+    const button = (target as Element).closest<HTMLButtonElement>("button[data-ref-index]");
+    return button && !button.disabled ? Number(button.dataset.refIndex) : -1;
+  };
   return (
-    <div ref={listRef} className="git-menu-list" role="listbox">
+    <div
+      ref={listRef}
+      className="git-menu-list"
+      role="listbox"
+      onMouseMove={onHover && (event => {
+        const index = optionIndex(event.target);
+        if (index < 0 || index === activeIndex) return;
+        hovered.current = index;
+        onHover(index);
+      })}
+      onClick={event => {
+        const option = options[optionIndex(event.target)];
+        if (option) onPick(option);
+      }}
+    >
+      {!onHover && activeIndex < 0 ? <HoverHighlight selector=".git-menu-item" /> : (
+        <span ref={highlightRef} className="hover-highlight" hidden={activeKey === undefined} data-visible="" aria-hidden="true" />
+      )}
       {options.length === 0 && (
         <div className="px-2.5 py-4 text-center text-ui-xs text-muted">
           {emptyHint ?? msg("没有匹配项")}
         </div>
       )}
-      {groups.map(({ group, option, index }) => (
-        <div key={option.key}>
-          {group && <div className="git-menu-caption">{group}</div>}
-          <button
-            type="button"
-            role="option"
-            aria-selected={option.tick === true}
-            disabled={option.disabled}
-            data-active={index === activeIndex}
-            onMouseMove={() => {
-              if (!onHover || index === activeIndex) return;
-              hovered.current = index;
-              onHover(index);
-            }}
-            onClick={() => onPick(option)}
-            title={option.label}
-            className="git-menu-item"
-          >
-            <span className="git-menu-tick">{option.tick && <IconCheck size={11} />}</span>
-            <span className="git-menu-label font-mono">{option.label}</span>
-            {option.trailing && <span className="git-menu-trail">{option.trailing}</span>}
-          </button>
-        </div>
-      ))}
+      <RefOptionRows options={options} />
     </div>
   );
 }
+
+// The active row moves on every pointer crossing. Keep the potentially large
+// ref list stable and handle activation on its parent, including keyboard clicks.
+const RefOptionRows = memo(function RefOptionRows({ options }: { options: RefOption[] }) {
+  return options.map((option, index) => (
+    <div key={option.key}>
+      {option.group && option.group !== options[index - 1]?.group && (
+        <div className="git-menu-caption">{option.group}</div>
+      )}
+      <button
+        type="button"
+        role="option"
+        aria-selected={option.tick === true}
+        disabled={option.disabled}
+        data-ref-index={index}
+        title={option.label}
+        className="git-menu-item"
+      >
+        <span className="git-menu-tick">{option.tick && <IconCheck size={11} />}</span>
+        <span className="git-menu-label font-mono">{option.label}</span>
+        {option.trailing && <span className="git-menu-trail">{option.trailing}</span>}
+      </button>
+    </div>
+  ));
+});
 
 export function filterRefOptions<T extends RefOption>(options: T[], query: string): T[] {
   const q = query.trim().toLowerCase();

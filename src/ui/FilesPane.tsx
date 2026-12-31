@@ -27,6 +27,9 @@ import { formatDisplayPath } from "../git/path-format";
 import type { PersistedOpenFileTab } from "../persistence";
 import { startColumnDrag } from "./column-drag";
 import { useWorkbenchLayout } from "./use-workbench-layout";
+import { formatCodeRefText, type CodeRefData } from "../chat/composer-model";
+import { CodeRefChipIcon } from "./CodeRefChip";
+import { joinAbsoluteFilePath, resolveFileCodeRefContext } from "./code-ref-context";
 import { isImeComposing, useImeGuard, type ImeKeyEventLike } from "./ime";
 import {
   IconAlertCircle,
@@ -1936,6 +1939,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     top: number;
     blameEntry: BlameLineEntry | null;
     selection: string;
+    codeRef: CodeRefData | null;
   } | null>(null);
   const deferredFindQuery = useDeferredValue(findQuery);
   const isTransitioningFile = Boolean(
@@ -3335,18 +3339,26 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         ? (blameEntries?.[Number(blameEl.dataset.blameLine) - 1] ?? null)
         : null;
 
-      const selection = typeof window !== "undefined" ? window.getSelection() : null;
-      const selected =
-        virtualSelectAllRef.current && !wrapLinesRef.current && virtualRangeRef.current.virtualized
-          ? codeLines.join("\n")
-          : selection?.anchorNode && codeContainerRef.current?.contains(selection.anchorNode)
-            ? selection.toString()
-            : "";
+      const fullPath = isExternal || isVirtualDep ? displayPath : joinAbsoluteFilePath(cwd, rawDisplayPath);
+      const resolved = resolveFileCodeRefContext({
+        fullPath,
+        rawText: activeEditorText,
+        codeLines,
+        editable: isEditable,
+        editableSelection: editorSurfaceRef.current?.getSelectionRange() ?? null,
+        virtualSelectAll:
+          virtualSelectAllRef.current && !wrapLinesRef.current && virtualRangeRef.current.virtualized,
+        container: codeContainerRef.current,
+        domSelection: typeof window !== "undefined" ? window.getSelection() : null,
+        eventTarget: target,
+        fallbackLine: cursorStatus?.line ?? null,
+      });
 
       const itemCount =
         (canBlame && onToggleBlame ? 1 : 0) +
         (blameOpen && onRefreshBlame ? 1 : 0) +
         (blameEntry?.committed ? 2 : 0) +
+        (resolved.codeRef ? 2 : 0) +
         3;
       if (itemCount === 0) return;
 
@@ -3360,14 +3372,35 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       const pos = clampContextMenuPosition(
         event.clientX,
         event.clientY,
-        192,
+        204,
         menuHeight,
         vw,
         vh,
       );
-      setCodeContextMenu({ ...pos, blameEntry, selection: selected });
+      setCodeContextMenu({
+        ...pos,
+        blameEntry,
+        selection: resolved.selectedText,
+        codeRef: resolved.codeRef,
+      });
     },
-    [blameEntries, blameOpen, canBlame, clearReferenceHover, codeLines, onRefreshBlame, onToggleBlame],
+    [
+      activeEditorText,
+      blameEntries,
+      blameOpen,
+      canBlame,
+      clearReferenceHover,
+      codeLines,
+      cursorStatus?.line,
+      cwd,
+      displayPath,
+      isEditable,
+      isExternal,
+      isVirtualDep,
+      onRefreshBlame,
+      onToggleBlame,
+      rawDisplayPath,
+    ],
   );
 
   const openBlamePopover = useCallback(
@@ -4690,7 +4723,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
             role="menu"
             aria-label={msg("代码操作菜单")}
             style={{ top: codeContextMenu.top, left: codeContextMenu.left }}
-            className="popover-panel fixed z-50 flex w-[192px] flex-col gap-0.5 p-1"
+            className="popover-panel fixed z-50 flex w-[204px] flex-col gap-0.5 p-1"
             onContextMenu={(event) => event.preventDefault()}
           >
             <button type="button" role="menuitem" disabled={!codeContextMenu.selection}
@@ -4699,6 +4732,41 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               <IconCopy size={13.5} className="text-muted" />
               <span>{msg("复制")}</span>
             </button>
+            {codeContextMenu.codeRef && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const ref = codeContextMenu.codeRef;
+                    setCodeContextMenu(null);
+                    if (!ref) return;
+                    useApp.getState().insertCodeRefIntoDraft(ref, tabId);
+                  }}
+                  className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                >
+                  <IconPlus size={13.5} className="text-muted" />
+                  <span>{msg("添加到对话")}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const ref = codeContextMenu.codeRef;
+                    setCodeContextMenu(null);
+                    if (!ref) return;
+                    const formatted = formatCodeRefText(ref.path, ref.startLine, ref.endLine);
+                    void writeClipboardText(formatted).then((ok) => {
+                      if (ok) useApp.getState().showToast(msg("已复制代码位置"), "info");
+                    });
+                  }}
+                  className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                >
+                  <CodeRefChipIcon size={13.5} className="text-muted" />
+                  <span>{msg("复制代码位置")}</span>
+                </button>
+              </>
+            )}
             {canBlame && onToggleBlame && (
               <button
                 type="button"

@@ -49,6 +49,7 @@
 }
 
 .branch-tabs {
+  position: relative;
   display: inline-flex;
   height: 32px;
   flex-shrink: 0;
@@ -80,7 +81,14 @@
   color: var(--ink-strong);
 }
 
-.branch-tabs > button[aria-selected="true"]::after {
+.branch-tabs > .selection-underline {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.branch-tabs > .selection-underline::after {
   content: "";
   position: absolute;
   right: 0;
@@ -826,6 +834,8 @@
 /* Scroll container */
 
 .branch-scroll {
+  position: relative;
+  isolation: isolate;
   min-height: 0;
   flex: 1;
   overflow-y: auto;
@@ -842,7 +852,7 @@
   transition: background 140ms var(--ease-out);
 }
 
-.branch-commit-item + .branch-commit-item > .branch-commit:not([data-expanded="true"])::before {
+.branch-commit-item + .branch-commit-item > .branch-commit::before {
   content: "";
   display: block;
   margin: 0 10px;
@@ -850,9 +860,10 @@
   background: var(--line);
 }
 
+.branch-commit-item > .branch-commit[data-expanded="true"]::before,
 .branch-commit-item:has(> .branch-commit[data-expanded="true"]) + .branch-commit-item > .branch-commit::before,
 .branch-commit-item:has(> .branch-history-divider) > .branch-commit::before {
-  display: none;
+  opacity: 0;
 }
 
 .branch-history-divider {
@@ -894,9 +905,7 @@
 }
 
 .branch-commit[data-expanded="true"] {
-  margin: 4px 0 8px;
   background: color-mix(in srgb, var(--ink) 2.4%, transparent);
-  padding-bottom: 6px;
 }
 
 [data-theme="dark"] .branch-commit[data-expanded="true"] {
@@ -922,14 +931,6 @@
   cursor: pointer;
   user-select: none;
   transition: background 100ms var(--ease-out);
-}
-
-.branch-commit-row:hover {
-  background: var(--hover);
-}
-
-.branch-commit[data-expanded="true"] > .branch-commit-row:hover {
-  background: color-mix(in srgb, var(--ink) 3.5%, transparent);
 }
 
 .branch-commit-row:focus-visible,
@@ -1059,6 +1060,10 @@
   grid-area: chevron;
 }
 
+.branch-commit-row[aria-expanded="true"] > .branch-commit-chevron {
+  rotate: 90deg;
+}
+
 .branch-commit-body {
   margin: 0 10px 6px 54px;
   max-height: 144px;
@@ -1159,7 +1164,7 @@
 }
 
 .branch-commit-detail {
-  padding: 0 6px 2px 12px;
+  padding: 0 6px 8px 12px;
 }
 
 .branch-inline-action {
@@ -1185,6 +1190,8 @@
 /* File list */
 
 .branch-files {
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -1207,10 +1214,6 @@
   gap: 2px;
   border-radius: 8px;
   transition: background 100ms var(--ease-out);
-}
-
-.branch-file:hover {
-  background: var(--hover);
 }
 
 .branch-file[data-selected="true"] {
@@ -1410,6 +1413,39 @@
 
 .branch-stream-file-body {
   min-width: 0;
+}
+
+/* Keep the list on a single layer when it arrives. Filtering or appending
+   another page should not replay the entrance for individual commits. */
+@media (prefers-reduced-motion: no-preference) {
+  .branch-tabs > .selection-underline[data-slide="true"] {
+    transition: transform 195ms var(--ease-glide), width 185ms var(--ease-glide);
+  }
+
+  .branch-commit-chevron { transition: rotate 180ms var(--ease-glide); }
+  .branch-commit::before { transition: opacity 140ms var(--ease-out); }
+  .branch-scroll[data-view="history"] { animation: branch-list-enter 175ms var(--ease-out); }
+  .branch-files, .branch-single-ref, .branch-compare-bar, .branch-compare-tip-main,
+  .branch-picker-card-value { animation: branch-content-enter 155ms var(--ease-out); }
+
+  .branch-compare-graph-branch {
+    stroke-dasharray: 1;
+    animation: branch-trace 260ms var(--ease-out);
+  }
+
+  .branch-compare-swap:enabled:active { scale: .93; }
+}
+
+@keyframes branch-trace {
+  from { stroke-dashoffset: 1; }
+}
+
+@keyframes branch-list-enter {
+  from { opacity: .45; translate: 0 4px; }
+}
+
+@keyframes branch-content-enter {
+  from { opacity: .45; translate: 0 2px; }
 }
 
 /* Glass material integration */

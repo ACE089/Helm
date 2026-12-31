@@ -285,9 +285,11 @@ function drawParticleFrame(
 
 export function EffortBoltIcon({
   size = 15,
+  filled = false,
   className,
 }: {
   size?: number;
+  filled?: boolean;
   className?: string;
 }) {
   return (
@@ -295,7 +297,7 @@ export function EffortBoltIcon({
       width={size}
       height={size}
       viewBox="0 0 24 24"
-      fill="none"
+      fill={filled ? "currentColor" : "none"}
       stroke="currentColor"
       strokeWidth={1.8}
       strokeLinecap="round"
@@ -630,10 +632,6 @@ export function EffortParticleSlider({
       ? "linear-gradient(90deg, #1d4ed8 0%, #3b4fe4 35%, #6366f1 65%, #a855f7 100%)"
       : "linear-gradient(90deg, #1d4ed8 0%, #3b4fe4 38%, #6366f1 68%, #9333ea 100%)";
 
-  const boltColorClass = fastActive
-    ? "text-[#8b5cf6]"
-    : "text-muted";
-
   const thumbGlowAlpha = (0.10 + energy * 0.18).toFixed(2);
   const thumbShadow = dragIndex !== null
     ? "0 2px 8px rgb(15 23 42 / 0.32), 0 0 14px rgb(139 92 246 / 0.56)"
@@ -658,19 +656,6 @@ export function EffortParticleSlider({
         >
           {currentLabel}
         </span>
-        {showFastToggle && (
-          <button
-            type="button"
-            onClick={onToggleFast}
-            disabled={disabled || !onToggleFast}
-            aria-pressed={fastActive}
-            title={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
-            aria-label={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
-            className={`flex h-[26px] w-[26px] items-center justify-center rounded-md transition-colors hover:bg-hover ${boltColorClass}`}
-          >
-            <EffortBoltIcon size={15.5} />
-          </button>
-        )}
         {onReset && !(compact && resetDisabled) && (
           <button
             type="button"
@@ -831,23 +816,55 @@ export function EffortParticleSlider({
         </div>
       )}
 
-      {subtitle && (
-        <div className="border-t border-line pt-1.5">
-          {onSubtitleClick ? (
+      {(showFastToggle || subtitle) && (
+        <div className="flex flex-col gap-0.5 border-t border-line pt-1.5">
+          {showFastToggle && (
             <button
               type="button"
-              disabled={disabled}
-              onClick={onSubtitleClick}
-              title={msg("切换模型 · {model}", { model: subtitle })}
-              aria-label={msg("切换模型（当前 {model}）", { model: subtitle })}
-              className="flex h-7 w-full items-center gap-1 rounded-lg px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+              onClick={onToggleFast}
+              disabled={disabled || !onToggleFast}
+              aria-pressed={fastActive}
+              title={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
+              aria-label={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
+              className="flex h-7 w-full items-center gap-1.5 rounded-lg px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50"
             >
-              <span className="mr-auto shrink-0">{msg("模型")}</span>
-              <span className="truncate text-ink">{subtitle}</span>
-              <IconChevronRight size={13} />
+              <EffortBoltIcon
+                size={13.5}
+                filled={fastActive}
+                className={fastActive ? "text-[#8b5cf6]" : "text-muted"}
+              />
+              <span className="mr-auto shrink-0">{msg("快速模式")}</span>
+              <span
+                aria-hidden="true"
+                className={`relative inline-flex h-[16px] w-[28px] shrink-0 items-center rounded-full transition-colors ${
+                  fastActive ? "bg-[#8b5cf6]" : "bg-[color-mix(in_srgb,var(--ink)_18%,transparent)]"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform motion-reduce:transition-none ${
+                    fastActive ? "translate-x-[14px]" : "translate-x-[2px]"
+                  }`}
+                />
+              </span>
             </button>
-          ) : (
-            <div className="truncate px-1.5 py-1 text-ui-sm text-muted">{subtitle}</div>
+          )}
+          {subtitle && (
+            onSubtitleClick ? (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={onSubtitleClick}
+                title={msg("切换模型 · {model}", { model: subtitle })}
+                aria-label={msg("切换模型（当前 {model}）", { model: subtitle })}
+                className="flex h-7 w-full items-center gap-1 rounded-lg px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <span className="mr-auto shrink-0">{msg("模型")}</span>
+                <span className="truncate text-ink">{subtitle}</span>
+                <IconChevronRight size={13} />
+              </button>
+            ) : (
+              <div className="truncate px-1.5 py-1 text-ui-sm text-muted">{subtitle}</div>
+            )
           )}
         </div>
       )}

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useApp } from "../app-store";
 import type { DiffLine } from "../chat/tool-summary";
-import { applyWordHighlightsToHtml, computeWordDiff, type TextRange } from "../git/word-diff";
+import { applyWordHighlightsToHtml, computeBlockWordDiffs, type TextRange } from "../git/word-diff";
 import { startDragSelectionAutoScroll } from "./drag-selection-scroll";
 
 export interface SimpleDiffPreProps {
@@ -32,13 +33,15 @@ function computeSimpleWordDiffs(lines: readonly DiffLine[]): (TextRange[] | null
       i += 1;
     }
 
-    const paired = Math.min(delIndices.length, addIndices.length);
-    for (let k = 0; k < paired; k += 1) {
-      const delIdx = delIndices[k];
-      const addIdx = addIndices[k];
-      const diff = computeWordDiff(lines[delIdx].text, lines[addIdx].text);
-      if (diff.delRanges.length > 0) result[delIdx] = diff.delRanges;
-      if (diff.addRanges.length > 0) result[addIdx] = diff.addRanges;
+    const matched = computeBlockWordDiffs(
+      delIndices.map((idx) => lines[idx].text),
+      addIndices.map((idx) => lines[idx].text),
+    );
+    for (let k = 0; k < delIndices.length; k += 1) {
+      if (matched.del[k]) result[delIndices[k]] = matched.del[k];
+    }
+    for (let k = 0; k < addIndices.length; k += 1) {
+      if (matched.add[k]) result[addIndices[k]] = matched.add[k];
     }
 
     if (delIndices.length === 0 && addIndices.length === 0) {
@@ -62,13 +65,14 @@ export function SimpleDiffPre({
   className = "",
   contentClassName = "",
 }: SimpleDiffPreProps) {
+  const diffWordHighlight = useApp((s) => s.settings.diffWordHighlight);
   const preRef = useRef<HTMLPreElement>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => { dragCleanupRef.current?.(); }, []);
 
   const wordDiffs = useMemo(
-    () => (tintRowBackground ? computeSimpleWordDiffs(lines) : []),
-    [lines, tintRowBackground],
+    () => (tintRowBackground && diffWordHighlight ? computeSimpleWordDiffs(lines) : []),
+    [lines, tintRowBackground, diffWordHighlight],
   );
 
   return (

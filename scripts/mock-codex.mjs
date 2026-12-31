@@ -20,6 +20,8 @@ let sidePermission;
 let probeCount = 0;
 const skillsOnly = process.env.MOCK_CODEX_SKILLS_ONLY === "1";
 const hasSkills = skillsOnly || process.env.MOCK_CODEX_SKILLS === "1";
+const fastCase = process.env.MOCK_CODEX_FAST === "1";
+let recordedServiceTier;
 const notify = (method, data) => send({ method, params: { threadId, turnId, ...data } });
 const finish = status => {
   activeTurn = false;
@@ -62,8 +64,14 @@ for await (const line of createInterface({input: process.stdin})) {
       case "model/list": {
         const titles = titleCase && titleCase !== "none" ? [{model:"gpt-6-luna"}] : [];
         if (titles.length && titleCase !== "missing") titles.push({model:"gpt-5.6-luna"});
+        const fastFields = fastCase
+          ? { serviceTiers: [{ id: "fast", name: "Fast", description: "Faster responses" }], defaultServiceTier: null }
+          : {};
+        const extraFastModels = fastCase
+          ? [{ model: "plain", displayName: "Plain", isDefault: false, inputModalities: ["text"], defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }], serviceTiers: [] }]
+          : [];
         const models = () => reply({data:[{model:"demo",displayName:"Demo",isDefault:true,inputModalities:["text","image"],
-          defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"ultra"}]}, ...titles]});
+          defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"ultra"}], ...fastFields}, ...extraFastModels, ...titles]});
         if (process.env.MOCK_RESUME_BARRIER) pendingModels = models;
         else models();
         break;
@@ -219,7 +227,8 @@ for await (const line of createInterface({input: process.stdin})) {
           assert.equal(p.approvalsReviewer,"user");
           assert.equal(p.excludeTurns,true);
         }
-        reply({thread:{id:threadId,historyMode:"paginated"},model:"demo",reasoningEffort:"medium"});
+        if (fastCase) recordedServiceTier = p.serviceTier ?? null;
+        reply({thread:{id:threadId,historyMode:"paginated"},model:p.model ?? "demo",reasoningEffort:"medium",...(fastCase ? {serviceTier:recordedServiceTier} : {})});
         // Hold the model list until the resume request arrives, then reply out of order.
         if (method === "thread/resume") pendingModels?.();
         break;
@@ -286,6 +295,14 @@ for await (const line of createInterface({input: process.stdin})) {
           assert.deepEqual(p.input[1], {type:"skill",name:"test-skill",path:"/mock/skills/test-skill/SKILL.md"});
           reply({turn:{id:"skill-turn"}});
           turnId = "skill-turn";
+          finish("completed");
+          break;
+        }
+        if (fastCase && text.startsWith("check-tier-")) {
+          const expected = text === "check-tier-fast" ? "fast" : text === "check-tier-default" ? null : undefined;
+          assert.equal(p.serviceTier, expected);
+          reply({turn:{id:text}});
+          turnId = text;
           finish("completed");
           break;
         }

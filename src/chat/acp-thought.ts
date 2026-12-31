@@ -169,9 +169,89 @@ export function isAcpThoughtConfigId(id: string): boolean {
   return id === "thought_level" || id === "thinking" || id === "reasoning_effort" || id === "effort";
 }
 
+export function isAcpFastConfigId(id: string): boolean {
+  return id === "service_tier" || id === "fast_mode" || id === "speed" || id === "fast";
+}
+
 export function acpOptionCategory(option: AcpConfigOption): string {
   const raw = (option.category ?? option.id).trim().toLowerCase();
-  return isAcpThoughtConfigId(raw) ? "thought_level" : raw;
+  if (isAcpThoughtConfigId(raw)) return "thought_level";
+  if (isAcpFastConfigId(raw)) return "service_tier";
+  return raw;
+}
+
+export function findModelSupportsFast(params: {
+  modelValue?: string;
+  modelName?: string;
+  modelCapabilities?: readonly HarnessModelCapability[];
+}): boolean | null {
+  const normId = normalizeKey(params.modelValue);
+  const normName = normalizeKey(params.modelName);
+  const capabilities = params.modelCapabilities;
+  if (!capabilities?.length) return null;
+  const match =
+    (normId ? capabilities.find((cap) => normalizeKey(cap.id) === normId) : undefined) ??
+    (normName ? capabilities.find((cap) => normalizeKey(cap.name) === normName) : undefined);
+  if (!match) return null;
+  return Boolean(match.supportsFast);
+}
+
+export interface AcpFastModeState {
+  supported: boolean;
+  active: boolean;
+  configId: string;
+  onValue: string;
+  offValue: string;
+}
+
+export function resolveAcpFastState(params: {
+  harness: HarnessId;
+  live: boolean;
+  sameSessionModel?: boolean;
+  modelValue?: string;
+  modelName?: string;
+  rawFastOption?: AcpConfigOption;
+  acpConfig?: Readonly<Record<string, string>>;
+  modelCapabilities?: readonly HarnessModelCapability[];
+}): AcpFastModeState {
+  const opt = params.rawFastOption;
+  const capSupports = findModelSupportsFast({
+    modelValue: params.modelValue,
+    modelName: params.modelName,
+    modelCapabilities: params.modelCapabilities,
+  });
+
+  const choices = opt?.options ?? [];
+  const fastChoice = choices.find((c) => /^(?:fast|on|true|enabled)$/i.test(c.value.trim()));
+  const offChoice = choices.find((c) => /^(?:default|standard|normal|off|false|disabled)$/i.test(c.value.trim()));
+
+  const onValue = fastChoice?.value ?? "fast";
+  const offValue = offChoice?.value ?? "default";
+  const configId = opt?.id ?? "service_tier";
+
+  const liveReported = Boolean(params.live && params.sameSessionModel !== false && opt && fastChoice);
+  const supported = liveReported
+    ? true
+    : capSupports !== null
+      ? capSupports
+      : Boolean(opt && fastChoice);
+
+  if (!supported) {
+    return { supported: false, active: false, configId, onValue, offValue };
+  }
+
+  const rawValue = liveReported
+    ? opt!.currentValue
+    : (params.acpConfig?.[configId] ??
+        params.acpConfig?.service_tier ??
+        (params.sameSessionModel !== false ? opt?.currentValue : undefined) ??
+        offValue);
+
+  const active =
+    rawValue.trim().toLowerCase() === onValue.trim().toLowerCase() ||
+    /^(?:fast|on|true|enabled)$/i.test(rawValue.trim());
+
+  return { supported: true, active, configId, onValue, offValue };
 }
 
 export function findAcpConfigOption(

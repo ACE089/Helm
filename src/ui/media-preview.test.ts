@@ -20,6 +20,7 @@ import {
   MIN_ZOOM,
   clampZoomScale,
   computeActualSizeScale,
+  computeClickZoomScale,
   computeDoubleClickScale,
   computeEffectiveZoomPercent,
   computeFitScale,
@@ -149,6 +150,14 @@ describe("MediaLightbox zoom, pan, navigation, and helpers", () => {
 
     // Large image bounds allow reaching 800% actual pixels.
     expect(computeZoomBounds(0.5).max).toBe(16);
+
+    // Chrome-style single-click focal zoom: fits large images to 1:1, magnifies near-1:1 to 2x,
+    // and resets any zoomed/shrunk state back to fit (1).
+    expect(computeClickZoomScale(1, 0.5)).toBeCloseTo(2);
+    expect(computeClickZoomScale(1, 0.9)).toBe(2);
+    expect(computeClickZoomScale(1, 1)).toBe(2);
+    expect(computeClickZoomScale(2, 0.5)).toBe(1);
+    expect(computeClickZoomScale(0.5, 1)).toBe(1);
   });
 
   it("zooms around the cursor point and resets pan when returning to fit or zooming out", () => {

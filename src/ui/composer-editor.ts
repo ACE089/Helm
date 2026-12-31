@@ -124,9 +124,22 @@ export function isPasteChipNode(node: Node | null | undefined): boolean {
   return Boolean(el.classList?.contains("paste-chip") || el.dataset?.pasteId);
 }
 
-export function isInlineChipNode(node: Node | null | undefined): boolean {
-  return isMentionChipNode(node) || isQuoteChipNode(node) || isPasteChipNode(node);
+export function isCodeRefChipNode(node: Node | null | undefined): boolean {
+  if (!node || node.nodeType !== ELEMENT_NODE) return false;
+  const el = node as HTMLElement;
+  return Boolean(el.classList?.contains("code-ref-chip") || el.dataset?.codeRefId);
 }
+
+export function isInlineChipNode(node: Node | null | undefined): boolean {
+  return (
+    isMentionChipNode(node) ||
+    isQuoteChipNode(node) ||
+    isPasteChipNode(node) ||
+    isCodeRefChipNode(node)
+  );
+}
+
+export const INLINE_CHIP_SELECTOR = ".mention-chip, .quote-chip, .paste-chip, .code-ref-chip";
 
 function isBlockElement(el: HTMLElement): boolean {
   return el.nodeName === "DIV" || el.nodeName === "P";
@@ -271,6 +284,23 @@ export function parseDomToSegments(
             type: "paste",
             id,
             text,
+          });
+        }
+        continue;
+      }
+
+      if (isCodeRefChipNode(el)) {
+        const id = el.dataset.codeRefId || "";
+        const path = el.dataset.codeRefPath || "";
+        const startLine = Number(el.dataset.codeRefStart || "0");
+        const endLine = Number(el.dataset.codeRefEnd || el.dataset.codeRefStart || "0");
+        if (path && Number.isSafeInteger(startLine) && startLine >= 1) {
+          raw.push({
+            type: "codeRef",
+            id,
+            path,
+            startLine,
+            endLine: Number.isSafeInteger(endLine) && endLine >= startLine ? endLine : startLine,
           });
         }
         continue;
@@ -441,46 +471,6 @@ export function insertPlainTextAtRange(
   return { usedNative: false, fallbackNode: textNode };
 }
 
-function hasSpaceImmediatelyBeforeCaret(sel: Selection | null): boolean {
-  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return true;
-  const range = sel.getRangeAt(0);
-  if (range.startContainer.nodeType === TEXT_NODE) {
-    const text = range.startContainer.textContent ?? "";
-    const ch = range.startOffset > 0 ? text[range.startOffset - 1] : "";
-    return ch === " " || ch === "\u00A0";
-  }
-  if (range.startContainer.nodeType === ELEMENT_NODE && range.startOffset > 0) {
-    const prev = range.startContainer.childNodes[range.startOffset - 1];
-    if (prev && prev.nodeType === TEXT_NODE) {
-      const text = prev.textContent ?? "";
-      const ch = text.length > 0 ? text[text.length - 1] : "";
-      return ch === " " || ch === "\u00A0";
-    }
-    return false;
-  }
-  return true;
-}
-
-function countMentionChips(editor: HTMLElement, attachmentId: string): number {
-  let count = 0;
-  for (const el of Array.from(editor.querySelectorAll<HTMLElement>(".mention-chip"))) {
-    if ((el.dataset.attachmentId || el.dataset.mentionId || "") === attachmentId) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-function countPasteChips(editor: HTMLElement, pasteId: string): number {
-  let count = 0;
-  for (const el of Array.from(editor.querySelectorAll<HTMLElement>(".paste-chip"))) {
-    if ((el.dataset.pasteId || "") === pasteId) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 function findEnclosingChip(editor: HTMLElement, node: Node | null): HTMLElement | null {
   let cur: Node | null = node;
   while (cur && cur !== editor) {
@@ -492,43 +482,36 @@ function findEnclosingChip(editor: HTMLElement, node: Node | null): HTMLElement 
   return null;
 }
 
-function ensureCaretOutsideChip(
+/**
+ * Insert an inline chip directly via DOM Range rather than `execCommand("insertHTML")`.
+ * WebKit/WKWebView's `insertHTML` splits enclosing lines/blocks when inserting
+ * `contenteditable="false"` `inline-flex` spans (causing unexpected line breaks).
+ * Undo/redo is managed by `SmartUndoHistory`, so direct DOM insertion keeps chips
+ * strictly inline and places the caret reliably right after the trailing space.
+ */
+function insertInlineChipDirect(
   editor: HTMLElement,
-  sel: Selection | null,
+  range: Range,
+  chipElement: HTMLSpanElement,
   doc: Document,
-): void {
-  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return;
-  const cur = sel.getRangeAt(0);
-  const chip = findEnclosingChip(editor, cur.startContainer);
-  if (!chip || !chip.parentNode || typeof doc.createRange !== "function") return;
-  const fixed = doc.createRange();
-  const next = chip.nextSibling;
-  if (
-    next &&
-    next.nodeType === TEXT_NODE &&
-    /^[ \u00A0]/.test(next.textContent ?? "")
-  ) {
-    fixed.setStart(next, 1);
-  } else {
-    fixed.setStartAfter(chip);
+  win: Window,
+): { usedNative: boolean; fallbackSpace?: Text } {
+  editor.focus();
+  const sel = win.getSelection?.() ?? null;
+  applySelectionRange(sel, range);
+  range.deleteContents();
+  const space = doc.createTextNode(" ");
+  const frag = doc.createDocumentFragment();
+  frag.appendChild(chipElement);
+  frag.appendChild(space);
+  range.insertNode(frag);
+  if (sel && typeof doc.createRange === "function") {
+    const caret = doc.createRange();
+    caret.setStart(space, space.length);
+    caret.collapse(true);
+    applySelectionRange(sel, caret);
   }
-  fixed.collapse(true);
-  applySelectionRange(sel, fixed);
-}
-
-function countChipsInRange(range: Range, selector: string, attachmentId?: string): number {
-  if (range.collapsed || typeof range.cloneContents !== "function") return 0;
-  try {
-    const fragment = range.cloneContents();
-    if (typeof fragment.querySelectorAll !== "function") return 0;
-    const nodes = Array.from(fragment.querySelectorAll<HTMLElement>(selector));
-    if (attachmentId === undefined) return nodes.length;
-    return nodes.filter(
-      (el) => (el.dataset.attachmentId || el.dataset.mentionId || "") === attachmentId,
-    ).length;
-  } catch {
-    return 0;
-  }
+  return { usedNative: false, fallbackSpace: space };
 }
 
 export function insertMentionAtRange(
@@ -538,38 +521,7 @@ export function insertMentionAtRange(
   doc: Document = document,
   win: Window = window,
 ): { usedNative: boolean; fallbackSpace?: Text } {
-  editor.focus();
-  applySelectionRange(win.getSelection(), range);
-
-  const attachmentId = chipElement.dataset.attachmentId || chipElement.dataset.mentionId || "";
-  if (typeof doc.execCommand === "function") {
-    try {
-      const beforeCount = countMentionChips(editor, attachmentId);
-      const selectedCount = countChipsInRange(range, ".mention-chip", attachmentId);
-      if (doc.execCommand("insertHTML", false, `${chipElement.outerHTML} `)) {
-        const afterCount = countMentionChips(editor, attachmentId);
-        if (afterCount >= beforeCount - selectedCount + 1) {
-          const sel = win.getSelection();
-          ensureCaretOutsideChip(editor, sel, doc);
-          if (!hasSpaceImmediatelyBeforeCaret(sel)) {
-            doc.execCommand("insertText", false, " ");
-          }
-          ensureCaretOutsideChip(editor, win.getSelection(), doc);
-          return { usedNative: true };
-        }
-      }
-    } catch {
-      // Fall back to direct Range insertion when execCommand is unavailable.
-    }
-  }
-
-  range.deleteContents();
-  const space = doc.createTextNode(" ");
-  const frag = doc.createDocumentFragment();
-  frag.appendChild(chipElement);
-  frag.appendChild(space);
-  range.insertNode(frag);
-  return { usedNative: false, fallbackSpace: space };
+  return insertInlineChipDirect(editor, range, chipElement, doc, win);
 }
 
 export function insertPasteChipAtRange(
@@ -579,47 +531,17 @@ export function insertPasteChipAtRange(
   doc: Document = document,
   win: Window = window,
 ): { usedNative: boolean; fallbackSpace?: Text } {
-  editor.focus();
-  const sel = win.getSelection();
-  applySelectionRange(sel, range);
+  return insertInlineChipDirect(editor, range, chipElement, doc, win);
+}
 
-  const pasteId = chipElement.dataset.pasteId || "";
-  if (typeof doc.execCommand === "function") {
-    try {
-      const beforeCount = countPasteChips(editor, pasteId);
-      breakTypingCoalescing(editor, range, doc, sel);
-      if (doc.execCommand("insertHTML", false, `${chipElement.outerHTML} `)) {
-        const afterCount = countPasteChips(editor, pasteId);
-        if (afterCount > beforeCount) {
-          const curSel = win.getSelection();
-          ensureCaretOutsideChip(editor, curSel, doc);
-          if (!hasSpaceImmediatelyBeforeCaret(curSel)) {
-            doc.execCommand("insertText", false, " ");
-          }
-          const finalSel = win.getSelection();
-          ensureCaretOutsideChip(editor, finalSel, doc);
-          if (finalSel && finalSel.rangeCount > 0) {
-            const cur = finalSel.getRangeAt(0);
-            if (editor.contains(cur.startContainer)) {
-              const after = typeof cur.cloneRange === "function" ? cur.cloneRange() : cur;
-              breakTypingCoalescing(editor, after, doc, finalSel);
-            }
-          }
-          return { usedNative: true };
-        }
-      }
-    } catch {
-      // Fall back to direct Range insertion when execCommand is unavailable.
-    }
-  }
-
-  range.deleteContents();
-  const space = doc.createTextNode(" ");
-  const frag = doc.createDocumentFragment();
-  frag.appendChild(chipElement);
-  frag.appendChild(space);
-  range.insertNode(frag);
-  return { usedNative: false, fallbackSpace: space };
+export function insertCodeRefChipAtRange(
+  editor: HTMLElement,
+  range: Range,
+  chipElement: HTMLSpanElement,
+  doc: Document = document,
+  win: Window = window,
+): { usedNative: boolean; fallbackSpace?: Text } {
+  return insertInlineChipDirect(editor, range, chipElement, doc, win);
 }
 
 export function clearRangeNative(
@@ -645,14 +567,6 @@ export function clearRangeNative(
   range.collapse(true);
   applySelectionRange(sel, range);
   return false;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 function isValidAttachmentKind(value: unknown): value is AttachmentKind {
@@ -696,6 +610,20 @@ export function parseClipboardDraftSegments(raw: string): DraftSegment[] | null 
         item.text.length > 0
       ) {
         out.push({ type: "paste", id: item.id, text: item.text });
+      } else if (
+        item.type === "codeRef" &&
+        typeof item.id === "string" &&
+        typeof item.path === "string" &&
+        item.path.length > 0 &&
+        typeof item.startLine === "number" &&
+        Number.isSafeInteger(item.startLine) &&
+        item.startLine >= 1
+      ) {
+        const endLine =
+          typeof item.endLine === "number" && Number.isSafeInteger(item.endLine) && item.endLine >= item.startLine
+            ? item.endLine
+            : item.startLine;
+        out.push({ type: "codeRef", id: item.id, path: item.path, startLine: item.startLine, endLine });
       }
     }
     return out.length > 0 ? out : null;
@@ -753,7 +681,11 @@ export function extractSelectedSegments(
   host.appendChild(expanded.cloneContents());
   const segments = parseDomToSegments(host);
   const hasStructured = segments.some(
-    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
   );
   return { segments, hasStructured, expandedRange: expanded };
 }
@@ -765,6 +697,8 @@ export function reconcilePastedSegments(
   makeQuoteId: () => string,
   existingPasteIds: ReadonlySet<string> = new Set(),
   makePasteId: () => string = makeQuoteId,
+  existingCodeRefIds: ReadonlySet<string> = new Set(),
+  makeCodeRefId: () => string = makeQuoteId,
 ): DraftSegment[] {
   const byId = new Map<string, AttachmentItem>();
   const byPath = new Map<string, AttachmentItem>();
@@ -775,6 +709,7 @@ export function reconcilePastedSegments(
 
   const usedQuoteIds = new Set(existingQuoteIds);
   const usedPasteIds = new Set(existingPasteIds);
+  const usedCodeRefIds = new Set(existingCodeRefIds);
   const out: DraftSegment[] = [];
   const pushText = (text: string) => {
     const normalized = normalizePastedText(text);
@@ -814,6 +749,23 @@ export function reconcilePastedSegments(
       }
       continue;
     }
+    if (seg.type === "codeRef") {
+      let id = seg.id;
+      if (!id || usedCodeRefIds.has(id)) {
+        id = makeCodeRefId();
+      }
+      usedCodeRefIds.add(id);
+      if (seg.path && seg.startLine >= 1) {
+        out.push({
+          type: "codeRef",
+          id,
+          path: seg.path,
+          startLine: seg.startLine,
+          endLine: Math.max(seg.startLine, seg.endLine),
+        });
+      }
+      continue;
+    }
     const matched = byId.get(seg.attachmentId) ?? (seg.path ? byPath.get(seg.path) : undefined);
     if (matched) {
       out.push({
@@ -836,13 +788,17 @@ export function insertSegmentsAtRange(
   range: Range,
   segments: readonly DraftSegment[],
   createChipElement: (
-    segment: Extract<DraftSegment, { type: "mention" | "quote" | "paste" }>,
+    segment: Extract<DraftSegment, { type: "mention" | "quote" | "paste" | "codeRef" }>,
   ) => HTMLSpanElement,
   doc: Document = document,
   win: Window = window,
 ): { usedNative: boolean; lastInsertedNode?: Node } {
   const hasStructured = segments.some(
-    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    (seg) =>
+      seg.type === "mention" ||
+      seg.type === "quote" ||
+      seg.type === "paste" ||
+      seg.type === "codeRef",
   );
   if (!hasStructured) {
     const plain = segments
@@ -853,44 +809,8 @@ export function insertSegmentsAtRange(
   }
 
   editor.focus();
-  const sel = win.getSelection();
+  const sel = win.getSelection?.() ?? null;
   applySelectionRange(sel, range);
-
-  const htmlParts: string[] = [];
-  let structuredCount = 0;
-  for (const seg of segments) {
-    if (seg.type === "text") {
-      htmlParts.push(escapeHtml(seg.text).replace(/\n/g, "<br>"));
-    } else {
-      structuredCount += 1;
-      htmlParts.push(createChipElement(seg).outerHTML);
-    }
-  }
-
-  if (typeof doc.execCommand === "function") {
-    try {
-      const chipSelector = ".mention-chip, .quote-chip, .paste-chip";
-      const beforeChips = editor.querySelectorAll(chipSelector).length;
-      const selectedChips = countChipsInRange(range, chipSelector);
-      breakTypingCoalescing(editor, range, doc, sel);
-      if (doc.execCommand("insertHTML", false, htmlParts.join(""))) {
-        const afterChips = editor.querySelectorAll(chipSelector).length;
-        if (afterChips >= beforeChips - selectedChips + structuredCount) {
-          ensureCaretOutsideChip(editor, sel, doc);
-          if (sel && sel.rangeCount > 0) {
-            const cur = sel.getRangeAt(0);
-            if (editor.contains(cur.startContainer)) {
-              const after = typeof cur.cloneRange === "function" ? cur.cloneRange() : cur;
-              breakTypingCoalescing(editor, after, doc, sel);
-            }
-          }
-          return { usedNative: true };
-        }
-      }
-    } catch {
-      // Fall back to direct Range insertion below.
-    }
-  }
 
   range.deleteContents();
   const frag = doc.createDocumentFragment();
@@ -902,60 +822,231 @@ export function insertSegmentsAtRange(
     lastInsertedNode = node;
   }
   range.insertNode(frag);
+  if (sel && lastInsertedNode && typeof doc.createRange === "function") {
+    const caret = doc.createRange();
+    if (lastInsertedNode.nodeType === TEXT_NODE) {
+      caret.setStart(lastInsertedNode, (lastInsertedNode.textContent ?? "").length);
+    } else if (typeof caret.setStartAfter === "function") {
+      caret.setStartAfter(lastInsertedNode);
+    } else if (lastInsertedNode.parentNode) {
+      const idx = Array.prototype.indexOf.call(lastInsertedNode.parentNode.childNodes, lastInsertedNode);
+      if (idx >= 0) caret.setStart(lastInsertedNode.parentNode, idx + 1);
+    }
+    caret.collapse(true);
+    applySelectionRange(sel, caret);
+  }
   return { usedNative: false, lastInsertedNode };
 }
 
 function deleteStructuredChipNative(
   editor: HTMLElement,
-  selector: ".quote-chip" | ".paste-chip",
-  dataKey: "quoteId" | "pasteId",
+  selector: ".quote-chip" | ".paste-chip" | ".code-ref-chip",
+  dataKey: "quoteId" | "pasteId" | "codeRefId",
   targetId: string,
   doc: Document = document,
   win: Window = window,
 ): boolean {
-  if (!targetId || typeof doc.execCommand !== "function" || typeof doc.createRange !== "function") {
-    return false;
-  }
+  if (!targetId) return false;
   const chips = Array.from(editor.querySelectorAll<HTMLElement>(selector));
   const chip = chips.find((el) => el.dataset[dataKey] === targetId);
   if (!chip || !chip.parentNode) return false;
+  return removeChipElementInPlace(editor, chip, doc, win);
+}
 
-  const range = doc.createRange();
-  range.setStartBefore(chip);
-  range.setEndAfter(chip);
+/**
+ * Remove an inline chip node directly from the DOM without WebKit's native `delete`
+ * command (which jumps the caret to the start of the line on `contenteditable="false"`
+ * spans), tidy any boundary auto-inserted space, merge adjacent text nodes, and place
+ * the collapsed caret at the exact position where the chip used to sit.
+ */
+export function removeChipElementInPlace(
+  editor: HTMLElement,
+  chip: HTMLElement,
+  doc: Document = document,
+  win: Window = window,
+): boolean {
+  const parent = chip.parentNode;
+  if (!parent || !editor.contains(chip)) return false;
 
-  // Tidy an auto-inserted trailing space (ASCII space or WebKit NBSP) at boundaries.
-  const next = chip.nextSibling;
+  const siblings = parent.childNodes;
+  let chipIndex = -1;
+  for (let i = 0; i < siblings.length; i += 1) {
+    if (siblings[i] === chip) {
+      chipIndex = i;
+      break;
+    }
+  }
+  if (chipIndex < 0) return false;
+
+  const prev = chip.previousSibling;
+  let next = chip.nextSibling;
+
+  // Tidy a single auto-inserted trailing space when at a left or right boundary.
   if (next && next.nodeType === TEXT_NODE) {
     const nextText = next.textContent ?? "";
     if (/^[ \u00A0]/.test(nextText)) {
-      const prev = chip.previousSibling;
       const atLeftBoundary =
         !prev ||
         (prev.nodeType === TEXT_NODE &&
-          /^(?:[\u200B]*|[\s\S]*[\s\u00A0])$/.test(prev.textContent ?? ""));
+          /^(?:[\u200B]*|[\s\S]*[\s\u00A0])$/.test(prev.textContent ?? "")) ||
+        (prev.nodeType === ELEMENT_NODE && prev.nodeName === "BR");
       const atRightBoundary = /^[ \u00A0]$/.test(nextText) && !next.nextSibling;
       if (atLeftBoundary || atRightBoundary) {
-        range.setEnd(next, 1);
+        const trimmed = nextText.slice(1);
+        if (trimmed.length === 0) {
+          const afterNext = next.nextSibling;
+          parent.removeChild(next);
+          next = afterNext;
+        } else {
+          next.textContent = trimmed;
+        }
       }
     }
   }
 
-  editor.focus();
-  const sel = win.getSelection();
-  applySelectionRange(sel, range);
-  try {
-    breakTypingCoalescing(editor, range, doc, sel);
-    if (doc.execCommand("delete")) {
-      const stillExists = Array.from(editor.querySelectorAll<HTMLElement>(selector)).some(
-        (el) => el.dataset[dataKey] === targetId,
-      );
-      return !stillExists;
-    }
-  } catch {
-    // Fall back to store-driven removal when execCommand fails.
+  parent.removeChild(chip);
+
+  // Keep empty block wrappers editable in WebKit by adding a sentinel <br>.
+  if (parent !== editor && parent.childNodes.length === 0 && typeof doc.createElement === "function") {
+    parent.appendChild(doc.createElement("br"));
   }
-  return false;
+
+  const sel = win.getSelection?.() ?? null;
+  if (sel && typeof doc.createRange === "function") {
+    const caret = doc.createRange();
+    if (prev && prev.nodeType === TEXT_NODE && next && next.nodeType === TEXT_NODE) {
+      const leftText = prev.textContent ?? "";
+      const rightText = next.textContent ?? "";
+      const seam = leftText.length;
+      prev.textContent = `${leftText}${rightText}`;
+      parent.removeChild(next);
+      caret.setStart(prev, seam);
+    } else if (prev && prev.nodeType === TEXT_NODE) {
+      caret.setStart(prev, (prev.textContent ?? "").length);
+    } else if (next && next.nodeType === TEXT_NODE) {
+      caret.setStart(next, 0);
+    } else {
+      const clampedIdx = Math.max(0, Math.min(chipIndex, parent.childNodes.length));
+      caret.setStart(parent, clampedIdx);
+    }
+    caret.collapse(true);
+    editor.focus();
+    applySelectionRange(sel, caret);
+  }
+  return true;
+}
+
+/**
+ * Delete a non-collapsed Range containing inline chips directly in place, merging
+ * adjacent text nodes and leaving the collapsed caret at the exact start of the range
+ * so WebKit never jumps the caret to line start.
+ */
+export function deleteRangeInPlace(
+  editor: HTMLElement,
+  range: Range,
+  doc: Document = document,
+  win: Window = window,
+): boolean {
+  if (range.collapsed || !editor.contains(range.startContainer) || !editor.contains(range.endContainer)) {
+    return false;
+  }
+  const expanded = typeof range.cloneRange === "function" ? range.cloneRange() : range;
+  const startChip = findEnclosingChip(editor, expanded.startContainer);
+  if (startChip && typeof expanded.setStartBefore === "function") {
+    expanded.setStartBefore(startChip);
+  }
+  const endChip = findEnclosingChip(editor, expanded.endContainer);
+  if (endChip && typeof expanded.setEndAfter === "function") {
+    expanded.setEndAfter(endChip);
+  }
+
+  expanded.deleteContents();
+  expanded.collapse(true);
+
+  const container = expanded.startContainer;
+  const offset = expanded.startOffset;
+  if (container.nodeType === ELEMENT_NODE) {
+    if (
+      container !== editor &&
+      container.childNodes.length === 0 &&
+      typeof doc.createElement === "function"
+    ) {
+      container.appendChild(doc.createElement("br"));
+      expanded.setStart(container, 0);
+      expanded.collapse(true);
+    } else {
+      const prev = offset > 0 ? container.childNodes[offset - 1] : null;
+      const next = offset < container.childNodes.length ? container.childNodes[offset] : null;
+      if (prev && prev.nodeType === TEXT_NODE && next && next.nodeType === TEXT_NODE) {
+        const leftText = prev.textContent ?? "";
+        const seam = leftText.length;
+        prev.textContent = `${leftText}${next.textContent ?? ""}`;
+        container.removeChild(next);
+        expanded.setStart(prev, seam);
+        expanded.collapse(true);
+      } else if (prev && prev.nodeType === TEXT_NODE) {
+        expanded.setStart(prev, (prev.textContent ?? "").length);
+        expanded.collapse(true);
+      } else if (next && next.nodeType === TEXT_NODE) {
+        expanded.setStart(next, 0);
+        expanded.collapse(true);
+      }
+    }
+  }
+
+  const sel = win.getSelection?.() ?? null;
+  editor.focus();
+  applySelectionRange(sel, expanded);
+  return true;
+}
+
+/**
+ * Mark inline chips that intersect a non-collapsed selection inside `editor` with
+ * `data-selected="true"` so CSS highlights the entire pill atomically instead of
+ * ragged partial text selection.
+ */
+export function syncSelectedChipHighlights(
+  editor: HTMLElement,
+  win: Window = window,
+): boolean {
+  const chips = Array.from(editor.querySelectorAll<HTMLElement>(INLINE_CHIP_SELECTOR));
+  if (chips.length === 0) return false;
+  const sel = win.getSelection?.() ?? null;
+  const activeRange =
+    sel && sel.rangeCount > 0 && !sel.isCollapsed
+      ? sel.getRangeAt(0)
+      : null;
+  const insideEditor = Boolean(
+    activeRange &&
+      editor.contains(activeRange.startContainer) &&
+      editor.contains(activeRange.endContainer),
+  );
+  let anySelected = false;
+  for (const chip of chips) {
+    let selected = false;
+    if (insideEditor && activeRange) {
+      if (typeof activeRange.intersectsNode === "function") {
+        try {
+          selected = activeRange.intersectsNode(chip);
+        } catch {
+          selected = false;
+        }
+      } else {
+        selected =
+          activeRange.startContainer === chip ||
+          activeRange.endContainer === chip ||
+          chip.contains(activeRange.startContainer) ||
+          chip.contains(activeRange.endContainer);
+      }
+    }
+    if (selected) {
+      chip.dataset.selected = "true";
+      anySelected = true;
+    } else if (chip.dataset.selected) {
+      delete chip.dataset.selected;
+    }
+  }
+  return anySelected;
 }
 
 export function deleteQuoteChipNative(
@@ -974,6 +1065,15 @@ export function deletePasteChipNative(
   win: Window = window,
 ): boolean {
   return deleteStructuredChipNative(editor, ".paste-chip", "pasteId", pasteId, doc, win);
+}
+
+export function deleteCodeRefChipNative(
+  editor: HTMLElement,
+  codeRefId: string,
+  doc: Document = document,
+  win: Window = window,
+): boolean {
+  return deleteStructuredChipNative(editor, ".code-ref-chip", "codeRefId", codeRefId, doc, win);
 }
 
 export function clearEditorContentsNative(
@@ -1500,8 +1600,16 @@ export function isCaretOnVisualEdgeLine(
 }
 
 export interface AdjacentRemovableChip {
-  kind: "quote" | "paste";
+  kind: "quote" | "paste" | "codeRef";
   id: string;
+}
+
+export interface AdjacentChipHit {
+  chip: HTMLElement;
+  trailingSpace?: {
+    node: Text;
+    index: number;
+  };
 }
 
 function toRemovableChip(node: Node): AdjacentRemovableChip | null {
@@ -1513,7 +1621,181 @@ function toRemovableChip(node: Node): AdjacentRemovableChip | null {
     const id = (node as HTMLElement).dataset.pasteId || "";
     return id ? { kind: "paste", id } : null;
   }
+  if (isCodeRefChipNode(node)) {
+    const id = (node as HTMLElement).dataset.codeRefId || "";
+    return id ? { kind: "codeRef", id } : null;
+  }
   return null;
+}
+
+function findPrecedingInlineChip(editor: HTMLElement, startNode: Node): HTMLElement | null {
+  let cur: Node | null = startNode;
+  while (cur && cur !== editor) {
+    if (cur.nodeType === ELEMENT_NODE && isBlockElement(cur as HTMLElement)) {
+      break;
+    }
+    const parent: Node | null = cur.parentNode;
+    if (!parent) break;
+    const children = parent.childNodes;
+    let idx = -1;
+    for (let i = 0; i < children.length; i += 1) {
+      if (children[i] === cur) {
+        idx = i;
+        break;
+      }
+    }
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const prev = children[i];
+      if (prev.nodeType === TEXT_NODE) {
+        if ((prev.textContent ?? "").replace(/\u200B/g, "").length > 0) return null;
+        continue;
+      }
+      return isInlineChipNode(prev) ? (prev as HTMLElement) : null;
+    }
+    cur = parent;
+  }
+  return null;
+}
+
+/**
+ * Find an inline chip (`mention`, `codeRef`, `quote`, or `paste`) immediately adjacent to
+ * the collapsed caret for 2-step armed Backspace/Delete handling. On backward deletion,
+ * also detects a single trailing auto-inserted space right after a chip so the first
+ * Backspace removes the space and arms the chip, and the second Backspace deletes it.
+ */
+export function findAdjacentChipElementForDeletion(
+  editor: HTMLElement,
+  direction: "backward" | "forward",
+  win: Window = window,
+): AdjacentChipHit | null {
+  const sel = win.getSelection?.();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  if (!editor.contains(range.startContainer)) return null;
+
+  const { startContainer, startOffset } = range;
+
+  if (direction === "backward") {
+    if (startContainer.nodeType === TEXT_NODE) {
+      const rawBefore = (startContainer.textContent ?? "").slice(0, startOffset);
+      const cleanBefore = rawBefore.replace(/\u200B/g, "");
+      if (cleanBefore.length === 0) {
+        const chip = findPrecedingInlineChip(editor, startContainer);
+        return chip ? { chip } : null;
+      }
+      if (cleanBefore === " " || cleanBefore === "\u00A0") {
+        const chip = findPrecedingInlineChip(editor, startContainer);
+        if (chip) {
+          const spaceIdx = rawBefore.search(/[ \u00A0]/);
+          if (spaceIdx >= 0) {
+            return { chip, trailingSpace: { node: startContainer as Text, index: spaceIdx } };
+          }
+        }
+      }
+      return null;
+    }
+
+    if (startContainer.nodeType === ELEMENT_NODE && startOffset > 0) {
+      for (let i = startOffset - 1; i >= 0; i -= 1) {
+        const prev = startContainer.childNodes[i];
+        if (prev.nodeType === TEXT_NODE) {
+          const raw = prev.textContent ?? "";
+          const clean = raw.replace(/\u200B/g, "");
+          if (clean.length === 0) continue;
+          if (clean === " " || clean === "\u00A0") {
+            const chip = findPrecedingInlineChip(editor, prev);
+            if (chip) {
+              const spaceIdx = raw.search(/[ \u00A0]/);
+              if (spaceIdx >= 0) {
+                return { chip, trailingSpace: { node: prev as Text, index: spaceIdx } };
+              }
+            }
+          }
+          return null;
+        }
+        return isInlineChipNode(prev) ? { chip: prev as HTMLElement } : null;
+      }
+    }
+
+    const chip = findPrecedingInlineChip(editor, startContainer);
+    return chip ? { chip } : null;
+  }
+
+  // Forward (Delete)
+  let cur: Node | null = startContainer;
+  if (cur.nodeType === TEXT_NODE) {
+    const afterText = (cur.textContent ?? "").slice(startOffset).replace(/\u200B/g, "");
+    if (afterText.length > 0) return null;
+  } else if (cur.nodeType === ELEMENT_NODE) {
+    for (let i = startOffset; i < cur.childNodes.length; i += 1) {
+      const next = cur.childNodes[i];
+      if (next.nodeType === TEXT_NODE) {
+        if ((next.textContent ?? "").replace(/\u200B/g, "").length > 0) return null;
+        continue;
+      }
+      return isInlineChipNode(next) ? { chip: next as HTMLElement } : null;
+    }
+  }
+
+  while (cur && cur !== editor) {
+    if (cur.nodeType === ELEMENT_NODE && isBlockElement(cur as HTMLElement)) {
+      break;
+    }
+    const parent: Node | null = cur.parentNode;
+    if (!parent) break;
+    const children = parent.childNodes;
+    let idx = -1;
+    for (let i = 0; i < children.length; i += 1) {
+      if (children[i] === cur) {
+        idx = i;
+        break;
+      }
+    }
+    for (let i = idx + 1; i < children.length; i += 1) {
+      const next = children[i];
+      if (next.nodeType === TEXT_NODE) {
+        if ((next.textContent ?? "").replace(/\u200B/g, "").length > 0) return null;
+        continue;
+      }
+      return isInlineChipNode(next) ? { chip: next as HTMLElement } : null;
+    }
+    cur = parent;
+  }
+  return null;
+}
+
+/**
+ * Remove a single trailing space character right after a chip and keep the collapsed
+ * caret immediately after the chip (so the chip can be armed for 2nd-press deletion).
+ */
+export function removeTrailingSpaceAfterChip(
+  editor: HTMLElement,
+  chip: HTMLElement,
+  trailingSpace: { node: Text; index: number },
+  doc: Document = document,
+  win: Window = window,
+): void {
+  const { node, index } = trailingSpace;
+  const raw = node.textContent ?? "";
+  if (index < 0 || index >= raw.length) return;
+  const nextText = `${raw.slice(0, index)}${raw.slice(index + 1)}`;
+  const parent = node.parentNode;
+  if (nextText.length === 0 && parent) {
+    parent.removeChild(node);
+  } else {
+    node.textContent = nextText;
+  }
+  const sel = win.getSelection?.() ?? null;
+  if (sel && typeof doc.createRange === "function" && editor.contains(chip)) {
+    const caret = doc.createRange();
+    if (nextText.length > 0 && editor.contains(node)) {
+      caret.setStart(node, index);
+    } else {
+      caret.setStartAfter(chip);
+    }
+    caret.collapse(true);
+    applySelectionRange(sel, caret);
+  }
 }
 
 /**
@@ -1743,7 +2025,7 @@ export function readComposerCaretPosition(
       if (node.nodeType !== ELEMENT_NODE) continue;
       const el = node as HTMLElement;
 
-      if (isMentionChipNode(el) || isQuoteChipNode(el)) {
+      if (isMentionChipNode(el) || isQuoteChipNode(el) || isCodeRefChipNode(el)) {
         emitChip();
         continue;
       }

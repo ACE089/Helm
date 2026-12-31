@@ -3,6 +3,7 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
+import { useApp } from "../app-store";
 import type { FileGutterMarker } from "../git/hunk-revert";
 import { applyWordHighlightsToHtml, computeWordDiff } from "../git/word-diff";
 import { msg } from "../locale";
@@ -158,6 +159,7 @@ interface PreviewChunkProps {
 }
 
 const PreviewChunk = memo(function PreviewChunk({ marker, language, start, end, target }: PreviewChunkProps) {
+  const diffWordHighlight = useApp((s) => s.settings.diffWordHighlight);
   const ref = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(
     () => typeof IntersectionObserver === "undefined" || (start <= target + CHUNK_SIZE && target < end + CHUNK_SIZE),
@@ -182,7 +184,14 @@ const PreviewChunk = memo(function PreviewChunk({ marker, language, start, end, 
   for (let i = start; i < end; i++) {
     const oldLine = marker.oldLines[i];
     const newLine = marker.newLines[i];
-    const diff = oldLine !== undefined && newLine !== undefined ? computeWordDiff(oldLine, newLine) : null;
+    const diff =
+      diffWordHighlight &&
+      oldLine !== undefined &&
+      newLine !== undefined &&
+      oldLine.trim().length > 0 &&
+      newLine.trim().length > 0
+        ? computeWordDiff(oldLine, newLine)
+        : null;
     const row = (before: boolean, text: string, html: string | undefined) => {
       const ranges = before ? diff?.delRanges : diff?.addRanges;
       return (

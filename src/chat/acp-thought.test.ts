@@ -3,9 +3,12 @@ import type { AcpConfigOption, HarnessModelCapability } from "../bridge/types";
 import {
   buildAntigravityOptions,
   clampThoughtLevel,
+  findModelSupportsFast,
   findModelThoughtLevels,
+  isAcpFastConfigId,
   mergeCatalogAcpOptions,
   orderAcpInitialConfig,
+  resolveAcpFastState,
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "./acp-thought";
@@ -262,5 +265,73 @@ describe("acp-thought", () => {
     expect(orchestratorLive.liveHasModel).toBe(true);
     expect(orchestratorLive.liveHasThought).toBe(false);
     expect(orchestratorLive.options.map((o) => o.id)).toEqual(["model", "mode"]);
+  });
+
+  it("identifies fast-mode ACP options and resolves per-model fast support & values", () => {
+    expect(isAcpFastConfigId("service_tier")).toBe(true);
+    expect(isAcpFastConfigId("fast_mode")).toBe(true);
+    expect(isAcpFastConfigId("speed")).toBe(true);
+    expect(isAcpFastConfigId("thought_level")).toBe(false);
+
+    const caps: HarnessModelCapability[] = [
+      { id: "gpt-fast", name: "GPT Fast", thoughtLevels: ["low", "high"], supportsFast: true },
+      { id: "gpt-std", name: "GPT Std", thoughtLevels: ["low", "high"], supportsFast: false },
+    ];
+    expect(findModelSupportsFast({ modelValue: "gpt-fast", modelCapabilities: caps })).toBe(true);
+    expect(findModelSupportsFast({ modelValue: "gpt-std", modelCapabilities: caps })).toBe(false);
+    expect(findModelSupportsFast({ modelValue: "unknown", modelCapabilities: caps })).toBeNull();
+
+    const fastOpt: AcpConfigOption = {
+      id: "service_tier",
+      name: "快速模式",
+      category: "service_tier",
+      type: "select",
+      currentValue: "fast",
+      options: [
+        { value: "default", name: "标准" },
+        { value: "fast", name: "快速" },
+      ],
+    };
+
+    const enabled = resolveAcpFastState({
+      harness: "codex",
+      live: false,
+      modelValue: "gpt-fast",
+      modelCapabilities: caps,
+      rawFastOption: fastOpt,
+      acpConfig: { service_tier: "fast" },
+    });
+    expect(enabled).toEqual({
+      supported: true,
+      active: true,
+      configId: "service_tier",
+      onValue: "fast",
+      offValue: "default",
+    });
+
+    // Switching to an unsupported model hides the fast toggle even if rawFastOption was cached
+    const unsupported = resolveAcpFastState({
+      harness: "codex",
+      live: false,
+      modelValue: "gpt-std",
+      modelCapabilities: caps,
+      rawFastOption: fastOpt,
+      acpConfig: { service_tier: "fast" },
+    });
+    expect(unsupported.supported).toBe(false);
+    expect(unsupported.active).toBe(false);
+
+    // Pre-start catalog fallback without rawFastOption still works when capability declares supportsFast
+    const catalogOnly = resolveAcpFastState({
+      harness: "codex",
+      live: false,
+      modelValue: "gpt-fast",
+      modelCapabilities: caps,
+      rawFastOption: undefined,
+      acpConfig: {},
+    });
+    expect(catalogOnly.supported).toBe(true);
+    expect(catalogOnly.active).toBe(false);
+    expect(catalogOnly.configId).toBe("service_tier");
   });
 });

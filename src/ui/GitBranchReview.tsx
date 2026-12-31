@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
@@ -12,6 +12,7 @@ import { formatDisplayPath } from "../git/path-format";
 import { msg, useUiLanguage } from "../locale";
 import { fnv1aHex } from "../review/ledger";
 import { useReviewStore } from "../review/store";
+import { AnimatedHeight, Disclosure } from "./AnimatedHeight";
 import { BranchDiffStream } from "./BranchDiffStream";
 import { startBranchSplitResize } from "./branch-split-resize";
 import { writeClipboardText } from "./clipboard";
@@ -28,6 +29,7 @@ import {
 import { isImeComposing } from "./ime";
 import { firstCharacter } from "./project-avatar";
 import { REVIEW_ESCAPE_OVERLAY_SELECTOR, shouldConsumeReviewEscape } from "./review-selection";
+import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
 import { gitStatusFileNameClass, gitStatusLabel, LineCounts } from "./ReviewVisuals";
 import { useBranchComparison, useBranchHistory, type BranchComparisonState } from "./use-branch-history";
 import "./branch-review.css";
@@ -86,22 +88,20 @@ function Picker({ label, value, title, icon, options, onSelect, search, classNam
         {variant === "card" ? (
           <>
             <span className="branch-picker-card-icon">{icon}</span>
-            <span className="branch-picker-card-value">{value}</span>
-            <IconChevronDown size={12} className="branch-picker-card-chevron" />
+            <span key={value} className="branch-picker-card-value">{value}</span>
+            <IconChevronDown size={12} className="branch-picker-card-chevron menu-chevron" />
           </>
         ) : (
           <>
-            {icon}<span className="min-w-0 truncate">{value}</span><IconChevronDown size={11} className="shrink-0 opacity-65" />
+            {icon}<span className="min-w-0 truncate">{value}</span><IconChevronDown size={11} className="menu-chevron shrink-0 opacity-65" />
           </>
         )}
       </button>
-      {anchor && (
-        <AnchoredMenu anchor={anchor} width={336} onClose={close} ariaLabel={label}>
-          <MenuSearch value={query} onChange={setQuery} onKeyDown={keys.onKeyDown} placeholder={search} />
-          <RefOptionList options={matches} activeIndex={keys.activeIndex} onPick={pick} onHover={keys.setActiveIndex} />
-          {footer && <div className="git-menu-foot">{footer(close)}</div>}
-        </AnchoredMenu>
-      )}
+      <AnchoredMenu anchor={anchor} width={336} onClose={close} ariaLabel={label}>
+        <MenuSearch value={query} onChange={setQuery} onKeyDown={keys.onKeyDown} placeholder={search} />
+        <RefOptionList options={matches} activeIndex={keys.activeIndex} onPick={pick} onHover={keys.setActiveIndex} />
+        {footer && <div className="git-menu-foot">{footer(close)}</div>}
+      </AnchoredMenu>
     </>
   );
 }
@@ -132,7 +132,7 @@ function CompareTopologyGraph() {
       aria-hidden="true"
     >
       <path d="M9.5 56H20.5" className="branch-compare-graph-base" />
-      <path d="M6.5 53C6.5 29 11.5 16 20.3 16" className="branch-compare-graph-branch" />
+      <path pathLength="1" d="M6.5 53C6.5 29 11.5 16 20.3 16" className="branch-compare-graph-branch" />
       <path d="M23.5 21.5V48.5" className="branch-compare-graph-arrow" />
       <path d="M20.8 46.2L23.5 49.2L26.2 46.2" className="branch-compare-graph-arrowhead" />
       <circle cx="6.5" cy="56" r="3" className="branch-compare-graph-node" />
@@ -245,6 +245,25 @@ export function BranchCompareBar({
   baseTip,
   loadingTips = false,
 }: BranchCompareBarProps) {
+  const bar = useRef<HTMLDivElement>(null);
+  const previous = useRef({ target, base });
+  useLayoutEffect(() => {
+    const from = previous.current;
+    previous.current = { target, base };
+    if (!bar.current || target === from.target || target !== from.base || base !== from.target) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    // Bring the incoming branch and its tip in from the same direction.
+    const timing = { duration: 210, easing: "cubic-bezier(.2,.85,.25,1)" };
+    for (const row of bar.current.querySelectorAll(".branch-compare-picker-cell, .branch-compare-tip-cell")) {
+      const offset = row.matches(".branch-compare-picker-target, .branch-compare-tip-target") ? 10 : -10;
+      row.animate([{ translate: `0 ${offset}px`, opacity: 0.4 }, { translate: "0 0", opacity: 1 }], timing);
+    }
+    bar.current.querySelector(".branch-compare-swap svg")?.animate(
+      [{ rotate: "0deg" }, { rotate: "180deg" }], timing,
+    );
+  }, [target, base]);
+
   const showTipTrack = Boolean(targetTip || baseTip || loadingTips);
   const targetDisplay = displayRef(target);
   const targetTitle = msg("展示此分支相对下方分支的改动 · {ref}", { ref: targetDisplay });
@@ -258,6 +277,7 @@ export function BranchCompareBar({
 
   return (
     <div
+      ref={bar}
       className="branch-compare-bar"
       role="group"
       aria-label={msg("基线对比分支选择")}
@@ -501,6 +521,7 @@ export function GitBranchReview(props: BranchReviewProps) {
             </span>
           )}
           <div role="tablist" aria-label={msg("分支审查")} className="branch-tabs">
+            <SelectionThumb value={mode} underline />
             <button type="button" role="tab" aria-selected={!compare} onClick={() => setMode("history")}>
               {msg("提交列表")}
             </button>
@@ -510,9 +531,10 @@ export function GitBranchReview(props: BranchReviewProps) {
           </div>
         </div>
 
-        <div className={compare ? "branch-context-bar branch-context-compare" : "branch-context-bar"}>
+        <AnimatedHeight className={compare ? "branch-context-bar branch-context-compare" : "branch-context-bar"}>
           {compare ? (
             <BranchCompareBar
+              key={repo.relPath}
               target={target}
               targetOptions={refOptions(refs, target, current)}
               onSelectTarget={selectTarget}
@@ -527,8 +549,8 @@ export function GitBranchReview(props: BranchReviewProps) {
               onSwap={swapBranches}
               canPickCommitBase={repo.hasHead}
               onPickCommitBase={() => setMode("history")}
-              targetTip={comparison.data?.targetTip}
-              baseTip={comparison.data?.baseTip}
+              targetTip={comparison.targetTip}
+              baseTip={comparison.baseTip}
               loadingTips={Boolean(repo.hasHead && base && comparison.loading)}
             />
           ) : (
@@ -550,7 +572,7 @@ export function GitBranchReview(props: BranchReviewProps) {
               )}
             </div>
           )}
-        </div>
+        </AnimatedHeight>
       </div>
 
       {branchError ? (
@@ -626,8 +648,8 @@ function CommitAvatar({ author }: { author: string }) {
   );
 }
 
-export function CommitRow({ commit, target, expanded, select, children }: {
-  commit: GitCommitItem; target: string; expanded: boolean; select: () => void; children?: ReactNode;
+export const CommitRow = memo(function CommitRow({ commit, target, expanded, select, children }: {
+  commit: GitCommitItem; target: string; expanded: boolean; select: (item: GitCommitItem) => void; children?: ReactNode;
 }) {
   const lang = useUiLanguage();
   const { showToast } = useApp.getState();
@@ -670,12 +692,12 @@ export function CommitRow({ commit, target, expanded, select, children }: {
         aria-expanded={expanded}
         className="branch-commit-row"
         data-row="commit"
-        onClick={select}
+        onClick={() => select(commit)}
         onKeyDown={e => {
           if (e.target !== e.currentTarget || isImeComposing(e)) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            select();
+            select(commit);
           }
         }}
         title={`${commit.subject}\n${author} · ${timestamp}\n${commit.hash}`}
@@ -721,15 +743,15 @@ export function CommitRow({ commit, target, expanded, select, children }: {
           <span className="max-w-[12ch] truncate font-mono">{commit.shortHash}</span>
           {copied ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
         </button>
-        <IconChevronRight size={13} className={`branch-commit-chevron text-subtle transition-transform ${expanded ? "rotate-90" : ""}`} />
+        <IconChevronRight size={13} className="branch-commit-chevron text-subtle" />
       </div>
-      {bodyOpen && commit.body && (
-        <p className="branch-commit-body">{commit.body}</p>
+      {commit.body && (
+        <Disclosure>{bodyOpen && <p className="branch-commit-body">{commit.body}</p>}</Disclosure>
       )}
-      {expanded && <div className="branch-commit-detail">{children}</div>}
+      <Disclosure>{expanded && <div className="branch-commit-detail">{children}</div>}</Disclosure>
     </div>
   );
-}
+});
 
 interface ReviewRange {
   baseTree: string;
@@ -759,6 +781,7 @@ function FileList({ range, files, selected, onSelect, progressKey, commitCount, 
   }
   return (
     <div className="branch-files">
+      <HoverHighlight selector=".branch-file" />
       <div className="branch-files-summary" title={rangeHint}>
         <span className="inline-flex items-center gap-1.5">
           {commitCount !== undefined && (
@@ -823,6 +846,11 @@ function FileList({ range, files, selected, onSelect, progressKey, commitCount, 
       })}
     </div>
   );
+}
+
+function fileButton(list: HTMLDivElement, path: string) {
+  return Array.from(list.querySelectorAll<HTMLElement>('[data-row="file"]:not([inert] *)'))
+    .find(button => button.dataset.filePath === path);
 }
 
 interface StreamSnapshot {
@@ -953,14 +981,13 @@ function BranchBody({
   const handleScrollspyPath = useCallback((filePath: string) => {
     setOpened({ range: rangeKey, path: filePath });
     if (isWide && !effectiveSidebarCollapsed && list.current) {
-      const targetBtn = Array.from(list.current.querySelectorAll<HTMLElement>('[data-row="file"]'))
-        .find(el => el.dataset.filePath === filePath);
-      targetBtn?.scrollIntoView({ block: "nearest" });
+      fileButton(list.current, filePath)?.scrollIntoView({ block: "nearest" });
     }
   }, [rangeKey, isWide, effectiveSidebarCollapsed]);
 
   const back = useCallback(() => setOpened(null), []);
 
+  const comparisonKey = compare ? rangeKey : null;
   const closeDiff = useCallback(() => {
     if (isWide && lastStream.current) {
       const reducedMotion = typeof window !== "undefined"
@@ -980,20 +1007,22 @@ function BranchBody({
       }
     }
     setOpened(null);
-    if (compare) setDismissedCompareRange(rangeKey);
+    if (comparisonKey) setDismissedCompareRange(comparisonKey);
     onSetSidebarCollapsed(false);
-  }, [isWide, compare, rangeKey, onSetSidebarCollapsed]);
+  }, [isWide, comparisonKey, onSetSidebarCollapsed]);
 
-  const previousSingle = useRef(false);
+  const previousSingle = useRef<{ range: string; path: string } | null>(null);
   useLayoutEffect(() => {
-    if (!singleDiff && previousSingle.current && list.current) {
+    // Back clears the current selection before the list is shown again.
+    const previous = previousSingle.current;
+    if (!singleDiff && previous?.range === rangeKey && list.current) {
       list.current.scrollTop = listScrollTop.current;
-      const selected = list.current.querySelector<HTMLElement>('[data-row="file"][aria-current="true"]');
+      const selected = fileButton(list.current, previous.path);
       selected?.focus({ preventScroll: true });
       selected?.scrollIntoView({ block: "nearest" });
     }
-    previousSingle.current = singleDiff;
-  }, [singleDiff]);
+    previousSingle.current = singleDiff ? { range: rangeKey, path: active.path } : null;
+  }, [singleDiff, rangeKey, active?.path]);
 
   useEffect(() => {
     if (!singleDiff) return;
@@ -1006,19 +1035,51 @@ function BranchBody({
     return () => window.removeEventListener("keydown", onKey);
   }, [singleDiff, back]);
 
-  const selectCommit = (item: GitCommitItem) => {
-    const closing = commit === item;
-    history.setSelected(closing ? null : item.hash);
+  // When a long detail above the newly selected row folds, the row may move
+  // past the scrollport. Follow only that displacement, never a user's scroll.
+  useLayoutEffect(() => {
+    const host = list.current;
+    if (!host || !commit || compare || singleDiff || !host.scrollTop) return;
+    const row = host.querySelector<HTMLElement>('.branch-commit-row[aria-expanded="true"]');
+    if (!row) return;
+    const folding = Array.from(host.querySelectorAll<HTMLElement>(".animated-height[inert]"))
+      .filter(box => box.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (!folding.length) return;
+    const keepVisible = () => {
+      const offset = row.getBoundingClientRect().top - host.getBoundingClientRect().top;
+      if (offset < -0.5) host.scrollTop += offset;
+    };
+    keepVisible();
+    const resize = new ResizeObserver(entries => {
+      keepVisible();
+      for (const entry of entries) {
+        if (!entry.contentRect.height) resize.unobserve(entry.target);
+      }
+    });
+    for (const box of folding) resize.observe(box);
+    const stop = () => resize.disconnect();
+    host.addEventListener("wheel", stop, { passive: true });
+    host.addEventListener("pointerdown", stop);
+    return () => {
+      stop();
+      host.removeEventListener("wheel", stop);
+      host.removeEventListener("pointerdown", stop);
+    };
+  }, [commit, compare, singleDiff]);
+
+  const { setSelected } = history;
+  const selectCommit = useCallback((item: GitCommitItem) => {
+    setSelected(previous => previous === item.hash ? null : item.hash);
     if (diffOpen) closeDiff();
     else setOpened(null);
-  };
+  }, [setSelected, diffOpen, closeDiff]);
 
   const moveRow = (event: KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(event) || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const row = (event.target as HTMLElement).closest<HTMLElement>("[data-row]");
     if (!row) return;
-    const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(`[data-row="${row.dataset.row}"]`));
+    const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(`[data-row="${row.dataset.row}"]:not([inert] *)`));
     const next = rows[rows.indexOf(row) + (event.key === "ArrowDown" ? 1 : -1)];
     event.preventDefault();
     if (!next) return;
@@ -1071,9 +1132,7 @@ function BranchBody({
     if (!nextFile) return;
     selectFile(nextFile.path);
     if (isWide && !effectiveSidebarCollapsed && list.current) {
-      const targetBtn = Array.from(list.current.querySelectorAll<HTMLElement>('[data-row="file"]'))
-        .find(el => el.dataset.filePath === nextFile.path);
-      targetBtn?.scrollIntoView({ block: "nearest" });
+      fileButton(list.current, nextFile.path)?.scrollIntoView({ block: "nearest" });
     }
   }, [files, selectFile, isWide, effectiveSidebarCollapsed]);
 
@@ -1160,7 +1219,9 @@ function BranchBody({
             </button>
           )}
         </div>
-        <div ref={list} onKeyDown={moveRow} className="branch-scroll">
+        <div ref={list} onKeyDown={moveRow} className="branch-scroll"
+          data-view={compare ? "comparison" : log ? "history" : undefined}>
+          {!compare && <HoverHighlight selector=".branch-commit-row" />}
           {compare ? (
             !repo.hasHead ? <Notice>{msg("当前分支还没有提交记录")}</Notice>
               : !base ? (
@@ -1228,7 +1289,7 @@ function BranchBody({
                     <CommitRow
                       commit={item} target={target}
                       expanded={commit === item}
-                      select={() => selectCommit(item)}
+                      select={selectCommit}
                     >
                       {commit === item && (
                         history.detailError ? <Notice error retry={history.retryDetail}>{history.detailError}</Notice>

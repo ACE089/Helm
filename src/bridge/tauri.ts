@@ -269,6 +269,7 @@ export function createTauriBridge(): Bridge {
         strictMcpConfig: args.strictMcpConfig ?? false,
         sessionName: args.sessionName ?? null,
         pinEffort: args.pinEffort ?? false,
+        fastMode: args.fastMode ?? null,
       }),
     sendUserMessage: (tabId, text, images: ImagePayload[], routerMode) =>
       invoke("send_user_message", { tabId, text, images, routerMode }),
@@ -276,6 +277,7 @@ export function createTauriBridge(): Bridge {
       invoke("respond_permission", { tabId, requestId, decision, rememberTool }),
     setPermissionMode: (tabId, mode: UiMode) => invoke("set_permission_mode", { tabId, mode }),
     setModel: (tabId, model) => invoke("set_model", { tabId, model }),
+    setFastMode: (tabId, enabled) => invoke<boolean>("set_fast_mode", { tabId, enabled }),
     readTaskOutput: (path, taskId) => invoke("read_task_output", { path, taskId }),
     shellTask: (tabId,taskId,stop)=>invoke("shell_task",{tabId,taskId,stop}),
     interrupt: (tabId) => invoke<string>("interrupt", { tabId }),

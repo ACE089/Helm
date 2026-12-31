@@ -151,11 +151,11 @@ export function GitCommitActions({
         className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
       >
         {busy ? msg("执行中…") : msg("撤销 / 回退")}
-        <IconChevronDown size={11} />
+        <IconChevronDown size={11} className="menu-chevron" />
       </button>
-      {anchor && !blocked && (
+      {!blocked && (
         <AnchoredMenu anchor={anchor} width={298} onClose={() => setAnchor(null)} ariaLabel={msg("撤销或回退操作")}>
-          <div className="overflow-y-auto">
+          {anchor && <div className="overflow-y-auto">
             {aiBusy && (
               <div className="git-history-menu-warn">
                 <IconAlertTriangle size={12} className="mt-0.5 shrink-0" />
@@ -195,7 +195,7 @@ export function GitCommitActions({
                 </div>
               );
             })}
-          </div>
+          </div>}
         </AnchoredMenu>
       )}
       {pendingAction && (

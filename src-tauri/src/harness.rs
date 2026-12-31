@@ -175,6 +175,8 @@ pub struct HarnessModelCapability {
     pub thought_levels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_fast: bool,
 }
 
 const THOUGHT_LEVEL_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
@@ -235,6 +237,7 @@ pub fn parse_models_output(stdout: &str) -> Vec<HarnessModelCapability> {
                 name: base_name,
                 thought_levels: Vec::new(),
                 default_effort: None,
+                supports_fast: false,
             }
         });
         if let Some(level) = level {
@@ -779,24 +782,28 @@ claude-opus-5-5-high           Claude Opus 5.5 (High)\n";
         assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0], HarnessModelCapability {
             default_effort: None,
+            supports_fast: false,
             id: "gemini-4-neon".into(),
             name: "Gemini 4 Neon".into(),
             thought_levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
         });
         assert_eq!(parsed[1], HarnessModelCapability {
             default_effort: None,
+            supports_fast: false,
             id: "gemini-4-carbon".into(),
             name: "Gemini 4 Carbon".into(),
             thought_levels: vec!["low".into(), "medium".into(), "high".into()],
         });
         assert_eq!(parsed[2], HarnessModelCapability {
             default_effort: None,
+            supports_fast: false,
             id: "gemini-pro-orchestrator-neon".into(),
             name: "Orchestrator (Neon)".into(),
             thought_levels: vec![],
         });
         assert_eq!(parsed[3], HarnessModelCapability {
             default_effort: None,
+            supports_fast: false,
             id: "claude-opus-5-5".into(),
             name: "Claude Opus 5.5".into(),
             thought_levels: vec!["low".into(), "medium".into(), "high".into()],

@@ -13,6 +13,7 @@ import {
   stepEffortStopIndex,
   type EffortParticleOption,
 } from "./EffortParticleSlider";
+import { UnifiedModelEffortPill } from "./ModelEffortPill";
 
 const CLAUDE_OPTIONS: EffortParticleOption[] = [
   { value: "", label: "默认" },
@@ -320,5 +321,80 @@ describe("EffortParticleSlider SSR & reduced-motion rendering", () => {
       }),
     );
     expect(html).toBe("");
+  });
+
+  it("renders the Fast Mode toggle row inside EffortParticleSlider when showFastToggle is enabled", () => {
+    const offHtml = renderToStaticMarkup(
+      createElement(EffortParticleSlider, {
+        options: CLAUDE_OPTIONS,
+        value: "high",
+        subtitle: "Opus 4.6",
+        onSubtitleClick: () => undefined,
+        showFastToggle: true,
+        fastActive: false,
+        onToggleFast: () => undefined,
+        onChange: () => undefined,
+      }),
+    );
+    expect(offHtml).toContain("快速模式");
+    expect(offHtml).toContain('aria-label="开启快速模式"');
+    expect(offHtml).toContain('aria-pressed="false"');
+    expect(offHtml).toContain("M13 2 4.5 13.5");
+
+    const onHtml = renderToStaticMarkup(
+      createElement(EffortParticleSlider, {
+        options: CLAUDE_OPTIONS,
+        value: "high",
+        subtitle: "Opus 4.6",
+        onSubtitleClick: () => undefined,
+        showFastToggle: true,
+        fastActive: true,
+        onToggleFast: () => undefined,
+        onChange: () => undefined,
+      }),
+    );
+    expect(onHtml).toContain('aria-label="关闭快速模式"');
+    expect(onHtml).toContain('aria-pressed="true"');
+    expect(onHtml).toContain('fill="currentColor"');
+  });
+
+  it("renders the active Fast Mode bolt indicator on UnifiedModelEffortPill trigger only when active", () => {
+    const inactiveHtml = renderToStaticMarkup(
+      createElement(UnifiedModelEffortPill, {
+        modelLabel: "GPT-5.4",
+        modelValue: "gpt-5.4",
+        modelOptions: [{ value: "gpt-5.4", label: "GPT-5.4" }],
+        onModelChange: () => undefined,
+        effortOptions: ACP_OPTIONS,
+        effortValue: "high",
+        onEffortChange: () => undefined,
+        showFastToggle: true,
+        fastActive: false,
+        onToggleFast: () => undefined,
+        open: false,
+        onOpenChange: () => undefined,
+      }),
+    );
+    expect(inactiveHtml).toContain("GPT-5.4");
+    expect(inactiveHtml).not.toContain("快速模式");
+
+    const activeHtml = renderToStaticMarkup(
+      createElement(UnifiedModelEffortPill, {
+        modelLabel: "GPT-5.4",
+        modelValue: "gpt-5.4",
+        modelOptions: [{ value: "gpt-5.4", label: "GPT-5.4" }],
+        onModelChange: () => undefined,
+        effortOptions: ACP_OPTIONS,
+        effortValue: "high",
+        onEffortChange: () => undefined,
+        showFastToggle: true,
+        fastActive: true,
+        onToggleFast: () => undefined,
+        open: false,
+        onOpenChange: () => undefined,
+      }),
+    );
+    expect(activeHtml).toContain('title="GPT-5.4 · 快速模式"');
+    expect(activeHtml).toContain("M13 2 4.5 13.5");
   });
 });

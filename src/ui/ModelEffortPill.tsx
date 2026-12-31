@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AnimatedHeight } from "./AnimatedHeight";
+import { MenuPresence } from "./MenuPresence";
 import { useApp } from "../app-store";
-import { EffortParticleSlider, type EffortParticleOption } from "./EffortParticleSlider";
+import { EffortBoltIcon, EffortParticleSlider, type EffortParticleOption } from "./EffortParticleSlider";
 import { EFFORT_LABELS } from "../harness";
 import { msg } from "../locale";
 import { IconChevronDown, IconChevronRight } from "./Icons";
@@ -28,6 +30,10 @@ export function UnifiedModelEffortPill({
   onEffortChange,
   onEffortReset,
   effortResetDisabled = false,
+  showFastToggle = false,
+  fastActive = false,
+  onToggleFast,
+  fastDisabled = false,
   disabled = false,
   align = "right",
   sideChat = false,
@@ -46,6 +52,10 @@ export function UnifiedModelEffortPill({
   onEffortChange?: (value: string) => void;
   onEffortReset?: () => void;
   effortResetDisabled?: boolean;
+  showFastToggle?: boolean;
+  fastActive?: boolean;
+  onToggleFast?: () => void;
+  fastDisabled?: boolean;
   disabled?: boolean;
   align?: "left" | "right";
   sideChat?: boolean;
@@ -68,6 +78,15 @@ export function UnifiedModelEffortPill({
     "top",
     { overflowY: showModels ? "hidden" : "auto" },
   );
+  // A panel reopened during its exit is still mounted. Restore the roving
+  // keyboard target even when the slider/list mount effect won't run again.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel || panel.contains(document.activeElement)) return;
+    panel.querySelector<HTMLElement>('[role="slider"][tabindex="0"], [role="option"][tabindex="0"]')
+      ?.focus({ preventScroll: true });
+  }, [open, panelRef]);
+
   const dismiss = () => {
     onOpenChange(false);
     rootRef.current?.querySelector("button")?.focus({ preventScroll: true });
@@ -103,7 +122,8 @@ export function UnifiedModelEffortPill({
     };
   }, [open, showModels, hasEffort, onOpenChange]);
 
-  const resolvedTitle = triggerTitle ?? (effortLabel ? `${modelLabel} ${effortLabel}` : modelLabel);
+  const baseTitle = triggerTitle ?? (effortLabel ? `${modelLabel} ${effortLabel}` : modelLabel);
+  const resolvedTitle = showFastToggle && fastActive ? `${baseTitle} · ${msg("快速模式")}` : baseTitle;
 
   return (
     <div
@@ -133,6 +153,9 @@ export function UnifiedModelEffortPill({
           sideChat ? "max-w-[min(100%,196px)]" : "max-w-[min(100%,220px)]"
         } shrink whitespace-nowrap text-muted aria-expanded:bg-hover transition-colors hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50`}
       >
+        {showFastToggle && fastActive && (
+          <EffortBoltIcon size={12.5} filled className="text-[#8b5cf6]" />
+        )}
         <span className="truncate text-ui font-normal text-ink">{modelLabel}</span>
         {effortLabel && (
           <span
@@ -143,64 +166,99 @@ export function UnifiedModelEffortPill({
             {effortLabel}
           </span>
         )}
-        <IconChevronDown
-          size={13}
-          className={`opacity-65 transition-transform motion-reduce:transition-none ${open ? "rotate-180" : ""}`}
-        />
+        <IconChevronDown size={13} className="menu-chevron opacity-65" />
       </button>
 
-      {open && (
+      <MenuPresence>{open && (
         <div
           ref={panelRef}
+          data-placement="top"
           role="dialog"
           aria-label={showModels ? msg("选择模型") : msg("模型与思考强度")}
           className={`popover-panel absolute bottom-full z-30 mb-2 flex flex-col rounded-[14px] p-2 ${align === "left" ? "left-0" : "right-0"} ${sideChat ? "w-[248px]" : "w-[304px]"} max-w-[calc(100vw-24px)]`}
         >
-          {!showModels && onEffortChange ? (
-            <EffortParticleSlider
-              subtitle={modelSubtitle ?? modelLabel}
-              onSubtitleClick={hasModels ? () => setChoosingModel(true) : undefined}
-              options={effortOptions}
-              value={effortValue}
-              onReset={onEffortReset}
-              resetDisabled={effortResetDisabled}
-              onChange={onEffortChange}
-              onDismiss={dismiss}
-              compact={sideChat}
-            />
-          ) : (
-            <>
-              {(!sideChat || hasEffort) && (
-                <div className="mb-1 flex h-7 shrink-0 items-center gap-1.5 px-1 text-ui-sm font-medium text-muted">
-                  {hasEffort && (
+          <AnimatedHeight className="model-picker-view">
+            {!showModels && onEffortChange ? (
+              <EffortParticleSlider
+                subtitle={modelSubtitle ?? modelLabel}
+                onSubtitleClick={hasModels ? () => setChoosingModel(true) : undefined}
+                options={effortOptions}
+                value={effortValue}
+                onReset={onEffortReset}
+                resetDisabled={effortResetDisabled}
+                onChange={onEffortChange}
+                onDismiss={dismiss}
+                compact={sideChat}
+                showFastToggle={showFastToggle}
+                fastActive={fastActive}
+                onToggleFast={fastDisabled ? undefined : onToggleFast}
+              />
+            ) : (
+              <>
+                {(!sideChat || hasEffort) && (
+                  <div className="mb-1 flex h-7 shrink-0 items-center gap-1.5 px-1 text-ui-sm font-medium text-muted">
+                    {hasEffort && (
+                      <button
+                        type="button"
+                        onClick={() => setChoosingModel(false)}
+                        title={msg("返回思考强度")}
+                        aria-label={msg("返回思考强度")}
+                        className="flex size-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink"
+                      >
+                        <IconChevronRight size={14} className="rotate-180" />
+                      </button>
+                    )}
+                    {msg("选择模型")}
+                  </div>
+                )}
+                <ModelEffortList
+                  label={msg("选择模型")}
+                  options={modelOptions}
+                  value={modelValue}
+                  compact={sideChat}
+                  onSelect={(value) => {
+                    onModelChange?.(value);
+                    if (hasEffort) setChoosingModel(false);
+                    else dismiss();
+                  }}
+                />
+                {showFastToggle && !hasEffort && (
+                  <div className="mt-1 border-t border-line pt-1.5">
                     <button
                       type="button"
-                      onClick={() => setChoosingModel(false)}
-                      title={msg("返回思考强度")}
-                      aria-label={msg("返回思考强度")}
-                      className="flex size-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink"
+                      onClick={onToggleFast}
+                      disabled={disabled || fastDisabled || !onToggleFast}
+                      aria-pressed={fastActive}
+                      title={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
+                      aria-label={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
+                      className="flex h-7 w-full items-center gap-1.5 rounded-lg px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50"
                     >
-                      <IconChevronRight size={14} className="rotate-180" />
+                      <EffortBoltIcon
+                        size={13.5}
+                        filled={fastActive}
+                        className={fastActive ? "text-[#8b5cf6]" : "text-muted"}
+                      />
+                      <span className="mr-auto shrink-0">{msg("快速模式")}</span>
+                      <span
+                        aria-hidden="true"
+                        className={`relative inline-flex h-[16px] w-[28px] shrink-0 items-center rounded-full transition-colors ${
+                          fastActive ? "bg-[#8b5cf6]" : "bg-[color-mix(in_srgb,var(--ink)_18%,transparent)]"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform motion-reduce:transition-none ${
+                            fastActive ? "translate-x-[14px]" : "translate-x-[2px]"
+                          }`}
+                        />
+                      </span>
                     </button>
-                  )}
-                  {msg("选择模型")}
-                </div>
-              )}
-              <ModelEffortList
-                label={msg("选择模型")}
-                options={modelOptions}
-                value={modelValue}
-                compact={sideChat}
-                onSelect={(value) => {
-                  onModelChange?.(value);
-                  if (hasEffort) setChoosingModel(false);
-                  else dismiss();
-                }}
-              />
-            </>
-          )}
+                  </div>
+                )}
+              </>
+            )}
+          </AnimatedHeight>
         </div>
-      )}
+      )}</MenuPresence>
     </div>
   );
 }

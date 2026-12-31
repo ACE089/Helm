@@ -1,3 +1,4 @@
+import { MenuPresence } from "./MenuPresence";
 import { AcpOptionPill } from "./AcpOptionPill";
 import { ScheduleEditor } from "./ScheduleEditor";
 import { supportsScheduling, type ScheduleTarget } from "../schedule";
@@ -37,13 +38,13 @@ import {
 import { codexCollaboration, codexMode, confirmCodexFullAccess } from "../codex";
 import {
   findAcpConfigOption,
+  resolveAcpFastState,
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "../chat/acp-thought";
 import type { AcpConfigOption } from "../bridge/types";
 import { getHarnessCatalogEntry } from "../settings";
-import { isUntouchedNewChat } from "../provider/model-catalog";
-import { resolveCatalogModels } from "../provider/model-catalog";
+import { isUntouchedNewChat, modelSupportsFastMode, resolveCatalogModels } from "../provider/model-catalog";
 import { SCOPE_LABELS, slashSuggestionsFor, type SlashSuggestion } from "../chat/slash-commands";
 import { useSlashCommands } from "./use-slash-commands";
 import { collectPromptHistory, stepComposerHistory, type ComposerDraftSnapshot } from "../chat/input-history";
@@ -55,12 +56,15 @@ import {
 } from "../chat/composer-undo";
 import {
   COMPOSER_DRAFT_CLIPBOARD_MIME,
+  INLINE_CHIP_SELECTOR,
   clearEditorContentsNative,
   clearRangeNative,
+  deleteCodeRefChipNative,
   deletePasteChipNative,
   deleteQuoteChipNative,
+  deleteRangeInPlace,
   extractSelectedSegments,
-  findAdjacentRemovableChipForDeletion,
+  findAdjacentChipElementForDeletion,
   insertMentionAtRange,
   insertPasteChipAtRange,
   insertPlainTextAtRange,
@@ -76,13 +80,17 @@ import {
   readComposerCaretPosition,
   reconcilePastedSegments,
   registerPasteText,
+  removeChipElementInPlace,
+  removeTrailingSpaceAfterChip,
   resolvePasteText,
   shouldHandlePlusMenuKey,
   stripOrphanMentions,
+  syncSelectedChipHighlights,
 } from "./composer-editor";
 import {
   findMentionSegmentIndexForElement,
   insertMentionAtSegmentCursor,
+  moveCodeRefToSegmentCursor,
   moveMentionToSegmentCursor,
   movePasteToSegmentCursor,
   moveQuoteToSegmentCursor,
@@ -94,6 +102,8 @@ import {
 import {
   attachmentDisplayLabel,
   expandPasteSegment,
+  formatCodeRefLabel,
+  formatCodeRefText,
   hasBtwPrefixInSegments,
   hasDraftSegmentsContent,
   imagesToAttachments,
@@ -101,7 +111,9 @@ import {
   matchComposerTrigger,
   normalizeAfterEditorInput,
   normalizeAttachments,
+  parseTextWithCodeRefsToSegments,
   pasteChipLabel,
+  removeCodeRefSegment,
   removePasteSegment,
   removeQuoteSegment,
   resolveComposerPermissionMode,
@@ -188,6 +200,11 @@ import {
   PasteHoverPopover,
   createPasteChipDomElement,
 } from "./PasteChip";
+import {
+  CodeRefChipIcon,
+  CodeRefHoverPopover,
+  createCodeRefChipDomElement,
+} from "./CodeRefChip";
 
 interface ActiveTrigger {
   kind: "at" | "slash";
@@ -200,10 +217,19 @@ interface ActiveTrigger {
 type HoveredChip =
   | { variant: "mention"; text: string; kind: AttachmentKind; left: number; top: number }
   | { variant: "quote"; quoteId: string; text: string; anchor: QuotePopoverAnchor }
-  | { variant: "paste"; pasteId: string; text: string; anchor: QuotePopoverAnchor };
+  | { variant: "paste"; pasteId: string; text: string; anchor: QuotePopoverAnchor }
+  | {
+      variant: "codeRef";
+      codeRefId: string;
+      path: string;
+      startLine: number;
+      endLine: number;
+      text: string;
+      anchor: QuotePopoverAnchor;
+    };
 
 interface ComposerDragState {
-  kind: "tray-attachment" | "editor-mention" | "editor-quote" | "editor-paste";
+  kind: "tray-attachment" | "editor-mention" | "editor-quote" | "editor-paste" | "editor-coderef";
   label: string;
   attachmentKind?: AttachmentKind;
   thumbSrc?: string;
@@ -242,7 +268,7 @@ function createMentionChipElement(
 ): HTMLSpanElement {
   const chip = document.createElement("span");
   chip.contentEditable = "false";
-  chip.className = "mention-chip align-baseline";
+  chip.className = "mention-chip";
   chip.dataset.mentionId = mention.attachmentId;
   chip.dataset.attachmentId = mention.attachmentId;
   chip.dataset.label = mention.label;
@@ -274,6 +300,12 @@ function createPasteChipElement(
   return createPasteChipDomElement(paste);
 }
 
+function createCodeRefChipElement(
+  ref: Extract<DraftSegment, { type: "codeRef" }>,
+): HTMLSpanElement {
+  return createCodeRefChipDomElement(ref);
+}
+
 function renderSegmentsToDom(editor: HTMLElement, segments: DraftSegment[]): void {
   editor.innerHTML = "";
   if (segments.length === 0) return;
@@ -293,6 +325,8 @@ function renderSegmentsToDom(editor: HTMLElement, segments: DraftSegment[]): voi
     } else if (seg.type === "paste") {
       registerPasteText(seg.id, seg.text);
       frag.appendChild(createPasteChipElement(seg));
+    } else if (seg.type === "codeRef") {
+      frag.appendChild(createCodeRefChipElement(seg));
     } else {
       frag.appendChild(createMentionChipElement(seg));
     }
@@ -320,6 +354,7 @@ function hasContentBeforeNode(root: HTMLElement, target: Node): boolean {
           el.classList.contains("mention-chip") ||
           el.classList.contains("quote-chip") ||
           el.classList.contains("paste-chip") ||
+          el.classList.contains("code-ref-chip") ||
           el.nodeName === "BR"
         ) {
           return true;
@@ -465,6 +500,7 @@ export function Composer({
     setMode,
     setModel,
     setEffort,
+    setFastMode,
     setHarness,
     setAcpConfig,
   } = useApp.getState();
@@ -503,6 +539,7 @@ export function Composer({
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerDragCleanupRef = useRef<(() => void) | null>(null);
   const composerDragActiveRef = useRef(false);
+  const armedChipRef = useRef<HTMLElement | null>(null);
   const pendingCaretPositionRef = useRef<ComposerCaretPosition | null>(null);
   const pendingCaretAfterSegmentRef = useRef<number | null>(null);
   const pendingTextCaretRef = useRef<{ segmentIndex: number; charOffset: number } | null>(null);
@@ -703,7 +740,10 @@ export function Composer({
       const nextSeg = segments[segIndex + 1];
       const nextNode = editor.childNodes[domIndex + 1];
       if (
-        (seg.type === "mention" || seg.type === "quote" || seg.type === "paste") &&
+        (seg.type === "mention" ||
+          seg.type === "quote" ||
+          seg.type === "paste" ||
+          seg.type === "codeRef") &&
         nextSeg?.type === "text" &&
         /^[ \u00A0]/.test(nextSeg.text) &&
         nextNode &&
@@ -1200,13 +1240,42 @@ export function Composer({
     };
   }, []);
 
+  const setArmedChip = useCallback((chip: HTMLElement | null) => {
+    const prev = armedChipRef.current;
+    if (prev && prev !== chip) {
+      delete prev.dataset.armedDelete;
+    }
+    if (chip) {
+      chip.dataset.armedDelete = "true";
+    }
+    armedChipRef.current = chip;
+  }, []);
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const editor = editorRef.current;
+      if (!editor) return;
+      syncSelectedChipHighlights(editor);
+      const sel = window.getSelection();
+      const armed = armedChipRef.current;
+      if (armed && (!editor.contains(armed) || !sel || sel.rangeCount === 0 || !sel.isCollapsed || !editor.contains(sel.anchorNode))) {
+        setArmedChip(null);
+      }
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  }, [setArmedChip]);
+
   useEffect(() => {
     composerDragCleanupRef.current?.();
     composerDragCleanupRef.current = null;
     composerDragActiveRef.current = false;
+    setArmedChip(null);
     setComposerDrag(null);
     setPlusOpen(false);
-  }, [tab.id]);
+  }, [tab.id, setArmedChip]);
 
   const triggerKind = trigger?.kind ?? null;
   const triggerQuery = trigger?.kind === "at" ? trigger.query : "";
@@ -1462,7 +1531,7 @@ export function Composer({
     historyBrowsePassRef.current = false;
     const textLen = (editor.textContent ?? "").length;
     const hadContent = hasDraftSegmentsContent(lastSegmentsRef.current);
-    const hasNow = textLen > 0 || Boolean(editor.querySelector(".mention-chip, .quote-chip, .paste-chip"));
+    const hasNow = textLen > 0 || Boolean(editor.querySelector(INLINE_CHIP_SELECTOR));
     if (
       hadContent &&
       hasNow &&
@@ -1600,7 +1669,30 @@ export function Composer({
     const sel = window.getSelection();
     if (!sel) return;
     const range = document.createRange();
-    range.setStartAfter(node);
+    if (node.nodeType === Node.TEXT_NODE) {
+      range.setStart(node, (node.textContent ?? "").length);
+    } else {
+      range.setStartAfter(node);
+    }
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    savedRangeRef.current = range.cloneRange();
+  }, []);
+
+  const placeCaretNearChip = useCallback((chip: HTMLElement, clientX: number) => {
+    const editor = editorRef.current;
+    if (!editor || !editor.contains(chip)) return;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const rect = chip.getBoundingClientRect();
+    const before = rect.width > 0 && clientX < rect.left + rect.width / 2;
+    const range = document.createRange();
+    if (before) {
+      range.setStartBefore(chip);
+    } else {
+      range.setStartAfter(chip);
+    }
     range.collapse(true);
     sel.removeAllRanges();
     sel.addRange(range);
@@ -1625,35 +1717,93 @@ export function Composer({
     return endRange;
   }, []);
 
-  const insertMentionAtCaret = useCallback(
-    (attachment: AttachmentItem) => {
+  const insertMentionsAtCaret = useCallback(
+    (attachments: readonly AttachmentItem[], explicitRange?: Range | null) => {
+      if (attachments.length === 0) return;
       flushPendingStoreSync();
       const editor = editorRef.current;
       if (!editor) return;
-      const range = getInsertionRange(editor);
-      const chip = createMentionChipElement({
-        type: "mention",
-        attachmentId: attachment.id,
-        label: attachmentDisplayLabel(attachment),
-        path: attachment.path,
-        kind: attachment.kind,
-      });
+      const range =
+        explicitRange && editor.contains(explicitRange.startContainer)
+          ? explicitRange.cloneRange()
+          : getInsertionRange(editor);
+      const segmentsToInsert: DraftSegment[] = [];
+      for (const attachment of attachments) {
+        segmentsToInsert.push({
+          type: "mention",
+          attachmentId: attachment.id,
+          label: attachmentDisplayLabel(attachment),
+          path: attachment.path,
+          kind: attachment.kind,
+        });
+        segmentsToInsert.push({ type: "text", text: " " });
+      }
+      setArmedChip(null);
       suppressInputSyncRef.current = true;
-      let result: ReturnType<typeof insertMentionAtRange>;
+      let result: ReturnType<typeof insertSegmentsAtRange>;
       try {
-        result = insertMentionAtRange(editor, range, chip);
+        result = insertSegmentsAtRange(editor, range, segmentsToInsert, (seg) =>
+          seg.type === "quote"
+            ? createQuoteChipElement(seg)
+            : seg.type === "paste"
+              ? createPasteChipElement(seg)
+              : seg.type === "codeRef"
+                ? createCodeRefChipElement(seg)
+                : createMentionChipElement(seg),
+        );
       } finally {
         suppressInputSyncRef.current = false;
       }
-      if (!result.usedNative && result.fallbackSpace) {
-        placeCaretAfterNode(result.fallbackSpace);
+      if (!result.usedNative && result.lastInsertedNode) {
+        placeCaretAfterNode(result.lastInsertedNode);
       } else {
         saveCaretPosition();
       }
       syncDomToStore("structural");
       setTrigger(null);
     },
-    [flushPendingStoreSync, getInsertionRange, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
+    [flushPendingStoreSync, getInsertionRange, placeCaretAfterNode, saveCaretPosition, setArmedChip, syncDomToStore],
+  );
+
+  const insertStructuredSegmentsAtCaret = useCallback(
+    (segmentsToInsert: readonly DraftSegment[], source: ComposerEditSource = "paste") => {
+      if (segmentsToInsert.length === 0) return;
+      flushPendingStoreSync();
+      const editor = editorRef.current;
+      if (!editor) return;
+      const range = getInsertionRange(editor);
+      setArmedChip(null);
+      suppressInputSyncRef.current = true;
+      let result: ReturnType<typeof insertSegmentsAtRange>;
+      try {
+        result = insertSegmentsAtRange(editor, range, segmentsToInsert, (seg) =>
+          seg.type === "quote"
+            ? createQuoteChipElement(seg)
+            : seg.type === "paste"
+              ? createPasteChipElement(seg)
+              : seg.type === "codeRef"
+                ? createCodeRefChipElement(seg)
+                : createMentionChipElement(seg),
+        );
+      } finally {
+        suppressInputSyncRef.current = false;
+      }
+      if (!result.usedNative && result.lastInsertedNode) {
+        placeCaretAfterNode(result.lastInsertedNode);
+      } else {
+        saveCaretPosition();
+      }
+      syncDomToStore(source);
+      setTrigger(null);
+    },
+    [flushPendingStoreSync, getInsertionRange, placeCaretAfterNode, saveCaretPosition, setArmedChip, syncDomToStore],
+  );
+
+  const insertMentionAtCaret = useCallback(
+    (attachment: AttachmentItem) => {
+      insertMentionsAtCaret([attachment]);
+    },
+    [insertMentionsAtCaret],
   );
 
   const insertPasteChipAtCaret = useCallback(
@@ -1855,9 +2005,9 @@ export function Composer({
   );
 
   const attachBrowserFiles = useCallback(
-    async (fileList: FileList | File[]) => {
+    async (fileList: FileList | File[]): Promise<AttachmentItem[]> => {
       const files = Array.from(fileList);
-      if (files.length === 0) return;
+      if (files.length === 0) return [];
 
       const noImages = rejectsImages(tab);
       const supportedFiles: File[] = [];
@@ -1887,8 +2037,9 @@ export function Composer({
       if (rejectedFilesCount > 0) {
         showToast(msg("此运行环境不支持文件引用"), "warn");
       }
-      if (supportedFiles.length === 0) return;
+      if (supportedFiles.length === 0) return [];
 
+      const addedItems: AttachmentItem[] = [];
       const withPaths: string[] = [];
       const browserOnly: File[] = [];
       for (const file of supportedFiles) {
@@ -1899,7 +2050,8 @@ export function Composer({
 
       if (withPaths.length > 0) {
         try {
-          await addFilePaths(withPaths);
+          const addedFromPaths = await addFilePaths(withPaths);
+          addedItems.push(...addedFromPaths);
         } catch (error: unknown) {
           const message =
             error && typeof error === "object" && "message" in error
@@ -1942,11 +2094,21 @@ export function Composer({
             ...(previewUrl ? { previewUrl } : {}),
           });
         }
-        if (built.length > 0) addAttachments(built);
+        if (built.length > 0) {
+          addAttachments(built);
+          const state = useApp.getState();
+          const liveTab =
+            state.tabs[tab.id] ?? (state.welcomeTab.id === tab.id ? state.welcomeTab : null);
+          const byId = new Map((liveTab?.attachments ?? []).map((item) => [item.id, item]));
+          for (const item of built) {
+            addedItems.push(byId.get(item.id) ?? item);
+          }
+        }
         if (failedImages.length > 0) {
           showToast(msg("无法读取图片：{name}", { name: failedImages[0] }), "error");
         }
       }
+      return addedItems;
     },
     [tab, allowFiles, addAttachments, addFilePaths, showToast],
   );
@@ -2203,6 +2365,46 @@ export function Composer({
     [flushPendingStoreSync, getTabUndoHistory, saveCaretPosition, setDraftSegments, syncDomToStore, tab.attachments],
   );
 
+  const removeCodeRefFromDraft = useCallback(
+    (codeRefId: string) => {
+      flushPendingStoreSync();
+      setArmedChip(null);
+      const editor = editorRef.current;
+      if (editor) {
+        suppressInputSyncRef.current = true;
+        let deleted = false;
+        try {
+          deleted = deleteCodeRefChipNative(editor, codeRefId);
+        } finally {
+          suppressInputSyncRef.current = false;
+        }
+        if (deleted) {
+          setHoveredChip(null);
+          saveCaretPosition();
+          syncDomToStore("structural");
+          return;
+        }
+      }
+      const current = editor ? parseDomToSegments(editor) : lastSegmentsRef.current;
+      const next = removeCodeRefSegment(current, codeRefId);
+      if (next === current) return;
+      historyBrowsePassRef.current = false;
+      getTabUndoHistory().record(
+        { segments: next, attachments: tab.attachments, caret: { kind: "end" } },
+        { source: "structural", forceBreak: true },
+      );
+      skipNextExternalUndoRecordRef.current = true;
+      focusAfterMountRef.current = true;
+      setHoveredChip(null);
+      lastSegmentsRef.current = next;
+      lastAttachmentsRef.current = tab.attachments;
+      lastSyncedTabIdRef.current = "";
+      setDraftSegments(next);
+      setEditorEpoch((n) => n + 1);
+    },
+    [flushPendingStoreSync, getTabUndoHistory, saveCaretPosition, setArmedChip, setDraftSegments, syncDomToStore, tab.attachments],
+  );
+
   const expandPasteInDraft = useCallback(
     (pasteId: string) => {
       flushPendingStoreSync();
@@ -2261,20 +2463,72 @@ export function Composer({
     ) {
       const editor = editorRef.current;
       if (editor) {
-        const targetChip = findAdjacentRemovableChipForDeletion(
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+          const range = sel.getRangeAt(0);
+          if (editor.contains(range.startContainer) && editor.contains(range.endContainer)) {
+            const { hasStructured, expandedRange } = extractSelectedSegments(editor, range);
+            if (hasStructured) {
+              event.preventDefault();
+              setArmedChip(null);
+              setHoveredChip(null);
+              suppressInputSyncRef.current = true;
+              try {
+                deleteRangeInPlace(editor, expandedRange ?? range);
+              } finally {
+                suppressInputSyncRef.current = false;
+              }
+              syncSelectedChipHighlights(editor);
+              saveCaretPosition();
+              syncDomToStore("structural");
+              refreshTrigger();
+              return;
+            }
+          }
+        }
+
+        const armed = armedChipRef.current;
+        if (armed && editor.contains(armed)) {
+          event.preventDefault();
+          setArmedChip(null);
+          setHoveredChip(null);
+          suppressInputSyncRef.current = true;
+          try {
+            removeChipElementInPlace(editor, armed);
+          } finally {
+            suppressInputSyncRef.current = false;
+          }
+          saveCaretPosition();
+          syncDomToStore("structural");
+          refreshTrigger();
+          return;
+        }
+
+        const hit = findAdjacentChipElementForDeletion(
           editor,
           event.key === "Backspace" ? "backward" : "forward",
         );
-        if (targetChip) {
+        if (hit) {
           event.preventDefault();
-          if (targetChip.kind === "quote") {
-            removeQuoteFromDraft(targetChip.id);
+          if (hit.trailingSpace) {
+            suppressInputSyncRef.current = true;
+            try {
+              removeTrailingSpaceAfterChip(editor, hit.chip, hit.trailingSpace);
+            } finally {
+              suppressInputSyncRef.current = false;
+            }
+            setArmedChip(hit.chip);
+            saveCaretPosition();
+            syncDomToStore("input");
+            refreshTrigger();
           } else {
-            removePasteFromDraft(targetChip.id);
+            setArmedChip(hit.chip);
           }
           return;
         }
       }
+    } else if (!["Shift", "Meta", "Control", "Alt"].includes(event.key)) {
+      if (armedChipRef.current) setArmedChip(null);
     }
 
     if (activeSuggestionCount > 0 && trigger) {
@@ -2437,12 +2691,14 @@ export function Composer({
     event.clipboardData.setData("text/plain", segmentsToPlainText(selectedSegments));
     event.clipboardData.setData(COMPOSER_DRAFT_CLIPBOARD_MIME, JSON.stringify(selectedSegments));
     if (cut) {
+      setArmedChip(null);
       suppressInputSyncRef.current = true;
       try {
-        clearRangeNative(editor, expandedRange ?? range);
+        deleteRangeInPlace(editor, expandedRange ?? range);
       } finally {
         suppressInputSyncRef.current = false;
       }
+      syncSelectedChipHighlights(editor);
       saveCaretPosition();
       syncDomToStore("cut");
       refreshTrigger();
@@ -2458,10 +2714,21 @@ export function Composer({
   };
 
   const onPaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    setArmedChip(null);
     const imageFiles = extractClipboardImageFiles(event.clipboardData);
     if (imageFiles.length > 0) {
       event.preventDefault();
-      void attachBrowserFiles(imageFiles);
+      const editor = editorRef.current;
+      const shouldInsertInline = Boolean(
+        editor && hasDraftSegmentsContent(parseDomToSegments(editor, lastSegmentsRef.current)),
+      );
+      const insertionRange = shouldInsertInline && editor ? getInsertionRange(editor) : null;
+      void attachBrowserFiles(imageFiles).then((added) => {
+        if (!shouldInsertInline || added.length === 0) return;
+        const addedImages = added.filter((att) => att.kind === "image");
+        if (addedImages.length === 0) return;
+        insertMentionsAtCaret(addedImages, insertionRange);
+      });
       return;
     }
 
@@ -2482,6 +2749,11 @@ export function Composer({
           .filter((seg): seg is Extract<DraftSegment, { type: "paste" }> => seg.type === "paste")
           .map((seg) => seg.id),
       );
+      const existingCodeRefIds = new Set(
+        currentSegments
+          .filter((seg): seg is Extract<DraftSegment, { type: "codeRef" }> => seg.type === "codeRef")
+          .map((seg) => seg.id),
+      );
       const reconciled = reconcilePastedSegments(
         parsedStructured,
         tab.attachments,
@@ -2489,31 +2761,11 @@ export function Composer({
         () => makeLocalId("quote"),
         existingPasteIds,
         () => makeLocalId("paste"),
+        existingCodeRefIds,
+        () => makeLocalId("coderef"),
       );
       if (reconciled.length > 0) {
-        const range = getInsertionRange(editor);
-        suppressInputSyncRef.current = true;
-        let result: ReturnType<typeof insertSegmentsAtRange>;
-        try {
-          result = insertSegmentsAtRange(editor, range, reconciled, (seg) =>
-            seg.type === "quote"
-              ? createQuoteChipElement(seg)
-              : seg.type === "paste"
-                ? createPasteChipElement(seg)
-                : createMentionChipElement(seg),
-          );
-        } finally {
-          suppressInputSyncRef.current = false;
-        }
-        if (!result.usedNative) {
-          if (result.lastInsertedNode) {
-            placeCaretAfterNode(result.lastInsertedNode);
-          }
-        } else {
-          saveCaretPosition();
-        }
-        syncDomToStore("paste");
-        setTrigger(null);
+        insertStructuredSegmentsAtCaret(reconciled, "paste");
         return;
       }
     }
@@ -2523,7 +2775,16 @@ export function Composer({
       if (shouldCollapsePastedText(plain)) {
         insertPasteChipAtCaret(plain);
       } else {
-        insertTextAtCaret(plain, "paste");
+        const parsedCodeRefs = parseTextWithCodeRefsToSegments(plain, () => makeLocalId("coderef"));
+        if (parsedCodeRefs.some((seg) => seg.type === "codeRef")) {
+          const endsWithCodeRef = parsedCodeRefs[parsedCodeRefs.length - 1]?.type === "codeRef";
+          const withSpace: DraftSegment[] = endsWithCodeRef
+            ? [...parsedCodeRefs, { type: "text", text: " " }]
+            : parsedCodeRefs;
+          insertStructuredSegmentsAtCaret(withSpace, "paste");
+        } else {
+          insertTextAtCaret(plain, "paste");
+        }
       }
     }
   };
@@ -2612,6 +2873,7 @@ export function Composer({
   };
 
   const handleEditorMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+    setArmedChip(null);
     historyBrowsePassRef.current = false;
     getTabUndoHistory().disarmArrowDownRedo();
     const target = event.target as HTMLElement | null;
@@ -2620,6 +2882,7 @@ export function Composer({
     const editorWrap = editorWrapRef.current;
     if (!editor || !editorWrap) return;
 
+    const downClientX = event.clientX;
     const mentionChip = target.closest(".mention-chip") as HTMLElement | null;
     if (mentionChip && editor.contains(mentionChip)) {
       event.preventDefault();
@@ -2695,7 +2958,7 @@ export function Composer({
         },
         onClickWithoutDrag: () => {
           editor.focus();
-          placeCaretAfterNode(mentionChip);
+          placeCaretNearChip(mentionChip, downClientX);
         },
       });
       return;
@@ -2770,7 +3033,7 @@ export function Composer({
         },
         onClickWithoutDrag: () => {
           editor.focus();
-          placeCaretAfterNode(quoteChip);
+          placeCaretNearChip(quoteChip, downClientX);
         },
       });
       return;
@@ -2865,6 +3128,84 @@ export function Composer({
           expandPasteInDraft(pasteId);
         },
       });
+      return;
+    }
+
+    const codeRefChip = target.closest(".code-ref-chip") as HTMLElement | null;
+    if (codeRefChip && editor.contains(codeRefChip)) {
+      event.preventDefault();
+      const codeRefId = codeRefChip.dataset.codeRefId || "";
+      const path = codeRefChip.dataset.codeRefPath || "";
+      const startLine = Number(codeRefChip.dataset.codeRefStart || "0");
+      const endLine = Number(codeRefChip.dataset.codeRefEnd || codeRefChip.dataset.codeRefStart || "0");
+      if (!codeRefId || !path || startLine < 1) return;
+      const chipLabel = formatCodeRefLabel(path, startLine, endLine).label;
+
+      composerDragCleanupRef.current?.();
+      let latestDrop: ResolvedDropTarget | null = null;
+
+      composerDragCleanupRef.current = startComposerPointerDrag(event, {
+        scrollContainer: editor,
+        onDragStart: (pt) => {
+          composerDragActiveRef.current = true;
+          setHoveredChip(null);
+          setTrigger(null);
+          codeRefChip.dataset.dragging = "true";
+          latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+          setComposerDrag({
+            kind: "editor-coderef",
+            label: chipLabel,
+            pointerX: pt.x,
+            pointerY: pt.y,
+            indicator: latestDrop?.indicator ?? null,
+          });
+        },
+        onPointerMove: (pt) => {
+          latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+          setComposerDrag((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pointerX: pt.x,
+                  pointerY: pt.y,
+                  indicator: latestDrop?.indicator ?? null,
+                }
+              : null,
+          );
+        },
+        onCommit: (pt) => {
+          composerDragCleanupRef.current = null;
+          composerDragActiveRef.current = false;
+          delete codeRefChip.dataset.dragging;
+          const drop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y) ?? latestDrop;
+          setComposerDrag(null);
+          if (!drop) return;
+          flushPendingStoreSync();
+          const currentSegments = parseDomToSegments(editor);
+          const moved = moveCodeRefToSegmentCursor(currentSegments, codeRefId, drop.cursor);
+          if (!moved) {
+            editor.focus();
+            placeCaretNearChip(codeRefChip, downClientX);
+            return;
+          }
+          pendingCaretPositionRef.current = {
+            kind: "afterSegment",
+            segmentIndex: moved.insertedSegmentIndex,
+          };
+          focusAfterMountRef.current = true;
+          setDraftSegments(moved.segments);
+        },
+        onCancel: () => {
+          composerDragCleanupRef.current = null;
+          composerDragActiveRef.current = false;
+          delete codeRefChip.dataset.dragging;
+          setComposerDrag(null);
+        },
+        onClickWithoutDrag: () => {
+          editor.focus();
+          placeCaretNearChip(codeRefChip, downClientX);
+        },
+      });
     }
   };
 
@@ -2939,6 +3280,38 @@ export function Composer({
         setHoveredChip({ variant: "paste", pasteId, text, anchor });
         setCopiedChip(false);
       }
+      return;
+    }
+
+    const codeRef = target.closest(".code-ref-chip") as HTMLElement | null;
+    if (codeRef) {
+      if (hoverCloseTimerRef.current) {
+        clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
+      if (copyResetTimerRef.current) {
+        clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
+      const refRect = codeRef.getBoundingClientRect();
+      const wrapRect = editorWrapRef.current.getBoundingClientRect();
+      const anchor = computeQuotePopoverAnchor(refRect, wrapRect);
+      const codeRefId = codeRef.dataset.codeRefId || "";
+      const path = codeRef.dataset.codeRefPath || "";
+      const startLine = Number(codeRef.dataset.codeRefStart || "0");
+      const endLine = Number(codeRef.dataset.codeRefEnd || codeRef.dataset.codeRefStart || "0");
+      if (codeRefId && path && startLine >= 1) {
+        setHoveredChip({
+          variant: "codeRef",
+          codeRefId,
+          path,
+          startLine,
+          endLine: endLine >= startLine ? endLine : startLine,
+          text: formatCodeRefText(path, startLine, endLine >= startLine ? endLine : startLine),
+          anchor,
+        });
+        setCopiedChip(false);
+      }
     }
   };
 
@@ -2951,9 +3324,7 @@ export function Composer({
   };
 
   const handleEditorMouseOut = (event: React.MouseEvent<HTMLDivElement>) => {
-    const fromEl = (event.target as HTMLElement | null)?.closest(
-      ".mention-chip, .quote-chip, .paste-chip",
-    );
+    const fromEl = (event.target as HTMLElement | null)?.closest(INLINE_CHIP_SELECTOR);
     if (!fromEl) return;
     const toEl = event.relatedTarget as HTMLElement | null;
     if (toEl && fromEl.contains(toEl)) return;
@@ -2985,6 +3356,7 @@ export function Composer({
 
   const acpModelOption = findAcpConfigOption(otherOptions, "model");
   const acpThoughtOption = findAcpConfigOption(otherOptions, "thought_level");
+  const acpFastOption = findAcpConfigOption(otherOptions, "service_tier");
   const catalogCollaboration = tab.live
     ? otherOptions.find((option) => option.id === "collaboration")
     : undefined;
@@ -2992,6 +3364,7 @@ export function Composer({
     (option) =>
       option !== acpModelOption &&
       option !== acpThoughtOption &&
+      option !== acpFastOption &&
       !(tab.harness === "codex" && option.id === "collaboration"),
   );
   const acpExtraOptions = tab.harness === "codex"
@@ -3037,6 +3410,19 @@ export function Composer({
   const acpThoughtDefault = acpThoughtChoices.find(
     (item) => item.value === "" || item.value === "default",
   );
+  const acpFast = acpTab
+    ? resolveAcpFastState({
+        harness: tab.harness,
+        live: tab.live,
+        sameSessionModel,
+        modelValue: acpModelValue,
+        modelName: acpModelChoice?.name,
+        rawFastOption: acpFastOption,
+        acpConfig: tab.acpConfig,
+        modelCapabilities: acpCatalogEntry?.modelCapabilities,
+      })
+    : null;
+  const claudeSupportsFast = !acpTab && modelSupportsFastMode(model, tab.chat.init ?? lastInit);
 
   const renderMentionDeckRows = (
     items: MentionDeckItem[],
@@ -3729,6 +4115,30 @@ export function Composer({
                 }}
                 onMouseLeave={scheduleHoverClose}
               />
+            ) : hoveredChip.variant === "codeRef" ? (
+              <CodeRefHoverPopover
+                path={hoveredChip.path}
+                startLine={hoveredChip.startLine}
+                endLine={hoveredChip.endLine}
+                anchor={hoveredChip.anchor}
+                copied={copiedChip}
+                onOpen={() => {
+                  void useApp.getState().openFileInWorkbench(hoveredChip.path, {
+                    tabId: tab.id,
+                    line: hoveredChip.startLine,
+                    endLine: hoveredChip.endLine,
+                  });
+                }}
+                onCopy={() => void copyHoveredChip()}
+                onRemove={() => removeCodeRefFromDraft(hoveredChip.codeRefId)}
+                onMouseEnter={() => {
+                  if (hoverCloseTimerRef.current) {
+                    clearTimeout(hoverCloseTimerRef.current);
+                    hoverCloseTimerRef.current = null;
+                  }
+                }}
+                onMouseLeave={scheduleHoverClose}
+              />
             ) : (
               <div
                 onMouseEnter={() => {
@@ -3789,6 +4199,7 @@ export function Composer({
             spellCheck={false}
             onInput={(event) => {
               if (isComposingRef.current || suppressInputSyncRef.current) return;
+              if (armedChipRef.current) setArmedChip(null);
               const nativeInputType = (event.nativeEvent as InputEvent | undefined)?.inputType;
               if (nativeInputType === "insertFromPaste" || nativeInputType === "insertFromDrop") {
                 pendingInputSourceRef.current = "paste";
@@ -3802,6 +4213,7 @@ export function Composer({
             }}
             onCompositionStart={() => {
               ime.onCompositionStart();
+              if (armedChipRef.current) setArmedChip(null);
               historyBrowsePassRef.current = false;
               setShowPlaceholder(false);
             }}
@@ -3835,6 +4247,7 @@ export function Composer({
             }}
             onBlur={() => {
               editorFocusedRef.current = false;
+              setArmedChip(null);
               flushPendingStoreSync();
             }}
             onCopy={onCopy}
@@ -3903,8 +4316,9 @@ export function Composer({
                 <IconPlus size={16} />
               </button>
 
-              {plusOpen && (
+              <MenuPresence>{plusOpen && (
                 <div
+                  data-placement="top"
                   className={`mention-deck__menu absolute bottom-full left-0 z-30 mb-2 ${
                     plusView === "context" ? "w-[360px] max-w-[calc(100vw-32px)]" : "w-[310px] max-w-[calc(100vw-32px)]"
                   }`}
@@ -4176,7 +4590,7 @@ export function Composer({
                     </div>
                   )}
                 </div>
-              )}
+              )}</MenuPresence>
             </div>
 
             {isUntouchedNewChat(tab) ? (
@@ -4321,6 +4735,13 @@ export function Composer({
                     effortResetDisabled={
                       acpThoughtDefault ? acpThoughtValue === acpThoughtDefault.value : false
                     }
+                    showFastToggle={Boolean(acpFast?.supported)}
+                    fastActive={Boolean(acpFast?.active)}
+                    onToggleFast={
+                      acpFast?.supported
+                        ? () => void setAcpConfig(acpFast.configId, acpFast.active ? acpFast.offValue : acpFast.onValue)
+                        : undefined
+                    }
                     disabled={tab.live && tab.chat.status === "starting" && !tab.chat.acp}
                     open={modelOpen}
                     onOpenChange={(next) => {
@@ -4363,6 +4784,9 @@ export function Composer({
                 onEffortChange={(nextEffort) => void setEffort(nextEffort || null)}
                 onEffortReset={() => void setEffort(null)}
                 effortResetDisabled={!tab.effort}
+                showFastToggle={claudeSupportsFast}
+                fastActive={claudeSupportsFast && Boolean(tab.fastMode)}
+                onToggleFast={claudeSupportsFast ? () => void setFastMode(!tab.fastMode) : undefined}
                 open={modelOpen}
                 onOpenChange={(next) => {
                   setModelOpen(next);
@@ -4454,6 +4878,11 @@ export function Composer({
             ) : composerDrag.kind === "editor-paste" ? (
               <div className="flex max-w-[240px] items-center gap-1.5 rounded-[9px] px-2 py-1 text-ui-xs text-ink">
                 <PasteChipIcon size={12} className="opacity-75" />
+                <span className="truncate">{composerDrag.label}</span>
+              </div>
+            ) : composerDrag.kind === "editor-coderef" ? (
+              <div className="flex max-w-[260px] items-center gap-1.5 rounded-[9px] px-2 py-1 font-mono text-ui-xs text-blue">
+                <CodeRefChipIcon size={12} className="opacity-85" />
                 <span className="truncate">{composerDrag.label}</span>
               </div>
             ) : (

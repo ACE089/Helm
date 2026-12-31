@@ -235,6 +235,7 @@ async fn local_launches_and_provider_edits_make_zero_guard_requests_and_reenable
         strict_mcp_config: false,
         session_name: None,
         pin_effort: false,
+        fast_mode: None,
     };
     state
         .sessions

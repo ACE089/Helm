@@ -58,6 +58,7 @@
   "读取 Claude 命令超时": ["Timed out while reading Claude commands","Claude のコマンドの読み込みがタイムアウトしました","Claude 명령을 읽는 중 시간이 초과되었습니다"],
   "Router 使用固定权限": ["Router uses a fixed permission mode","Router の権限モードは固定です","Router는 고정된 권한 모드를 사용합니다"],
   "Router 不运行后台命令": ["Router does not run background commands","Router はバックグラウンドコマンドを実行しません","Router는 백그라운드 명령을 실행하지 않습니다"],
+  "Router 不支持快速模式": ["Router does not support fast mode","Router は高速モードに対応していません","Router는 빠른 모드를 지원하지 않습니다"],
   "后台命令操作失败": ["The background command operation failed","バックグラウンドコマンドの操作に失敗しました","백그라운드 명령 작업이 실패했습니다"],
   "后台命令操作超时": ["The background command operation timed out","バックグラウンドコマンドの操作がタイムアウトしました","백그라운드 명령 작업 시간이 초과되었습니다"],
   "CLI 输出单行超过 {size} MiB 上限，已终止该会话进程": ["A CLI output line exceeded the {size} MiB limit. The session process was terminated","CLI の出力が 1 行あたり {size} MiB の上限を超えたため、セッションプロセスを終了しました","CLI 출력 한 줄이 {size} MiB 제한을 초과해 세션 프로세스를 종료했습니다"],

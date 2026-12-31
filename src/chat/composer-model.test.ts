@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  appendCodeRefSegment,
   appendQueuedPrompt,
   appendQuoteSegment,
   attachmentDisplayLabel,
   countTextLines,
   editQueuedPrompt,
   expandPasteSegment,
+  formatCodeRefLabel,
+  formatCodeRefRange,
+  formatCodeRefText,
   formatQueuedAttachmentSummary,
   formatQuoteMarkdown,
   hasBtwPrefixInSegments,
@@ -16,10 +20,13 @@ import {
   normalizeAfterEditorInput,
   normalizeAttachments,
   normalizeQuotedText,
+  parseCodeReferenceToken,
   parseMarkdownQuotesToSegments,
+  parseTextWithCodeRefsToSegments,
   pasteChipLabel,
   prepareDraftForQueue,
   reconcileEditingQueueIndex,
+  removeCodeRefSegment,
   removeMentionSegments,
   removePasteSegment,
   removeQueuedPromptAt,
@@ -776,5 +783,108 @@ describe("composer-model", () => {
         [{ type: "paste", id: "p2", text: tenLines }],
       ),
     ).toBe(false);
+  });
+
+  it("formats, parses, appends, removes, and serializes codeRef segments cleanly", () => {
+    const ref = {
+      path: "/path/to/workspace/src/main/java/com/example/RuleChecker.java",
+      startLine: 915,
+      endLine: 923,
+    };
+    expect(formatCodeRefRange(915, 923)).toBe("915-923");
+    expect(formatCodeRefRange(42, 42)).toBe("42");
+    expect(formatCodeRefText(ref.path, ref.startLine, ref.endLine)).toBe(
+      "/path/to/workspace/src/main/java/com/example/RuleChecker.java:915-923",
+    );
+    expect(formatCodeRefLabel(ref.path, ref.startLine, ref.endLine)).toEqual({
+      fileName: "RuleChecker.java",
+      lineRange: "915-923",
+      label: "RuleChecker.java:915-923",
+    });
+    expect(formatCodeRefLabel("/path/to/App.tsx", 7, 7)).toEqual({
+      fileName: "App.tsx",
+      lineRange: "7",
+      label: "App.tsx:7",
+    });
+
+    // Token parsing: absolute, relative, ~/, #L syntax, inverted range, and rejections
+    expect(
+      parseCodeReferenceToken("/path/to/workspace/src/RuleChecker.java:915-923"),
+    ).toEqual({
+      path: "/path/to/workspace/src/RuleChecker.java",
+      startLine: 915,
+      endLine: 923,
+    });
+    expect(parseCodeReferenceToken("src/ui/Composer.tsx:42")).toEqual({
+      path: "src/ui/Composer.tsx",
+      startLine: 42,
+      endLine: 42,
+    });
+    expect(parseCodeReferenceToken("~/project/src/index.ts#L10-L20")).toEqual({
+      path: "~/project/src/index.ts",
+      startLine: 10,
+      endLine: 20,
+    });
+    expect(parseCodeReferenceToken("src/App.tsx:30-10")).toBeNull();
+    expect(parseCodeReferenceToken("https://example.com/a.ts:10-20")).toBeNull();
+    expect(parseCodeReferenceToken("12:34")).toBeNull();
+    expect(parseCodeReferenceToken("localhost:3000")).toBeNull();
+    expect(parseCodeReferenceToken("no-line-number.ts")).toBeNull();
+
+    // Mixed text parsing (preserves surrounding prose and skips fenced code blocks)
+    let idSeq = 0;
+    const parsed = parseTextWithCodeRefsToSegments(
+      "请看 /path/to/workspace/src/RuleChecker.java:915-923 和 src/App.tsx:12，不要改：\n```\n/path/to/ignored.ts:1-5\n```",
+      () => `cr-${++idSeq}`,
+    );
+    expect(parsed).toEqual([
+      { type: "text", text: "请看 " },
+      {
+        type: "codeRef",
+        id: "cr-1",
+        path: "/path/to/workspace/src/RuleChecker.java",
+        startLine: 915,
+        endLine: 923,
+      },
+      { type: "text", text: " 和 " },
+      { type: "codeRef", id: "cr-2", path: "src/App.tsx", startLine: 12, endLine: 12 },
+      { type: "text", text: "，不要改：\n```\n/path/to/ignored.ts:1-5\n```" },
+    ]);
+
+    // Append, serialize, reload via parseMarkdownQuotesToSegments, and remove
+    const appended = appendCodeRefSegment(
+      [{ type: "text", text: "请检查" }],
+      { id: "cr-10", ...ref },
+    );
+    expect(appended).toEqual([
+      { type: "text", text: "请检查 " },
+      { type: "codeRef", id: "cr-10", ...ref },
+      { type: "text", text: " " },
+    ]);
+    expect(hasDraftSegmentsContent(appended)).toBe(true);
+    // Inside workspace cwd -> serialized relative to workspace; outside cwd -> stays absolute
+    const serialized = serializeDraftForSend(appended, [], "/path/to/workspace");
+    expect(serialized.text).toBe(
+      "请检查 src/main/java/com/example/RuleChecker.java:915-923",
+    );
+    const serializedExternal = serializeDraftForSend(appended, [], "/other/workspace");
+    expect(serializedExternal.text).toBe(
+      "请检查 /path/to/workspace/src/main/java/com/example/RuleChecker.java:915-923",
+    );
+
+    const reloaded = parseMarkdownQuotesToSegments(serialized.text);
+    expect(reloaded.some((s) => s.type === "codeRef" && s.startLine === 915 && s.endLine === 923)).toBe(
+      true,
+    );
+
+    expect(
+      removeCodeRefSegment(
+        [
+          { type: "codeRef", id: "cr-10", ...ref },
+          { type: "text", text: " " },
+        ],
+        "cr-10",
+      ),
+    ).toEqual([]);
   });
 });

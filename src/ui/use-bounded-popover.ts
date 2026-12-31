@@ -82,6 +82,8 @@ export function useBoundedPopover(
         placement,
         preferredHeight,
       );
+      panel.dataset.placement = layout.top === "auto" ? "top" : "bottom";
+      panel.style.setProperty("--popover-max-height", layout.maxHeight + "px");
       Object.assign(panel.style, {
         margin: "0",
         minWidth: "0",

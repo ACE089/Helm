@@ -219,5 +219,11 @@
   "展开编辑": ["Expand","展開して編集","펼쳐서 편집"],
   "复制粘贴内容": ["Copy pasted text","貼り付け内容をコピー","붙여넣은 내용 복사"],
   "移除粘贴内容": ["Remove pasted text","貼り付け内容を削除","붙여넣은 내용 제거"],
-  "内容较长，点击标签或「展开编辑」查看和修改全部内容": ["Long text truncated. Click the chip or Expand to view and edit all.","内容が長いため省略されています。タグまたは「展開して編集」をクリックして全文を表示・編集できます。","내용이 길어 일부만 표시됩니다. 태그 또는 '펼쳐서 편집'을 클릭해 전체를 보고 수정하세요."]
+  "内容较长，点击标签或「展开编辑」查看和修改全部内容": ["Long text truncated. Click the chip or Expand to view and edit all.","内容が長いため省略されています。タグまたは「展開して編集」をクリックして全文を表示・編集できます。","내용이 길어 일부만 표시됩니다. 태그 또는 '펼쳐서 편집'을 클릭해 전체를 보고 수정하세요."],
+  "快速模式": ["Fast mode","高速モード","빠른 모드"],
+  "快速": ["Fast","高速","빠름"],
+  "快速模式将在下一条消息生效（会话以 --resume 续接）": ["Fast mode will apply on the next message (resumed via --resume)","高速モードは次のメッセージから有効になります（--resume で再開）","빠른 모드는 다음 메시지부터 적용됩니다(--resume으로 이어짐)"],
+  "跳转到代码位置": ["Jump to code location","コードの位置へ移動","코드 위치로 이동"],
+  "复制代码位置": ["Copy code location","コードの位置をコピー","코드 위치 복사"],
+  "移除代码引用": ["Remove code reference","コード参照を削除","코드 참조 제거"]
 }

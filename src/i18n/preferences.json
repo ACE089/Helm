@@ -176,6 +176,8 @@
   "按 Git 仓库分组并支持提交操作，或切换为纯文件手风琴 Diff 列表": ["Group by Git repository with commit actions, or use a simple file accordion diff list","Gitリポジトリ別にグループ化してコミット操作を使うか、シンプルなファイルのアコーディオン差分一覧に切り替えます","Git 저장소별로 그룹화하고 커밋 작업을 사용하거나 간결한 파일 아코디언 차이 목록으로 전환합니다"],
   "Git 仓库": ["Git repositories","Gitリポジトリ","Git 저장소"],
   "简洁文件": ["Simple files","シンプルなファイル一覧","간결한 파일"],
+  "Diff 词级高亮": ["Inline word diff highlight","Diff 単語ハイライト","Diff 단어 단위 강조"],
+  "在修改行内标出具体改动的词句；关闭后仅保留整行增删底色": ["Highlight changed words within modified lines; turn off for line-level tints only","変更行の中で書き換わった語句を強調表示します。オフにすると行全体の増減色のみになります","수정된 줄에서 바뀐 단어를 강조합니다. 끄면 줄 전체 배경색만 표시합니다"],
   "快捷键": ["Keyboard shortcuts","キーボードショートカット","키보드 단축키"],
   "恢复全部默认": ["Reset all defaults","すべて初期値に戻す","모두 기본값으로 복원"],
   "新会话默认值": ["New session defaults","新規セッションのデフォルト","새 세션 기본값"],

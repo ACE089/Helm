@@ -145,6 +145,14 @@ export function computeDoubleClickScale(currentScale: number, fitScale: number):
   return Math.abs(currentScale - 1) > FIT_EPSILON ? 1 : computeActualSizeScale(fitScale);
 }
 
+export function computeClickZoomScale(currentScale: number, fitScale: number): number {
+  if (Math.abs(currentScale - 1) > FIT_EPSILON) return 1;
+  if (Number.isFinite(fitScale) && fitScale > 0 && fitScale < 0.8) {
+    return Math.min(MAX_RELATIVE_SCALE, 1 / fitScale);
+  }
+  return 2;
+}
+
 export function computeEffectiveZoomPercent(scale: number, fitScale: number): number {
   const safeFit = Number.isFinite(fitScale) && fitScale > 0 ? fitScale : 1;
   return Math.max(1, Math.round(scale * safeFit * 100));
@@ -291,14 +299,17 @@ export function createDragClickGuard(): DragClickGuard {
   };
 }
 
-async function rasterizeImageUrlToPngBase64(src: string): Promise<string | null> {
+async function rasterizeImageUrlToPngBase64(src: string, scaleHint = 1): Promise<string | null> {
   if (typeof Image === "undefined" || typeof document === "undefined") return null;
   return await new Promise<string | null>((resolve) => {
     const img = new Image();
     img.onload = () => {
       try {
-        const w = Math.max(1, Math.min(4096, img.naturalWidth || 512));
-        const h = Math.max(1, Math.min(4096, img.naturalHeight || 512));
+        const baseW = Math.max(1, img.naturalWidth || 512);
+        const baseH = Math.max(1, img.naturalHeight || 512);
+        const factor = Math.min(Math.max(1, scaleHint), 4096 / Math.max(baseW, baseH));
+        const w = Math.max(1, Math.min(4096, Math.round(baseW * factor)));
+        const h = Math.max(1, Math.min(4096, Math.round(baseH * factor)));
         const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
@@ -328,7 +339,7 @@ export async function copyImageItemToClipboard(
   const isSvg = item.mediaType?.toLowerCase() === "image/svg+xml";
   let src = resolvedUrl ?? imageDataUrl(item);
   if (isSvg && src) {
-    const pngBase64 = await rasterizeImageUrlToPngBase64(src);
+    const pngBase64 = await rasterizeImageUrlToPngBase64(src, 2);
     if (pngBase64) {
       // The browser may not support decoding SVG with createImageBitmap.
       src = `data:image/png;base64,${pngBase64}`;
@@ -575,6 +586,7 @@ export function MediaLightbox({
   useUiLanguage();
   const current = items[index] ?? null;
   const isVideo = current?.kind === "video";
+  const isSvg = !isVideo && current?.mediaType?.toLowerCase() === "image/svg+xml";
   const fallbackDataUrl = !isVideo ? imageDataUrl(current) : null;
   const { url: resolvedMediaUrl, loading: urlLoading } = useResolvedMediaSrc(
     current?.previewUrl,
@@ -712,6 +724,8 @@ export function MediaLightbox({
   const zoomed = isZoomedTransform(transform);
   const scaled = isScaledTransform(transform);
   const effectivePercent = computeEffectiveZoomPercent(transform.scale, fitScale);
+  const zoomedRef = useRef(zoomed);
+  zoomedRef.current = zoomed;
 
   const stepZoom = useCallback(
     (factor: number) => {
@@ -724,7 +738,8 @@ export function MediaLightbox({
     setTransform(IDENTITY_TRANSFORM);
   }, []);
 
-  // Attach non-passive wheel listener so mouse wheel / trackpad pinch zooms without scrolling behind.
+  // Attach non-passive wheel listener so mouse wheel / trackpad pinch zooms around cursor,
+  // while horizontal trackpad swipes pan smoothly when zoomed.
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport || isVideo || !current || imageError || !resolvedMediaUrl) return;
@@ -734,12 +749,25 @@ export function MediaLightbox({
       const rect = viewport.getBoundingClientRect();
       const pointerOffsetX = event.clientX - (rect.left + rect.width / 2);
       const pointerOffsetY = event.clientY - (rect.top + rect.height / 2);
-      const sensitivity = event.ctrlKey ? 0.01 : 0.0022;
-      const factor = Math.exp(-Math.max(-240, Math.min(240, event.deltaY)) * sensitivity);
-      if (!Number.isFinite(factor) || factor <= 0 || Math.abs(factor - 1) < 0.001) return;
-      setTransform((prev) =>
-        zoomAroundPoint(prev, prev.scale * factor, pointerOffsetX, pointerOffsetY, zoomBounds),
-      );
+      setTransform((prev) => {
+        if (
+          isZoomedTransform(prev) &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          Math.abs(event.deltaX) > Math.abs(event.deltaY) &&
+          Math.abs(event.deltaX) > 0
+        ) {
+          return {
+            scale: prev.scale,
+            x: prev.x - event.deltaX,
+            y: prev.y - event.deltaY,
+          };
+        }
+        const sensitivity = event.ctrlKey ? 0.01 : 0.0022;
+        const factor = Math.exp(-Math.max(-240, Math.min(240, event.deltaY)) * sensitivity);
+        if (!Number.isFinite(factor) || factor <= 0 || Math.abs(factor - 1) < 0.001) return prev;
+        return zoomAroundPoint(prev, prev.scale * factor, pointerOffsetX, pointerOffsetY, zoomBounds);
+      });
     };
     viewport.addEventListener("wheel", onWheel, { passive: false });
     return () => viewport.removeEventListener("wheel", onWheel);
@@ -755,7 +783,7 @@ export function MediaLightbox({
         onClose();
         return;
       }
-      if (!isVideo && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (!isVideo && !event.altKey) {
         if (event.key === "0") {
           event.preventDefault();
           event.stopPropagation();
@@ -775,7 +803,27 @@ export function MediaLightbox({
           return;
         }
       }
-      if (items.length <= 1) return;
+      if (items.length <= 1) {
+        if (!isVideo && zoomedRef.current && !event.metaKey && !event.ctrlKey && !event.altKey) {
+          const PAN_STEP = 80;
+          const delta =
+            event.key === "ArrowLeft" ? [PAN_STEP, 0]
+            : event.key === "ArrowRight" ? [-PAN_STEP, 0]
+            : event.key === "ArrowUp" ? [0, PAN_STEP]
+            : event.key === "ArrowDown" ? [0, -PAN_STEP]
+            : null;
+          if (delta) {
+            event.preventDefault();
+            event.stopPropagation();
+            setTransform((prev) =>
+              isZoomedTransform(prev)
+                ? { scale: prev.scale, x: prev.x + delta[0], y: prev.y + delta[1] }
+                : prev,
+            );
+          }
+        }
+        return;
+      }
       const focusedTag = (document.activeElement as HTMLElement | null)?.tagName;
       if (current.kind === "video" && focusedTag === "VIDEO") return;
       if (event.key === "ArrowLeft") {
@@ -833,15 +881,19 @@ export function MediaLightbox({
     });
   };
 
-  const handleImageDoubleClick = (event: MouseEvent<HTMLImageElement>) => {
-    event.preventDefault();
+  const handleImageClick = (event: MouseEvent<HTMLImageElement>) => {
     event.stopPropagation();
+    if (dragClickGuardRef.current?.consumeBackdropClick()) {
+      return;
+    }
+    // Ignore the second click of a double-click so it doesn't undo the first toggle.
+    if (event.detail >= 2) return;
     const viewport = viewportRef.current;
     if (!viewport) return;
     const rect = viewport.getBoundingClientRect();
     const pointerOffsetX = event.clientX - (rect.left + rect.width / 2);
     const pointerOffsetY = event.clientY - (rect.top + rect.height / 2);
-    const nextScale = computeDoubleClickScale(transform.scale, fitScale);
+    const nextScale = computeClickZoomScale(transform.scale, fitScale);
     setTransform((prev) =>
       nextScale === 1
         ? IDENTITY_TRANSFORM
@@ -849,8 +901,18 @@ export function MediaLightbox({
     );
   };
 
-  const handlePointerDown = (event: ReactPointerEvent<HTMLImageElement>) => {
-    if (!zoomed || event.button !== 0) return;
+  const handleToggleFitOrActual = () => {
+    if (scaled) {
+      resetZoom();
+      return;
+    }
+    const nextScale = computeClickZoomScale(1, fitScale);
+    setTransform((prev) => zoomAroundPoint(prev, nextScale, 0, 0, zoomBounds));
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (isVideo || !zoomed || event.button !== 0) return;
+    if ((event.target as HTMLElement | null)?.closest("button")) return;
     event.preventDefault();
     event.stopPropagation();
     dragRef.current = {
@@ -862,17 +924,18 @@ export function MediaLightbox({
       originY: transform.y,
       moved: false,
     };
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    setDragging(true);
   };
 
-  const handlePointerMove = (event: ReactPointerEvent<HTMLImageElement>) => {
+  const handlePointerMove = (event: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!drag.active || drag.pointerId !== event.pointerId) return;
     const dx = event.clientX - drag.startX;
     const dy = event.clientY - drag.startY;
-    if (!drag.moved && Math.hypot(dx, dy) > DRAG_CLICK_THRESHOLD_PX) {
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) <= DRAG_CLICK_THRESHOLD_PX) return;
       drag.moved = true;
+      setDragging(true);
+      event.currentTarget.setPointerCapture?.(event.pointerId);
     }
     setTransform((prev) => ({
       scale: prev.scale,
@@ -881,15 +944,15 @@ export function MediaLightbox({
     }));
   };
 
-  const endPointerDrag = (event: ReactPointerEvent<HTMLImageElement>) => {
+  const endPointerDrag = (event: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!drag.active || drag.pointerId !== event.pointerId) return;
     drag.active = false;
     if (drag.moved) {
       dragClickGuardRef.current?.suppressNext();
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
     }
     drag.moved = false;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
     setDragging(false);
   };
 
@@ -949,17 +1012,15 @@ export function MediaLightbox({
               >
                 <IconMinus size={15} />
               </button>
-              {scaled && (
-                <button
-                  type="button"
-                  onClick={resetZoom}
-                  aria-label={msg("重置缩放")}
-                  title={msg("适应窗口")}
-                  className="inline-flex h-8 min-w-[48px] items-center justify-center rounded-lg px-2 font-mono text-[11.5px] text-white/85 transition-colors hover:bg-white/15 hover:text-white"
-                >
-                  {effectivePercent}%
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleToggleFitOrActual}
+                aria-label={scaled ? msg("重置缩放") : msg("实际大小")}
+                title={scaled ? msg("适应窗口") : msg("实际大小")}
+                className="inline-flex h-8 min-w-[52px] items-center justify-center rounded-lg px-2 font-mono text-[11.5px] tabular-nums text-white/85 transition-colors hover:bg-white/15 hover:text-white"
+              >
+                {effectivePercent}%
+              </button>
               <button
                 type="button"
                 onClick={() => stepZoom(ZOOM_STEP)}
@@ -1027,7 +1088,13 @@ export function MediaLightbox({
       <div
         ref={viewportRef}
         onClick={handleBackdropClick}
-        className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden px-12 py-4"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endPointerDrag}
+        onPointerCancel={endPointerDrag}
+        className={`relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden px-12 py-4 ${
+          !isVideo && zoomed ? (dragging ? "cursor-grabbing touch-none" : "cursor-grab touch-none") : ""
+        }`}
       >
         {items.length > 1 && (
           <button
@@ -1094,56 +1161,62 @@ export function MediaLightbox({
             </div>
           )
         ) : resolvedMediaUrl && !imageError ? (
-          <div className="relative flex max-h-full max-w-full items-center justify-center">
-            {!imageLoaded && (
-              <div
-                aria-label={msg("正在加载图片…")}
-                className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center"
-              >
-                <span className="spinner !h-6 !w-6 !border-white/75 !border-t-transparent" />
-              </div>
-            )}
-            <img
-              ref={imgRef}
-              key={`${current.id}:${resolvedMediaUrl}`}
-              src={resolvedMediaUrl}
-              alt={current.name ?? current.label}
-              draggable={false}
-              onClick={(event) => {
-                dragClickGuardRef.current?.clear();
-                event.stopPropagation();
-              }}
-              onDoubleClick={handleImageDoubleClick}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={endPointerDrag}
-              onPointerCancel={endPointerDrag}
-              onLoad={(event) => {
-                const img = event.currentTarget;
-                setImageLoaded(true);
-                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                  setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+          (() => {
+            const crispSvg = Boolean(isSvg && naturalSize && viewportSize.w > 0 && viewportSize.h > 0);
+            const imgStyle = crispSvg && naturalSize
+              ? {
+                  width: Math.max(1, naturalSize.w * fitScale * transform.scale),
+                  height: Math.max(1, naturalSize.h * fitScale * transform.scale),
+                  transform: `translate3d(${transform.x}px, ${transform.y}px, 0)`,
                 }
-              }}
-              onError={() => {
-                setImageError(true);
-                setImageLoaded(false);
-              }}
-              style={{
-                transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
-                transformOrigin: "center center",
-              }}
-              className={`max-h-[calc(100vh-156px)] max-w-[calc(100vw-136px)] select-none rounded-[10px] object-contain shadow-2xl ring-1 ring-white/12 transition-opacity duration-150 ${
-                imageLoaded ? "opacity-100" : "opacity-0"
-              } ${
-                zoomed
-                  ? dragging
-                    ? "cursor-grabbing touch-none"
-                    : "cursor-grab touch-none"
-                  : "cursor-zoom-in"
-              }`}
-            />
-          </div>
+              : {
+                  transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
+                  transformOrigin: "center center" as const,
+                };
+            return (
+              <div className="relative flex items-center justify-center">
+                {!imageLoaded && (
+                  <div
+                    aria-label={msg("正在加载图片…")}
+                    className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center"
+                  >
+                    <span className="spinner !h-6 !w-6 !border-white/75 !border-t-transparent" />
+                  </div>
+                )}
+                <img
+                  ref={imgRef}
+                  key={`${current.id}:${resolvedMediaUrl}`}
+                  src={resolvedMediaUrl}
+                  alt={current.name ?? current.label}
+                  draggable={false}
+                  onClick={handleImageClick}
+                  onLoad={(event) => {
+                    const img = event.currentTarget;
+                    setImageLoaded(true);
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+                    }
+                  }}
+                  onError={() => {
+                    setImageError(true);
+                    setImageLoaded(false);
+                  }}
+                  style={imgStyle}
+                  className={`${
+                    crispSvg ? "shrink-0 max-w-none max-h-none" : "max-h-[calc(100vh-156px)] max-w-[calc(100vw-136px)]"
+                  } select-none rounded-[10px] object-contain shadow-2xl ring-1 ring-white/12 transition-opacity duration-150 ${
+                    imageLoaded ? "opacity-100" : "opacity-0"
+                  } ${
+                    zoomed
+                      ? dragging
+                        ? "cursor-grabbing touch-none"
+                        : "cursor-grab touch-none"
+                      : "cursor-zoom-in"
+                  }`}
+                />
+              </div>
+            );
+          })()
         ) : (
           <div
             onClick={(event) => event.stopPropagation()}

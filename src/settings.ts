@@ -54,6 +54,7 @@ export interface Settings extends Typography {
   translation: TranslationSettings;
   promptSuggestions: boolean;
   reviewViewMode: ReviewViewMode;
+  diffWordHighlight: boolean;
   processOpenPosition: ProcessOpenPosition;
   preventSleepWhileRunning: boolean;
   preventSleepForSchedules: boolean;
@@ -193,7 +194,13 @@ function sanitizeHarnessCatalogEntry(raw: unknown): HarnessCatalogEntry | undefi
         const cap = item as Record<string, unknown>;
         if (typeof cap.id !== "string" || typeof cap.name !== "string" || !Array.isArray(cap.thoughtLevels)) return [];
         const levels = cap.thoughtLevels.filter((v): v is string => typeof v === "string");
-        return [{ id: cap.id, name: cap.name, thoughtLevels: levels, ...(typeof cap.defaultEffort === "string" ? { defaultEffort: cap.defaultEffort } : {}) }];
+        return [{
+          id: cap.id,
+          name: cap.name,
+          thoughtLevels: levels,
+          ...(typeof cap.defaultEffort === "string" ? { defaultEffort: cap.defaultEffort } : {}),
+          ...(cap.supportsFast === true ? { supportsFast: true } : {}),
+        }];
       })
     : undefined;
   const thoughtLevelsByModel: Record<string, string[]> | undefined =
@@ -386,6 +393,7 @@ export const DEFAULT_SETTINGS: Settings = {
   translation: defaultTranslation,
   promptSuggestions: true,
   reviewViewMode: "repo",
+  diffWordHighlight: true,
   processOpenPosition: "start",
   preventSleepWhileRunning: false,
   preventSleepForSchedules: false,
@@ -427,6 +435,7 @@ export function loadSettings(): Settings {
       commitInstructions: typeof parsed.commitInstructions === "string" ? parsed.commitInstructions : "",
       defaultHarness: isHarnessId(parsed.defaultHarness) ? parsed.defaultHarness : "recent",
       reviewViewMode: parsed.reviewViewMode === "files" ? "files" : "repo",
+      diffWordHighlight: parsed.diffWordHighlight !== false,
       processOpenPosition: parsed.processOpenPosition === "end" ? "end" : "start",
       preventSleepWhileRunning: parsed.preventSleepWhileRunning === true,
       preventSleepForSchedules: parsed.preventSleepForSchedules === true,
@@ -656,6 +665,7 @@ export interface CachedModelInit {
 export interface RecentModelPref {
   model: string | null;
   effort: string | null;
+  fastMode?: boolean;
   updatedAtMs: number;
 }
 
@@ -711,6 +721,7 @@ export function loadRecentModelPrefs(): Record<string, RecentModelPref> {
       out[key] = {
         model: typeof entry.model === "string" ? entry.model : null,
         effort: typeof entry.effort === "string" ? entry.effort : null,
+        ...(typeof entry.fastMode === "boolean" ? { fastMode: entry.fastMode } : {}),
         updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : Date.now(),
       };
     }
