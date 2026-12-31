@@ -31,7 +31,6 @@ import {
 } from "../sidebar-order";
 import { nestWorktreeSpaces } from "../worktree/worktree-form";
 import {
-  IconAlertCircle,
   IconArchive,
   IconCheck,
   IconCheckCircle,
@@ -70,7 +69,7 @@ import { isImeComposing } from "./ime";
 import { maxSidebarWidth } from "./sidebar-width";
 import { HarnessUpdateCard } from "./HarnessUpdateCard";
 import { AppUpdateCard } from "./AppUpdateCard";
-import { ParticleGlyph, SidebarStatus } from "./SidebarStatus";
+import { ParticleGlyph, SidebarStatus, StatusDot } from "./SidebarStatus";
 import { ProjectCards } from "./ProjectCards";
 import { ARCHIVED_CARD_ID, buildProjectCards, cardSections } from "./sidebar-cards";
 import { formatWorkspacePath } from "./WorkspacePicker";
@@ -233,27 +232,16 @@ function GroupStatusBadge({ summary }: { summary: GroupStatusSummary }) {
       </span>
     );
   }
-  if (summary.status === "error") {
-    const label = `${msg("出错")} · ${summary.count}`;
-    return (
-      <span
-        className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] bg-danger-soft px-1 py-px text-ui-xs font-medium tabular-nums text-danger"
-        title={label}
-        aria-label={label}
-      >
-        <IconAlertCircle size={10.5} aria-hidden="true" />
-        <span>{summary.count}</span>
-      </span>
-    );
-  }
-  const label = `${summary.status === "running" ? msg("运行中") : msg("有新回复")} · ${summary.count}`;
+  const label = `${summary.status === "error" ? msg("出错") : summary.status === "running" ? msg("运行中") : msg("有新回复")} · ${summary.count}`;
   return (
     <span
       className="inline-flex shrink-0 items-center gap-1 px-1 py-px text-ui-xs font-medium tabular-nums text-muted"
       title={label}
       aria-label={label}
     >
-      <ParticleGlyph state={summary.status} harness={summary.harness} size={14} />
+      {summary.status === "running"
+        ? <ParticleGlyph state="running" harness={summary.harness} size={14} />
+        : <StatusDot tone={summary.status} size={7} />}
       <span>{summary.count}</span>
     </span>
   );

@@ -440,6 +440,10 @@ impl AcpManager {
         self.commit_jobs.cancel(request_id).await;
     }
 
+    pub async fn wait_commit_cleanups(&self) {
+        self.commit_jobs.wait_cleanups().await;
+    }
+
     pub(crate) fn tab_harness(&self, tab_id: &str) -> Option<String> {
         let tabs = self.tabs.lock().unwrap();
         let shared = tabs.get(tab_id)?;
@@ -873,9 +877,8 @@ impl AcpManager {
     }
 
     pub fn stop_all(&self) {
-        self.commit_jobs.cancel_all();
+        let mut pids = self.commit_jobs.cancel_all();
         let tabs: Vec<_> = self.tabs.lock().unwrap().drain().map(|(_, v)| v).collect();
-        let mut pids = Vec::new();
         let mut closing = Vec::new();
         for tab in tabs {
             if let Some(router) = &tab.router { router.close(); }
@@ -2306,7 +2309,7 @@ pub(crate) async fn load_subagent_replay(
 
 struct UtilityAcp {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     external: bool,
 }
@@ -2318,7 +2321,7 @@ impl UtilityAcp {
         let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
         let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
         tokio::spawn(async move { let _ = tokio::io::copy(&mut BufReader::new(stderr), &mut tokio::io::sink()).await; });
-        Ok(Self { child, stdin, stdout: BufReader::new(stdout), external: external_plugin(launch) })
+        Ok(Self { child, stdin: Some(stdin), stdout: BufReader::new(stdout), external: external_plugin(launch) })
     }
 
     async fn initialize(&mut self) -> Result<Value, SessionError> {
@@ -2391,9 +2394,10 @@ impl UtilityAcp {
     }
 
     async fn write(&mut self, value: Value) -> Result<(), SessionError> {
+        let stdin = self.stdin.as_mut().ok_or_else(|| SessionError::Io("stdin closed".into()))?;
         let mut bytes = serde_json::to_vec(&value).map_err(|e| SessionError::Io(e.to_string()))?;
         bytes.push(b'\n');
-        self.stdin.write_all(&bytes).await.map_err(|e| SessionError::Io(e.to_string()))
+        stdin.write_all(&bytes).await.map_err(|e| SessionError::Io(e.to_string()))
     }
 
     fn pid(&self) -> Option<u32> {
@@ -2401,8 +2405,29 @@ impl UtilityAcp {
     }
 
     async fn stop(&mut self) {
+        self.stdin.take();
         self.kill_group();
         let _ = self.child.kill().await;
+    }
+
+    async fn stop_gracefully(&mut self, timeout: Duration) {
+        // Closing stdin signals EOF to stdio ACP servers before sending SIGTERM so
+        // they can flush conversation state and release SQLite/presence locks.
+        self.stdin.take();
+        if self.external {
+            self.stop().await;
+            return;
+        }
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
+        }
+        if tokio::time::timeout(timeout, self.child.wait()).await.is_err() {
+            self.stop().await;
+        }
     }
 
     fn kill_group(&self) {

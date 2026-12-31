@@ -1244,6 +1244,7 @@ pub async fn codex_revert(state: State<'_, AppState>, tab_id: String, session_id
 
 #[tauri::command]
 pub async fn acp_generate_commit_message(
+    app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
     harness: String,
@@ -1272,7 +1273,21 @@ pub async fn acp_generate_commit_message(
         }
         "antigravity" => {
             let launch = acp_launch(&state, "antigravity").await?;
-            job.generate_antigravity(&launch, Path::new(&cwd), &prompt, model.as_deref(), effort.as_deref()).await
+            let warning_app = app.clone();
+            job.generate_antigravity(
+                &launch,
+                Path::new(&cwd),
+                &prompt,
+                model.as_deref(),
+                effort.as_deref(),
+                Some(std::sync::Arc::new(move |message| {
+                    let _ = warning_app.emit(
+                        "commit-cleanup-warning",
+                        serde_json::json!({ "harness": "antigravity", "message": message }),
+                    );
+                })),
+            )
+            .await
         }
         _ => return Err(CommandError::new("bad_request", "未知的运行环境")),
     };

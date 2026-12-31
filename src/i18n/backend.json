@@ -185,6 +185,8 @@
   "已储藏当前更改": ["Stashed current changes","現在の変更を退避しました","현재 변경 사항을 스태시했습니다"],
   "已取出储藏": ["Restored changes and removed the stash","退避した変更を復元し、一覧から削除しました","변경 사항을 복원하고 스태시를 삭제했습니다"],
   "已取出更改并保留储藏": ["Restored changes and kept the stash","退避を残して変更を復元しました","변경 사항을 복원하고 스태시를 유지했습니다"],
+  "已删除储藏": ["Deleted stash","退避を削除しました","스태시를 삭제했습니다"],
+  "删除储藏失败": ["Failed to delete stash","退避を削除できませんでした","스태시를 삭제하지 못했습니다"],
   "更改已取出，未能移除原储藏，请检查储藏列表": ["Changes restored. Could not remove the stash. Check the stash list.","変更を復元しましたが、元の退避を削除できませんでした。退避一覧を確認してください。","변경 사항을 복원했지만 스태시를 삭제하지 못했습니다. 스태시 목록을 확인하세요."],
   "取出未完成，已保留储藏。请检查工作区：{reason}": ["Restore incomplete. The stash was kept. Check the working tree: {reason}","復元が完了しませんでした。退避は残っています。作業ツリーを確認してください：{reason}","복원이 완료되지 않아 스태시를 유지했습니다. 작업 트리를 확인하세요: {reason}"],
   "JDK 源码中未找到: {source}": ["Not found in JDK source: {source}","JDK ソース内に見つかりません: {source}","JDK 소스에서 찾을 수 없습니다: {source}"],

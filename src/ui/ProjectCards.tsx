@@ -8,7 +8,7 @@ import { IconArchive, IconChevronDown, IconEdit, IconGitBranch, IconLayers, Icon
 import { avatarImage, firstCharacter, loadProjectAvatar, projectInitial, saveProjectAvatar, type ProjectAvatar } from "./project-avatar";
 import { visibleProjectCards, type ProjectCard } from "./sidebar-cards";
 import { useBoundedPopover } from "./use-bounded-popover";
-import { ParticleGlyph } from "./SidebarStatus";
+import { ParticleGlyph, StatusDot } from "./SidebarStatus";
 
 const avatarCache = new Map<string, ProjectAvatar | null>();
 
@@ -145,9 +145,11 @@ function CardFaceContent({ card, name, avatar }: {
         <span className="project-total truncate">{countLabel}</span>
         <span className="project-total-short items-center gap-0.5"><IconSideChat size={11} />{count}</span>
         {summary && <span role="img" aria-label={statusLabel ?? undefined} className="flex shrink-0 items-center gap-0.5">
-          {status === "running" || status === "unread"
-            ? <ParticleGlyph state={status} harness={summary.harness} size={12} />
-            : <span className={`size-1.5 rounded-full ${status === "error" ? "bg-danger" : "bg-warn"}`} />}
+          {status === "running"
+            ? <ParticleGlyph state="running" harness={summary.harness} size={12} />
+            : status === "unread" || status === "error"
+              ? <StatusDot tone={status} size={7} />
+              : <span className="size-1.5 rounded-full bg-warn" />}
           {summary.count}
         </span>}
       </span>

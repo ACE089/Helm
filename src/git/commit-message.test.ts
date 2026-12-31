@@ -988,4 +988,41 @@ describe("generateCommitMessage ephemeral sessions & decoupled runtimes", () => 
     expect(acpSpy).not.toHaveBeenCalled();
     expect(claudeSpy).not.toHaveBeenCalled();
   });
+
+  it("shows a non-blocking warning toast when background commit cleanup warns", async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    vi.stubGlobal("window", { location: { search: "" }, matchMedia: () => ({ matches: false }) });
+    vi.stubGlobal("document", { visibilityState: "hidden", documentElement: { dataset: {} } });
+
+    let cleanupWarnHandler: ((payload: { harness: string; message: string }) => void) | null = null;
+    const base = createMockBridge("default");
+    activeBridge = {
+      ...base,
+      onCommitCleanupWarning: async (handler) => {
+        cleanupWarnHandler = handler;
+        return () => {};
+      },
+    };
+
+    try {
+      useApp.setState({ booted: false, toast: null });
+      await useApp.getState().boot();
+      expect(cleanupWarnHandler).not.toBeNull();
+      cleanupWarnHandler!({
+        harness: "antigravity",
+        message: "Antigravity 临时会话清理失败，请检查会话历史",
+      });
+      const toast = useApp.getState().toast;
+      expect(toast?.level).toBe("warn");
+      expect(toast?.text).toContain("清理失败");
+    } finally {
+      useApp.setState({ booted: false, toast: null });
+      vi.unstubAllGlobals();
+    }
+  });
 });

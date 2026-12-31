@@ -243,13 +243,20 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (isImeComposing(event)) return;
+        if (document.querySelector("[data-app-context-menu]")) return;
         event.stopPropagation();
         anchor.focus({ preventScroll: true });
         onClose();
       }
     };
     const onDown = (event: globalThis.MouseEvent) => {
-      if (ref.current && event.target instanceof Node && !anchor.contains(event.target) && !ref.current.contains(event.target)) {
+      if (
+        ref.current &&
+        event.target instanceof Node &&
+        !anchor.contains(event.target) &&
+        !ref.current.contains(event.target) &&
+        !(event.target instanceof Element && event.target.closest("[data-app-context-menu]"))
+      ) {
         onClose();
       }
     };

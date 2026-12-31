@@ -347,5 +347,12 @@
   "运行任务时防止系统休眠": ["Prevent system sleep while running tasks","タスク実行中はシステムのスリープを防ぐ","작업 실행 중 시스템 잠자기 방지"],
   "在 Helm 运行会话、自动化或后台任务时，让电脑保持唤醒状态（屏幕仍可正常熄屏）。": ["Keep your Mac awake while Helm runs chats, automations, or background tasks (the display can still sleep).","Helm がチャット、オートメーション、またはバックグラウンドタスクを実行している間、Mac をスリープさせません（画面は通常どおりオフになります）。","Helm에서 세션, 자동화 또는 백그라운드 작업을 실행하는 동안 Mac을 깨어 있는 상태로 유지합니다(화면은 정상적으로 꺼집니다)."],
   "有定时任务时防止系统休眠": ["Prevent system sleep for scheduled tasks","定期タスク待機中はシステムのスリープを防ぐ","예약 작업 대기 중 시스템 잠자기 방지"],
-  "存在已开启的定时消息或正在执行定时发送时，让电脑保持唤醒状态，以确保按时触发。": ["Keep your Mac awake while scheduled messages are enabled or running so they trigger on time.","有効な定期メッセージの待機中または実行中に Mac をスリープさせず、定刻どおり送信できるようにします。","활성화된 예약 메시지가 대기 중이거나 실행 중일 때 Mac을 깨어 있는 상태로 유지해 제시간에 전송되도록 합니다."]
+  "存在已开启的定时消息或正在执行定时发送时，让电脑保持唤醒状态，以确保按时触发。": ["Keep your Mac awake while scheduled messages are enabled or running so they trigger on time.","有効な定期メッセージの待機中または実行中に Mac をスリープさせず、定刻どおり送信できるようにします。","활성화된 예약 메시지가 대기 중이거나 실행 중일 때 Mac을 깨어 있는 상태로 유지해 제시간에 전송되도록 합니다."],
+  "内容翻译": ["Content translation","コンテンツ翻訳","콘텐츠 번역"],
+  "执行计划翻译": ["Translate execution plans","実行計画の翻訳","실행 계획 번역"],
+  "在执行计划卡片右上角显示「翻译」，点击后按需翻译步骤与说明。": ["Show a Translate button in the top-right corner of plan cards to translate steps and notes on demand.","実行計画カードの右上に「翻訳」を表示し、クリックで手順や説明を必要に応じて翻訳します。","실행 계획 카드 오른쪽 위에 '번역'을 표시해 클릭 시 단계와 설명을 번역합니다."],
+  "无需 API Key，匿名服务高频请求可能受限。": ["No API key required; frequent anonymous requests may be limited.","APIキー不要。匿名サービスへの高頻度リクエストは制限される場合があります。","API 키가 필요 없으며 익명 서비스에 대한 잦은 요청은 제한될 수 있습니다."],
+  "点击执行计划右上角的「翻译」时，会将当前计划文本发送至 {value}。": ["Clicking Translate on a plan card sends that plan's text to {value}.","実行計画の右上にある「翻訳」をクリックすると、現在の計画テキストが{value}に送信されます。","실행 계획 오른쪽 위의 '번역'을 클릭하면 현재 계획 텍스트가 {value}(으)로 전송됩니다."],
+  "展开的思考内容会自动发送至 {value}，点击执行计划的「翻译」时也会发送计划文本，可能包含私有代码或对话细节。": ["Expanded thinking is sent automatically to {value}, and clicking Translate on a plan card also sends plan text. Content may include private code or conversation details.","展開した思考内容は{value}に自動送信され、実行計画の「翻訳」をクリックした際にも計画テキストが送信されます。非公開のコードや会話の詳細が含まれる場合があります。","펼친 사고 내용은 {value}(으)로 자동 전송되며 실행 계획의 '번역'을 클릭할 때도 계획 텍스트가 전송됩니다. 비공개 코드나 대화 세부 정보가 포함될 수 있습니다."],
+  "思考过程在确认前不会自动发送。": ["Thinking will not be sent automatically before confirmation.","思考内容は確認するまで自動送信されません。","확인하기 전에는 사고 내용이 자동으로 전송되지 않습니다."]
 }

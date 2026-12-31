@@ -1042,6 +1042,85 @@ fn read_summary_run_state(root: &Path, id: &str) -> Option<SummaryRunState> {
         .copied()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryActivity {
+    /// Summary DB does not exist or has no row for this conversation.
+    Absent,
+    /// Summary DB exists but could not be read right now (e.g. concurrent SQLite lock).
+    Busy,
+    /// Row is still marked active (`RUNNING`, `WAITING`, `not_fully_idle`, or `has_waiting_steps`).
+    Active,
+    /// Row exists and is idle or terminal.
+    Idle,
+}
+
+fn is_summary_row_active(
+    status: Option<&str>,
+    not_fully_idle: bool,
+    has_waiting_steps: bool,
+    killed: bool,
+) -> bool {
+    if not_fully_idle || has_waiting_steps {
+        return true;
+    }
+    if killed {
+        return false;
+    }
+    let Some(raw) = status.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    !(lower.contains("idle")
+        || lower.contains("completed")
+        || lower == "done"
+        || lower.ends_with("_done")
+        || lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("killed")
+        || lower.contains("stopped")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("interrupted"))
+}
+
+pub(crate) fn conversation_summary_activity(app_data_dir: &Path, session_id: &str) -> SummaryActivity {
+    let db_path = app_data_dir.join("conversation_summaries.db");
+    let Ok(meta) = fs::symlink_metadata(&db_path) else {
+        return SummaryActivity::Absent;
+    };
+    if !meta.file_type().is_file() {
+        return SummaryActivity::Absent;
+    }
+    let lower = session_id.to_ascii_lowercase();
+    match query_summary_db(&db_path, |conn| {
+        let columns = conn.prepare("SELECT * FROM conversation_summaries LIMIT 0")?;
+        let flag = |name: &'static str| if columns.column_index(name).is_ok() { name } else { "0" };
+        let sql = format!(
+            "SELECT status, {}, {}, {} FROM conversation_summaries WHERE conversation_id = ?1 OR conversation_id = ?2 LIMIT 1",
+            flag("not_fully_idle"),
+            flag("has_waiting_steps"),
+            flag("killed"),
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([session_id, lower.as_str()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(SummaryActivity::Absent);
+        };
+        let status = row.get::<_, Option<String>>(0)?;
+        let not_fully_idle = sqlite_bool(row.get_ref(1)?);
+        let has_waiting_steps = sqlite_bool(row.get_ref(2)?);
+        let killed = sqlite_bool(row.get_ref(3)?);
+        if is_summary_row_active(status.as_deref(), not_fully_idle, has_waiting_steps, killed) {
+            Ok(SummaryActivity::Active)
+        } else {
+            Ok(SummaryActivity::Idle)
+        }
+    }) {
+        Some(activity) => activity,
+        None => SummaryActivity::Busy,
+    }
+}
+
 fn resolve_effective_status(
     member: Option<&Value>,
     metadata: Option<&Value>,
@@ -3072,6 +3151,107 @@ mod tests {
             let fallback_map: HashMap<&str, &SubagentSummary> =
                 fallback.iter().map(|s| (s.id.as_str(), s)).collect();
             assert_eq!(fallback_map[OTHER].status, "failed");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn conversation_summary_activity_classifies_active_idle_absent_and_legacy_rows() {
+        let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "helm-agy-commit-summary-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        assert_eq!(
+            conversation_summary_activity(&base, WORKER),
+            SummaryActivity::Absent
+        );
+
+        let db_path = base.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE conversation_summaries (
+                     conversation_id TEXT PRIMARY KEY,
+                     status TEXT NOT NULL DEFAULT '',
+                     not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                     has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+                     killed INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('aaaa1111-1111-1111-1111-111111111111', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('bbbb2222-2222-2222-2222-222222222222', 'CASCADE_RUN_STATUS_IDLE', 1, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('cccc3333-3333-3333-3333-333333333333', 'CASCADE_RUN_STATUS_IDLE', 0, 1, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('dddd4444-4444-4444-4444-444444444444', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('eeee5555-5555-5555-5555-555555555555', '', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('ffff6666-6666-6666-6666-666666666666', 'CASCADE_RUN_STATUS_RUNNING', 0, 0, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('99997777-7777-7777-7777-777777777777', 'CASCADE_RUN_STATUS_WAITING_FOR_USER', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+
+            assert_eq!(
+                conversation_summary_activity(&base, "aaaa1111-1111-1111-1111-111111111111"),
+                SummaryActivity::Active
+            );
+            assert_eq!(
+                conversation_summary_activity(&base, "bbbb2222-2222-2222-2222-222222222222"),
+                SummaryActivity::Active
+            );
+            assert_eq!(
+                conversation_summary_activity(&base, "cccc3333-3333-3333-3333-333333333333"),
+                SummaryActivity::Active
+            );
+            assert_eq!(
+                conversation_summary_activity(&base, "99997777-7777-7777-7777-777777777777"),
+                SummaryActivity::Active
+            );
+            assert_eq!(
+                conversation_summary_activity(&base, "dddd4444-4444-4444-4444-444444444444"),
+                SummaryActivity::Idle
+            );
+            assert_eq!(
+                conversation_summary_activity(&base, "eeee5555-5555-5555-5555-555555555555"),
+                SummaryActivity::Idle
+            );
+            assert_eq!(
+                conversation_summary_activity(&base, "ffff6666-6666-6666-6666-666666666666"),
+                SummaryActivity::Idle
+            );
+            assert_eq!(
+                conversation_summary_activity(&base, "00000000-0000-0000-0000-000000000000"),
+                SummaryActivity::Absent
+            );
         }
 
         let _ = fs::remove_dir_all(&base);

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { bridge } from "../bridge";
 import { createMockBridge } from "../bridge/mock";
-import { groupStashes, listStashGroups, restoreStashGroup, saveStashGroup, stashFiles } from "./stash";
+import { dropStashGroup, groupStashes, listStashGroups, restoreStashGroup, saveStashGroup, stashFiles } from "./stash";
 
 vi.mock("../bridge", () => ({ bridge: {} }));
 const cwd = "/path/to/workspace";
@@ -59,5 +59,29 @@ describe("feature stashes", () => {
     expect(saved.title).not.toContain("[helm:");
     expect((await restoreStashGroup(cwd, saved.items, false))[0].ok).toBe(true);
     expect(await groups()).toEqual([]);
+  });
+
+  it("drops selected members of a feature stash without restoring working tree files", async () => {
+    const targets = await scope();
+    expect((await saveStashGroup(cwd, targets, "cleanup")).every(o => o.ok)).toBe(true);
+    const afterSave = await repos();
+    const [saved] = await groups();
+    expect(saved.items).toHaveLength(2);
+
+    // Drop only the first repository's entry; the second stays grouped and working trees stay untouched.
+    const [first, second] = saved.items;
+    expect((await dropStashGroup(cwd, [first]))[0].ok).toBe(true);
+    const remaining = await groups();
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].items.map(i => i.entry.oid)).toEqual([second.entry.oid]);
+
+    // Drop the remaining entry; the group disappears and working trees still match afterSave.
+    expect((await dropStashGroup(cwd, remaining[0].items))[0].ok).toBe(true);
+    expect(await groups()).toEqual([]);
+    const afterDrop = await repos();
+    for (const { repo } of targets) {
+      expect(stashFiles(afterDrop.find(r => r.relPath === repo.relPath)!))
+        .toEqual(stashFiles(afterSave.find(r => r.relPath === repo.relPath)!));
+    }
   });
 });

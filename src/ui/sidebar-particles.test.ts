@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { BUILTINS } from "../harness";
 import { harnessPaths } from "./Icons";
 import { SidebarStatus } from "./SidebarStatus";
-import { makeCloud, paintParticles, particlePhase, SUCCESS_MS, UNREAD_MS } from "./sidebar-particles";
+import { makeCloud, paintParticles, particlePhase, SUCCESS_MS } from "./sidebar-particles";
 import { avatarImage, firstCharacter, projectInitial } from "./project-avatar";
 
 describe("sidebar particles", () => {
@@ -37,27 +37,33 @@ describe("sidebar particles", () => {
     }
   });
 
-  it("settles into a check, then fades for a seen reply or rests as a distinct unread halo", () => {
-    for (const state of ["success", "unread"] as const) {
-      expect(particlePhase(state, 0, false, 3000).check).toBe(0);
-      expect(particlePhase(state, 580, false)).toMatchObject({ check: 1, halo: 0, opacity: 1 });
-    }
+  it("settles into a check and fades for a seen reply", () => {
+    expect(particlePhase("success", 0, false, 3000).check).toBe(0);
+    expect(particlePhase("success", 580, false)).toMatchObject({ check: 1, opacity: 1 });
     expect(particlePhase("success", SUCCESS_MS, false).opacity).toBe(0);
-    expect(particlePhase("unread", UNREAD_MS, false)).toMatchObject({ halo: 1, pulse: 0, opacity: 1 });
-    expect(particlePhase("unread", UNREAD_MS + 6000, false)).toEqual(particlePhase("unread", UNREAD_MS, false));
   });
 
-  it("supports reduced motion and keeps approvals and failures ahead of a previous success", () => {
+  it("supports reduced motion, renders unread and error as status dots, and keeps approvals ahead of success", () => {
     expect(particlePhase("running", 3000, true).mark).toBe(1);
     expect(particlePhase("success", 1, true).check).toBe(1);
-    expect(particlePhase("unread", 1, true)).toMatchObject({ halo: 1, pulse: 0 });
-    const render = (status: "pending" | "error" | "live" | "unread", finishedAt = Date.now()) =>
+    const render = (status: "pending" | "error" | "running" | "live" | "unread", finishedAt = Date.now()) =>
       renderToStaticMarkup(createElement(SidebarStatus, { entry: { status, harness: "codex", finishedAt } }, "12:30"));
     expect(render("pending")).toContain("等待确认");
-    expect(render("error")).toContain("出错");
+    const errorHtml = render("error");
+    expect(errorHtml).toContain("出错");
+    expect(errorHtml).toContain("sidebar-state");
+    expect(errorHtml).toContain("sidebar-status-dot");
+    expect(errorHtml).toContain('data-tone="error"');
+    expect(render("running")).toContain("sidebar-particles");
     expect(render("live")).toContain("已完成");
+    expect(render("live")).toContain("sidebar-particles");
     expect(render("live", 1)).toBe("12:30");
-    expect(render("unread", 1)).toContain("有新回复");
+    const unreadHtml = render("unread", 1);
+    expect(unreadHtml).toContain("有新回复");
+    expect(unreadHtml).toContain("sidebar-state");
+    expect(unreadHtml).toContain("sidebar-status-dot");
+    expect(unreadHtml).toContain('data-tone="unread"');
+    expect(unreadHtml).not.toContain("sidebar-particles");
   });
 });
 

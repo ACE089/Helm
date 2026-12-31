@@ -3970,6 +3970,7 @@ export function createMockBridge(scenario: string): Bridge {
     onHarnessAuthChanged: async (_handler: (payload: HarnessAuthChangedPayload) => void) => () => {},
     watchHarnessCatalog: async () => {},
     onHarnessCatalogChanged: async () => () => {},
+    onCommitCleanupWarning: async () => () => {},
     onHarnessUpdateProgress: async () => () => {},
     harnessChangelog: async (harness, targetVersion): Promise<HarnessChangelog> => {
       await delay(180);
@@ -4735,10 +4736,19 @@ export function createMockBridge(scenario: string): Bridge {
     translationCapabilities: async () => ({ appleAvailable: true }),
     translateThinking: async ({ text, targetLanguage }) => {
       await delay(180);
-      const sample = "Check the timeout in";
-      if (targetLanguage === "zh-CN" && text.includes(sample)) return text.replace(sample, "检查超时设置，文件为");
-      if (targetLanguage === "zh-CN" && /\p{Script=Han}/u.test(text)) return text;
-      return `[${targetLanguage}] ${text}`;
+      const translateLine = (line: string) => {
+        const sample = "Check the timeout in";
+        if (targetLanguage === "zh-CN" && line.includes(sample)) return line.replace(sample, "检查超时设置，文件为");
+        if (
+          targetLanguage === "zh-CN" &&
+          /\p{Script=Han}/u.test(line) &&
+          !/[A-Za-z\p{Script=Cyrillic}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(line)
+        ) {
+          return line;
+        }
+        return line.trim() ? `[${targetLanguage}] ${line}` : line;
+      };
+      return text.includes("\n") ? text.split("\n").map(translateLine).join("\n") : translateLine(text);
     },
     cancelTranslation: async () => {},
     providerState: async () => providerState(),
@@ -5121,11 +5131,17 @@ export function createMockBridge(scenario: string): Bridge {
       const repo = getMockRepos(cwd.replace(/\/+$/, "")).find(r => r.relPath === rel);
       const fail = (message: string) => ({ ok: false, message: localizeBackendMessage(message) });
       if (!repo) return fail("找不到 Git 仓库");
+      const stashes = repo.stashes ??= [];
+      if (request.kind === "drop") {
+        const stash = stashes[request.index];
+        if (!stash || stash.oid !== request.oid) return fail("储藏列表已变化，请重新选择");
+        stashes.splice(request.index, 1);
+        return { ok: true, message: localizeBackendMessage("已删除储藏") };
+      }
       if (repo.mergeHead || repo.entries.some(e => e.status === "conflicted")) {
         return fail("请先解决冲突或完成当前合并");
       }
       if (mockRepoStamp(repo) !== request.stamp) return fail("仓库状态已变化，请刷新后重新确认");
-      const stashes = repo.stashes ??= [];
       if (request.kind === "push") {
         const paths = new Set(request.paths);
         const selected = (entry: MockGitEntry) =>

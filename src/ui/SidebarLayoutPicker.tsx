@@ -2,7 +2,7 @@ import { useApp } from "../app-store";
 import { msg } from "../locale";
 import type { SidebarView } from "../settings";
 import { HarnessIcon, IconCheck, IconFolder, IconLayers } from "./Icons";
-import { ParticleGlyph } from "./SidebarStatus";
+import { ParticleGlyph, StatusDot } from "./SidebarStatus";
 
 function LayoutPreview({ view }: { view: SidebarView }) {
   return <span aria-hidden="true" className="theme-scene sidebar-sample">
@@ -34,7 +34,7 @@ function LayoutPreview({ view }: { view: SidebarView }) {
             {view === "flat" && <i className="h-[3px] w-1/3 rounded-full bg-ink/20" />}
           </span>
           {i === 0 ? <ParticleGlyph state="running" harness="claude" size={14} />
-            : i === 1 ? <ParticleGlyph state="unread" size={14} />
+            : i === 1 ? <span className="flex size-[14px] shrink-0 items-center justify-center"><StatusDot tone="unread" size={7} /></span>
             : <i className="h-[3px] w-[12%] rounded-full bg-ink/20" />}
         </span>
       </span>)}

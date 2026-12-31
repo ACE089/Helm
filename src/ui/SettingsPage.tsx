@@ -317,7 +317,8 @@ function TranslationSettingsCard() {
   }, []);
 
   const change = (patch: Partial<TranslationSettings>) => updateSettings({ translation: { ...settings, ...patch } });
-  const { enabled, provider, targetLanguage, model } = settings;
+  const { enabled, planEnabled, provider, targetLanguage, model } = settings;
+  const anyEnabled = enabled || planEnabled;
   const profile = profiles?.find(p => p.id === settings.profileId);
   const models = translationModels(profile);
   const recipient = destination(settings, profile);
@@ -328,23 +329,53 @@ function TranslationSettingsCard() {
   const serviceDescription = local
     ? caps?.appleAvailable === false ? appleHint : msg("在本机离线翻译，关闭语言包下载窗后会在后台继续下载并在完成后自动生效。")
     : custom ? msg("独立调用所选模型，不会切换聊天模型。")
-    : msg("无需 API Key，按段落自动翻译（匿名服务高频请求可能受限）。");
+    : msg("无需 API Key，匿名服务高频请求可能受限。");
+  const destinationLabel = custom ? profile?.host ?? "" : services[provider];
+  const modeBadge = "rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-normal text-muted";
 
   return (
     <SettingCard>
-      <SettingRow title={msg("思考过程翻译")} description={msg("实时翻译展开的思考内容，可随时查看原文。")}
+      <SettingRow
+        title={
+          <span className="inline-flex items-center gap-2">
+            <span>{msg("思考过程")}</span>
+            <span className={modeBadge}>{msg("自动")}</span>
+          </span>
+        }
+        description={msg("实时翻译展开的思考内容，可随时查看原文。")}
         control={
           <SettingSwitch
             ariaLabel={msg("思考过程翻译")}
             checked={enabled}
-            disabled={!caps && !enabled}
-            title={!caps && !enabled ? msg("正在检测系统翻译能力…") : undefined}
+            disabled={!caps && !enabled && local}
+            title={!caps && !enabled && local ? msg("正在检测系统翻译能力…") : undefined}
             onToggle={() => change(!enabled && local && !caps?.appleAvailable
-              ? { enabled: true, provider: "bing", approvedDestination: undefined }
+              ? { enabled: true, provider: "google", approvedDestination: undefined }
               : { enabled: !enabled })}
           />
-        } />
-      {enabled && <>
+        }
+      />
+      <SettingRow
+        title={
+          <span className="inline-flex items-center gap-2">
+            <span>{msg("执行计划")}</span>
+            <span className={modeBadge}>{msg("手动")}</span>
+          </span>
+        }
+        description={msg("在执行计划卡片右上角显示「翻译」，点击后按需翻译步骤与说明。")}
+        control={
+          <SettingSwitch
+            ariaLabel={msg("执行计划翻译")}
+            checked={planEnabled}
+            disabled={!caps && !planEnabled && local}
+            title={!caps && !planEnabled && local ? msg("正在检测系统翻译能力…") : undefined}
+            onToggle={() => change(!planEnabled && local && !caps?.appleAvailable
+              ? { planEnabled: true, provider: "google" }
+              : { planEnabled: !planEnabled })}
+          />
+        }
+      />
+      {anyEnabled && <>
         <SettingRow title={msg("翻译服务")} description={serviceDescription} control={
           <SettingSelect ariaLabel={msg("翻译服务")} value={provider}
             options={Object.entries(services).map(([value, label]) => ({
@@ -385,21 +416,35 @@ function TranslationSettingsCard() {
             options={languages.filter(l => !local || supported(l.value))}
             onChange={value => change({ targetLanguage: value as TranslationSettings["targetLanguage"] })} />
         } />
-        {!local && recipient && <div className="flex flex-wrap items-center gap-3 py-4">
-          <p className="setting-note min-w-48 flex-1 [overflow-wrap:anywhere]">
-            {msg("自动展开和手动展开的思考内容会发送至 {value}，可能包含私有代码或对话细节。", { value: custom ? profile?.host ?? "" : services[provider] })}
-            {recipient !== settings.approvedDestination && msg("确认前不会发送。")}
-          </p>
-          {recipient !== settings.approvedDestination ? (
-            <button type="button" onClick={() => change({ approvedDestination: recipient })}
-              className={`rounded-lg bg-accent px-3 py-1.5 text-ui-sm text-accent-ink ${FOCUS_RING}`}>{msg("允许发送")}</button>
+        {!local && recipient && (
+          enabled ? (
+            <div className="flex flex-wrap items-center gap-3 py-4">
+              <p className="setting-note min-w-48 flex-1 [overflow-wrap:anywhere]">
+                {planEnabled
+                  ? msg("展开的思考内容会自动发送至 {value}，点击执行计划的「翻译」时也会发送计划文本，可能包含私有代码或对话细节。", { value: destinationLabel })
+                  : msg("自动展开和手动展开的思考内容会发送至 {value}，可能包含私有代码或对话细节。", { value: destinationLabel })}
+                {recipient !== settings.approvedDestination && (
+                  planEnabled ? msg("思考过程在确认前不会自动发送。") : msg("确认前不会发送。")
+                )}
+              </p>
+              {recipient !== settings.approvedDestination ? (
+                <button type="button" onClick={() => change({ approvedDestination: recipient })}
+                  className={`rounded-lg bg-accent px-3 py-1.5 text-ui-sm text-accent-ink ${FOCUS_RING}`}>{msg("允许发送")}</button>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2.5 py-0.5 text-ui-xs font-medium text-ok">
+                  <IconCheck size={12} />
+                  <span>{msg("已允许发送")}</span>
+                </span>
+              )}
+            </div>
           ) : (
-            <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2.5 py-0.5 text-ui-xs font-medium text-ok">
-              <IconCheck size={12} />
-              <span>{msg("已允许发送")}</span>
-            </span>
-          )}
-        </div>}
+            <div className="py-4">
+              <p className="setting-note [overflow-wrap:anywhere]">
+                {msg("点击执行计划右上角的「翻译」时，会将当前计划文本发送至 {value}。", { value: destinationLabel })}
+              </p>
+            </div>
+          )
+        )}
       </>}
     </SettingCard>
   );
@@ -624,7 +669,7 @@ function buildSettingsSections(): {
       label: msg("实验性功能"),
       subtitle: msg("体验开发中的功能，使用方式可能随版本调整"),
       keywords:
-        "AI 提交信息 输出语言 自定义语言 补充要求 commit message 运行环境 模型 推理强度 Claude Codex Antigravity harness model effort 思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
+        "AI 提交信息 输出语言 自定义语言 补充要求 commit message 运行环境 模型 推理强度 Claude Codex Antigravity harness model effort 内容翻译 思考过程翻译 执行计划翻译 计划翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation plan experimental",
       icon: <IconFlask size={15} />,
     },
     {
@@ -1231,6 +1276,7 @@ export function SettingsPage() {
                     />
                   </label>
                 </SettingCard>
+                <h3 className="text-ink">{msg("内容翻译")}</h3>
                 <TranslationSettingsCard />
               </div>
             )}

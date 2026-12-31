@@ -4,6 +4,11 @@
   "储藏当前更改": ["Stash changes","現在の変更を退避","변경 사항 스태시"],
   "储藏当前更改…": ["Stash changes…","現在の変更を退避…","변경 사항 스태시…"],
   "取出储藏": ["Pop stash","退避を取り出す","스태시 꺼내기"],
+  "取出储藏…": ["Pop stash…","退避を取り出す…","스태시 꺼내기…"],
+  "删除储藏": ["Delete stash","退避を削除","스태시 삭제"],
+  "删除储藏…": ["Delete stash…","退避を削除…","스태시 삭제…"],
+  "储藏操作菜单": ["Stash actions","退避操作メニュー","스태시 작업 메뉴"],
+  "删除后无法通过储藏列表恢复，不会影响当前工作区文件。": ["Deleted stashes cannot be restored from the stash list. Working tree files are not affected.","削除した退避は一覧から復元できません。作業ツリーのファイルには影響しません。","삭제한 스태시는 목록에서 복원할 수 없으며 작업 트리 파일에는 영향을 주지 않습니다."],
   "应用储藏": ["Apply stash","退避を適用","스태시 적용"],
   "按功能储藏所选仓库和文件的更改，不受提交勾选影响。": ["Stash changes for the selected repositories and files by feature, regardless of commit selection.","コミットの選択状態に関係なく、選択したリポジトリとファイルの変更を機能単位で退避します。","커밋 선택 여부와 관계없이 선택한 저장소와 파일의 변경 사항을 기능 단위로 스태시합니다."],
   "储藏备注": ["Stash message","退避メモ","스태시 메모"],
@@ -37,8 +42,11 @@
   "已取出 {count} 个仓库的储藏": ["Popped stash across {count} repos","{count} リポジトリの退避を取り出しました","저장소 {count}개의 스태시를 꺼냈습니다"],
   "已应用储藏": ["Stash applied","退避を適用しました","스태시를 적용했습니다"],
   "已应用 {count} 个仓库的储藏": ["Applied stash across {count} repos","{count} リポジトリに退避を適用しました","저장소 {count}개에 스태시를 적용했습니다"],
+  "已删除储藏": ["Stash deleted","退避を削除しました","스태시를 삭제했습니다"],
+  "已删除 {count} 个仓库的储藏": ["Deleted stash across {count} repos","{count} リポジトリの退避を削除しました","저장소 {count}개의 스태시를 삭제했습니다"],
   "储藏失败": ["Failed to stash changes","退避に失敗しました","스태시 실패"],
   "取出储藏失败": ["Failed to pop stash","退避の取り出しに失敗しました","스태시 꺼내기 실패"],
+  "删除储藏失败": ["Failed to delete stash","退避の削除に失敗しました","스태시 삭제 실패"],
   "展开文件列表": ["Expand files","ファイル一覧を展開","파일 목록 펼치기"],
   "收起文件列表": ["Collapse files","ファイル一覧を折りたたむ","파일 목록 접기"]
 }

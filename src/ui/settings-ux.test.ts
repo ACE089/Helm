@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderState } from "../bridge/types";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type SettingsSection } from "../settings";
+import { TurnPlanCard } from "./TurnPlanCard";
 
 const stateRef: {
   settings: typeof DEFAULT_SETTINGS;
@@ -620,5 +621,49 @@ describe("Settings UX & accessibility regressions", () => {
       }),
     ).toBe(true);
     expect(showToast).toHaveBeenLastCalledWith("已完成运行环境检测", "info");
+  });
+
+  it("renders decoupled content translation toggles with shared Google defaults in experiments", () => {
+    const defaultHtml = renderSection("experiments");
+    expect(defaultHtml).toContain("内容翻译");
+    expect(defaultHtml).toContain('aria-label="思考过程翻译"');
+    expect(defaultHtml).toContain('aria-label="执行计划翻译"');
+    expect(defaultHtml).toContain('aria-label="翻译服务"');
+    expect(defaultHtml).toContain("Google 翻译");
+    // Plan-only mode explains manual sending without requiring thinking's auto-send approval button.
+    expect(defaultHtml).toContain("点击执行计划右上角的「翻译」时，会将当前计划文本发送至 Google 翻译。");
+    expect(defaultHtml).not.toContain("允许发送");
+
+    const bothOffHtml = renderSection("experiments", {
+      translation: { ...DEFAULT_SETTINGS.translation, enabled: false, planEnabled: false },
+    });
+    expect(bothOffHtml).toContain('aria-label="思考过程翻译"');
+    expect(bothOffHtml).toContain('aria-label="执行计划翻译"');
+    expect(bothOffHtml).not.toContain('aria-label="翻译服务"');
+
+    const thinkingAndPlanHtml = renderSection("experiments", {
+      translation: { ...DEFAULT_SETTINGS.translation, enabled: true, planEnabled: true, provider: "google" },
+    });
+    expect(thinkingAndPlanHtml).toContain("允许发送");
+    expect(thinkingAndPlanHtml).toContain("思考过程在确认前不会自动发送。");
+
+    expect(searchSettingsSectionIds("内容翻译")).toContain("experiments");
+    expect(searchSettingsSectionIds("执行计划翻译")).toContain("experiments");
+
+    // Verify TurnPlanCard respects the decoupled planEnabled toggle.
+    const samplePlan = {
+      steps: [{ title: "Add backend Drop stash and tests", status: "in_progress" as const }],
+    };
+    stateRef.settings = { ...DEFAULT_SETTINGS };
+    const planEnabledHtml = renderToStaticMarkup(createElement(TurnPlanCard, { live: true, plan: samplePlan }));
+    expect(planEnabledHtml).toContain(">翻译<");
+    expect(planEnabledHtml).toContain('title="翻译 · Google 翻译"');
+
+    stateRef.settings = {
+      ...DEFAULT_SETTINGS,
+      translation: { ...DEFAULT_SETTINGS.translation, enabled: true, planEnabled: false },
+    };
+    const planDisabledHtml = renderToStaticMarkup(createElement(TurnPlanCard, { live: true, plan: samplePlan }));
+    expect(planDisabledHtml).not.toContain(">翻译<");
   });
 });

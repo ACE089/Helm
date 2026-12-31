@@ -241,5 +241,11 @@
   "无法打开链接": ["Could not open the link","リンクを開けません","링크를 열 수 없습니다"],
   "详情": ["Details","詳細","세부 정보"],
   "在对话中查找": ["Find in chat","チャット内を検索","대화에서 찾기"],
-  "区分大小写": ["Match case","大文字と小文字を区別","대소문자 구분"]
+  "区分大小写": ["Match case","大文字と小文字を区別","대소문자 구분"],
+  "翻译": ["Translate","翻訳","번역"],
+  "翻译中": ["Translating","翻訳中","번역 중"],
+  "原文": ["Original","原文","원문"],
+  "翻译 · {service}": ["Translate · {service}","翻訳 · {service}","번역 · {service}"],
+  "请先在设置中选择翻译模型": ["Select a translation model in Settings first","設定で翻訳モデルを先に選択してください","설정에서 먼저 번역 모델을 선택하세요"],
+  "未配置翻译模型": ["No model set","モデル未設定","모델 미설정"]
 }

@@ -4,13 +4,16 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { useApp } from "../app-store";
 import type { RepoSummary } from "../bridge/types";
 import { relativeTime } from "../format";
 import { formatGitError } from "../git/branch-actions";
 import { merging } from "../git/merge";
 import {
+  dropStashGroup,
   listStashGroups,
   restoreStashGroup,
   saveStashGroup,
@@ -22,8 +25,9 @@ import {
 } from "../git/stash";
 import { msg, useUiLanguage } from "../locale";
 import { AnchoredMenu, GitModal } from "./GitControls";
-import { IconAlertTriangle, IconChevronDown, IconChevronRight, IconGitBranch } from "./Icons";
-import { useImeGuard } from "./ime";
+import { IconAlertTriangle, IconChevronDown, IconChevronRight, IconGitBranch, IconTrash } from "./Icons";
+import { isImeComposing, useImeGuard } from "./ime";
+import { clampPopoverPosition } from "./quote-menu-position";
 import { useNow } from "./use-now";
 
 export interface GitStashButtonProps {
@@ -63,7 +67,16 @@ interface RestoreItemSnap {
 
 type ModalState =
   | { kind: "push"; cwd: string; repos: PushRepoSnap[]; untrackedTotal: number }
-  | { kind: "pop"; cwd: string; group: StashGroup; items: RestoreItemSnap[] };
+  | { kind: "pop" | "drop"; cwd: string; group: StashGroup; items: RestoreItemSnap[] };
+
+interface StashContextMenuState {
+  group: StashGroup;
+  left: number;
+  top: number;
+  popBlockedReason: string | null;
+  dropBlockedReason: string | null;
+  opener: HTMLButtonElement | null;
+}
 
 function IconStash({ direction, size = 14, className }: {
   direction: "in" | "out";
@@ -140,9 +153,11 @@ function CheckOption({ checked, disabled, label, onChange }: {
 export function getStashBlockCode(
   repo: RepoSummary | null | undefined,
   draftRepos: ReadonlySet<string>,
-  kind: "push" | "pop",
+  kind: "push" | "pop" | "drop",
 ): StashBlockCode | null {
-  if (!repo || repo.error || !repo.indexStamp) return "unavailable";
+  if (!repo || repo.error) return "unavailable";
+  if (kind === "drop") return null;
+  if (!repo.indexStamp) return "unavailable";
   if (merging(repo)) return "merging";
   if (draftRepos.has(repo.relPath)) return "draft";
   if (!repo.hasHead) return "no_head";
@@ -223,15 +238,19 @@ export function findSelectedDrift(
   selectedRepos: readonly RepoSummary[],
   liveRepos: readonly RepoSummary[],
   draftRepos: ReadonlySet<string>,
-  kind: "push" | "pop",
+  kind: "push" | "pop" | "drop",
 ): { drifted: boolean; blockCode: StashBlockCode | null } {
   const liveMap = new Map(liveRepos.map((repo) => [repo.relPath, repo]));
   for (const snap of selectedRepos) {
     const live = liveMap.get(snap.relPath);
     const code = getStashBlockCode(live, draftRepos, kind);
     if (code !== null) return { drifted: true, blockCode: code };
+    if (!live) return { drifted: true, blockCode: null };
+    if (kind === "drop") {
+      if (live.stashCount !== snap.stashCount) return { drifted: true, blockCode: null };
+      continue;
+    }
     if (
-      !live ||
       live.indexStamp !== snap.indexStamp ||
       live.branch !== snap.branch ||
       live.detached !== snap.detached
@@ -261,16 +280,131 @@ function emptyList(cwd = "", sig = ""): ListState {
   return { status: "idle", cwd, sig, groups: [], error: "" };
 }
 
+function StashRowContextMenu({
+  menu, onClose, onPop, onDrop,
+}: {
+  menu: StashContextMenuState;
+  onClose: (restoreFocus?: boolean) => void;
+  onPop: () => void;
+  onDrop: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    menuRef.current
+      ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+      ?.focus({ preventScroll: true });
+  }, [menu.group.key, menu.left, menu.top]);
+
+  useEffect(() => {
+    const onDown = (event: globalThis.MouseEvent) => {
+      if (menuRef.current && event.target instanceof Node && !menuRef.current.contains(event.target)) {
+        onClose(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || isImeComposing(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose(true);
+    };
+    const onScroll = (event: Event) => {
+      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) return;
+      onClose(false);
+    };
+    const dismiss = () => onClose(false);
+    document.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      document.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [onClose]);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+    );
+    if (!items.length) return;
+    event.preventDefault();
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      event.key === "Home" ? 0
+        : event.key === "End" ? items.length - 1
+          : event.key === "ArrowDown" ? (index + 1) % items.length
+            : (index <= 0 ? items.length : index) - 1;
+    items[next]?.focus();
+  };
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      data-app-context-menu
+      aria-label={msg("储藏操作菜单")}
+      style={{ left: menu.left, top: menu.top }}
+      onMouseDown={(event) => event.stopPropagation()}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onKeyDown={onKeyDown}
+      className="popover-panel fixed z-[110] flex min-w-[168px] flex-col gap-0.5 p-1 outline-none"
+    >
+      <button
+        type="button"
+        role="menuitem"
+        disabled={menu.popBlockedReason !== null}
+        title={menu.popBlockedReason ?? undefined}
+        onClick={onPop}
+        className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors enabled:hover:bg-hover focus-visible:bg-hover focus-visible:outline-none disabled:cursor-default disabled:opacity-45"
+      >
+        <IconStash direction="out" size={13.5} className="text-muted" />
+        <span>{msg("取出储藏…")}</span>
+      </button>
+      <div className="my-0.5 h-px bg-line" />
+      <button
+        type="button"
+        role="menuitem"
+        disabled={menu.dropBlockedReason !== null}
+        title={menu.dropBlockedReason ?? undefined}
+        onClick={onDrop}
+        className="flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-danger transition-colors enabled:hover:bg-danger-soft focus-visible:bg-danger-soft focus-visible:outline-none disabled:cursor-default disabled:opacity-45"
+      >
+        <IconTrash size={13.5} />
+        <span>{msg("删除储藏…")}</span>
+      </button>
+    </div>,
+    document.body,
+  );
+}
+
 function StashMenuBody({
-  repos, draftRepos, list, now, pushDisabledReason, onPush, onPop, onRetry,
+  repos, draftRepos, list, now, pushDisabledReason, activeContextKey,
+  onPush, onPop, onOpenContextMenu, onDismissContextMenu, onRetry,
 }: {
   repos: RepoSummary[];
   draftRepos: ReadonlySet<string>;
   list: ListState;
   now: number;
   pushDisabledReason: string | null;
+  activeContextKey: string | null;
   onPush: () => void;
   onPop: (group: StashGroup) => void;
+  onOpenContextMenu: (
+    event: ReactMouseEvent<HTMLButtonElement>,
+    group: StashGroup,
+    popBlockedReason: string | null,
+    dropBlockedReason: string | null,
+  ) => void;
+  onDismissContextMenu: () => void;
   onRetry: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -301,7 +435,15 @@ function StashMenuBody({
   const liveMap = new Map(repos.map((repo) => [repo.relPath, repo]));
 
   return (
-    <div ref={containerRef} onKeyDown={onKeyDown} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div
+      ref={containerRef}
+      onKeyDown={onKeyDown}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onDismissContextMenu();
+      }}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
       <div className="shrink-0 p-1.5">
         <button
           type="button"
@@ -345,24 +487,40 @@ function StashMenuBody({
             <div className="flex flex-col gap-0.5">
               {list.groups.map((group) => {
                 const timeText = group.timestamp > 0 ? relativeTime(group.timestamp * 1000, now) : "";
-                const codes = group.items.map((item) =>
+                const popCodes = group.items.map((item) =>
                   getStashBlockCode(liveMap.get(item.repo.relPath), draftRepos, "pop"),
                 );
-                const allBlocked = codes.length > 0 && codes.every((code) => code !== null);
-                const blockHint = allBlocked && codes[0] ? stashBlockMessage(codes[0]) : undefined;
+                const dropCodes = group.items.map((item) =>
+                  getStashBlockCode(liveMap.get(item.repo.relPath), draftRepos, "drop"),
+                );
+                const popBlocked = popCodes.length > 0 && popCodes.every((code) => code !== null);
+                const dropBlocked = dropCodes.length > 0 && dropCodes.every((code) => code !== null);
+                const popBlockedReason = popBlocked && popCodes[0] ? stashBlockMessage(popCodes[0]) : null;
+                const dropBlockedReason = dropBlocked && dropCodes[0] ? stashBlockMessage(dropCodes[0]) : null;
                 const summary = formatGroupSummary(group, repos);
                 const fullRepos = group.items
                   .map((item) => formatRepoScopeLabel(item.repo, repos))
                   .join(msg("、"));
+                const contextActive = activeContextKey === group.key;
                 return (
                   <button
                     key={group.key}
                     type="button"
                     role="menuitem"
-                    disabled={allBlocked}
-                    title={blockHint ?? `${group.title} · ${fullRepos}`}
-                    onClick={() => onPop(group)}
-                    className="flex w-full items-start gap-2 rounded-md border-0 bg-transparent px-2 py-1.5 text-left transition-colors enabled:hover:bg-hover focus-visible:bg-hover focus-visible:outline-none disabled:cursor-default disabled:opacity-50"
+                    disabled={popBlocked && dropBlocked}
+                    aria-disabled={popBlocked || undefined}
+                    title={popBlockedReason ?? `${group.title} · ${fullRepos}`}
+                    onClick={() => {
+                      if (!popBlocked) onPop(group);
+                    }}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      onOpenContextMenu(event, group, popBlockedReason, dropBlockedReason);
+                    }}
+                    className={`flex w-full items-start gap-2 rounded-md border-0 px-2 py-1.5 text-left transition-colors focus-visible:bg-hover focus-visible:outline-none disabled:cursor-default disabled:opacity-50 ${
+                      contextActive ? "bg-hover" : "bg-transparent"
+                    } ${popBlocked ? "cursor-default opacity-50" : "enabled:hover:bg-hover"}`}
                   >
                     <IconStash direction="out" size={14} className="mt-0.5 text-muted" />
                     <div className="min-w-0 flex-1">
@@ -388,6 +546,7 @@ export function GitStashButton({
 }: GitStashButtonProps) {
   useUiLanguage();
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const [contextMenu, setContextMenu] = useState<StashContextMenuState | null>(null);
   const [listState, setListState] = useState<ListState>(() => emptyList(cwd));
   const [modal, setModal] = useState<ModalState | null>(null);
   const [message, setMessage] = useState("");
@@ -411,7 +570,7 @@ export function GitStashButton({
   listRef.current = listState;
 
   const ime = useImeGuard();
-  const now = useNow(anchor || modal?.kind === "pop" ? 60_000 : null);
+  const now = useNow(anchor || modal?.kind === "pop" || modal?.kind === "drop" ? 60_000 : null);
 
   const stashSig = stashFingerprint(repos);
   const multiRepoHasStash = repos.filter((repo) => !repo.error && (repo.stashCount ?? 0) > 0).length > 1;
@@ -445,6 +604,7 @@ export function GitStashButton({
   useEffect(() => {
     reqIdRef.current += 1;
     setListState(emptyList(cwd));
+    setContextMenu(null);
     setAnchor(null);
     if (!busyRef.current) {
       setModal(null);
@@ -469,10 +629,21 @@ export function GitStashButton({
   }, [cwd, stashSig, menuOpen, multiRepoHasStash, disabled, fetchGroups]);
 
   useEffect(() => {
-    if (disabled && anchor) setAnchor(null);
+    if (disabled && anchor) {
+      setContextMenu(null);
+      setAnchor(null);
+    }
   }, [disabled, anchor]);
 
+  const closeContextMenu = useCallback((restoreFocus = false) => {
+    setContextMenu((prev) => {
+      if (restoreFocus) prev?.opener?.focus({ preventScroll: true });
+      return null;
+    });
+  }, []);
+
   const closeMenu = useCallback(() => {
+    setContextMenu(null);
     setAnchor(null);
   }, []);
 
@@ -520,7 +691,7 @@ export function GitStashButton({
     setModal({ kind: "push", cwd, repos: snaps, untrackedTotal });
   };
 
-  const openPopModal = (group: StashGroup) => {
+  const openGroupModal = (group: StashGroup, kind: "pop" | "drop") => {
     if (disabled || busyRef.current) return;
     const liveMap = new Map(repos.map((repo) => [repo.relPath, repo]));
     const items: RestoreItemSnap[] = group.items.map((item) => {
@@ -529,7 +700,7 @@ export function GitStashButton({
         item: { repo: snapRepo, entry: item.entry },
         label: formatRepoScopeLabel(snapRepo, repos),
         branchLabel: formatBranchLabel(snapRepo),
-        blockCode: getStashBlockCode(liveMap.get(item.repo.relPath), draftRepos, "pop"),
+        blockCode: getStashBlockCode(liveMap.get(item.repo.relPath), draftRepos, kind),
       };
     });
     const operable = items.filter((entry) => entry.blockCode === null).map((entry) => entry.item.repo.relPath);
@@ -541,7 +712,35 @@ export function GitStashButton({
     setOutcomes(null);
     setSubmitError("");
     setNeedsReconfirm(false);
-    setModal({ kind: "pop", cwd, group, items });
+    setModal({ kind, cwd, group, items });
+  };
+
+  const openPopModal = (group: StashGroup) => openGroupModal(group, "pop");
+  const openDropModal = (group: StashGroup) => openGroupModal(group, "drop");
+
+  const openRowContextMenu = (
+    event: ReactMouseEvent<HTMLButtonElement>,
+    group: StashGroup,
+    popBlockedReason: string | null,
+    dropBlockedReason: string | null,
+  ) => {
+    if (disabled || busyRef.current) return;
+    const pos = clampPopoverPosition({
+      x: event.clientX,
+      y: event.clientY,
+      width: 176,
+      height: 82,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    setContextMenu({
+      group,
+      left: pos.left,
+      top: pos.top,
+      popBlockedReason,
+      dropBlockedReason,
+      opener: event.currentTarget,
+    });
   };
 
   // Compute active selections & drift only for selected repositories.
@@ -555,7 +754,7 @@ export function GitStashButton({
         }))
         .filter((target) => target.paths.length > 0)
     : [];
-  const restoreItems: StashItem[] = modal?.kind === "pop"
+  const restoreItems: StashItem[] = modal && modal.kind !== "push"
     ? modal.items
         .filter((snap) => snap.blockCode === null && selectedRestoreRepos.has(snap.item.repo.relPath))
         .map((snap) => snap.item)
@@ -591,32 +790,46 @@ export function GitStashButton({
     try {
       const result = modal.kind === "push"
         ? await saveStashGroup(requestCwd, pushTargets, message.trim())
-        : await restoreStashGroup(requestCwd, restoreItems, keepStash);
+        : modal.kind === "drop"
+          ? await dropStashGroup(requestCwd, restoreItems)
+          : await restoreStashGroup(requestCwd, restoreItems, keepStash);
 
       if (activeCwdRef.current !== requestCwd) return;
-      onChanged(submittedRelPaths);
+      onChanged(modal.kind === "drop" ? [] : submittedRelPaths);
 
       const failed = result.filter((item) => !item.ok);
       if (result.length > 0 && failed.length === 0) {
         const toast = result.length === 1
-          ? result[0].message || (modal.kind === "push" ? msg("已储藏当前更改") : keepStash ? msg("已应用储藏") : msg("已取出储藏"))
+          ? result[0].message || (
+            modal.kind === "push"
+              ? msg("已储藏当前更改")
+              : modal.kind === "drop"
+                ? msg("已删除储藏")
+                : keepStash ? msg("已应用储藏") : msg("已取出储藏")
+          )
           : modal.kind === "push"
             ? msg("已储藏 {count} 个仓库的更改", { count: result.length })
-            : keepStash
-              ? msg("已应用 {count} 个仓库的储藏", { count: result.length })
-              : msg("已取出 {count} 个仓库的储藏", { count: result.length });
+            : modal.kind === "drop"
+              ? msg("已删除 {count} 个仓库的储藏", { count: result.length })
+              : keepStash
+                ? msg("已应用 {count} 个仓库的储藏", { count: result.length })
+                : msg("已取出 {count} 个仓库的储藏", { count: result.length });
         useApp.getState().showToast(toast, "info");
         setModal(null);
       } else {
         setOutcomes(result);
         if (result.length === 0) {
-          setSubmitError(modal.kind === "push" ? msg("储藏失败") : msg("取出储藏失败"));
+          setSubmitError(
+            modal.kind === "push"
+              ? msg("储藏失败")
+              : modal.kind === "drop" ? msg("删除储藏失败") : msg("取出储藏失败"),
+          );
         }
         setNeedsReconfirm(true);
       }
     } catch (err) {
       if (activeCwdRef.current !== requestCwd) return;
-      onChanged(submittedRelPaths);
+      onChanged(modal.kind === "drop" ? [] : submittedRelPaths);
       setSubmitError(formatGitError(err));
       setNeedsReconfirm(true);
     } finally {
@@ -649,11 +862,14 @@ export function GitStashButton({
     : null;
 
   const isPush = modal?.kind === "push";
+  const isDrop = modal?.kind === "drop";
   const modalDirection = isPush ? "in" : "out";
-  const modalTitle = isPush ? msg("储藏当前更改") : keepStash ? msg("应用储藏") : msg("取出储藏");
+  const modalTitle = isPush
+    ? msg("储藏当前更改")
+    : isDrop ? msg("删除储藏") : keepStash ? msg("应用储藏") : msg("取出储藏");
   const modalSubmitLabel = busy
-    ? (isPush ? msg("储藏中…") : msg("取出中…"))
-    : isPush ? msg("储藏") : keepStash ? msg("应用储藏") : msg("取出储藏");
+    ? (isPush ? msg("储藏中…") : isDrop ? msg("删除中…") : msg("取出中…"))
+    : isPush ? msg("储藏") : isDrop ? msg("删除储藏") : keepStash ? msg("应用储藏") : msg("取出储藏");
 
   // Push modal toggle helpers.
   const togglePushRepo = (snap: PushRepoSnap) => {
@@ -723,28 +939,47 @@ export function GitStashButton({
             list={visibleList}
             now={now}
             pushDisabledReason={pushDisabledReason}
+            activeContextKey={contextMenu?.group.key ?? null}
             onPush={openPushModal}
             onPop={openPopModal}
+            onOpenContextMenu={openRowContextMenu}
+            onDismissContextMenu={() => closeContextMenu(false)}
             onRetry={() => fetchGroups(cwd, reposRef.current, stashSig, true)}
           />
         )}
       </AnchoredMenu>
 
+      {anchor && contextMenu && (
+        <StashRowContextMenu
+          menu={contextMenu}
+          onClose={closeContextMenu}
+          onPop={() => openPopModal(contextMenu.group)}
+          onDrop={() => openDropModal(contextMenu.group)}
+        />
+      )}
+
       {modal && (
         <GitModal
           title={modalTitle}
-          icon={<IconStash direction={modalDirection} size={17} className="text-muted" />}
+          icon={isDrop
+            ? <IconTrash size={16} className="text-danger" />
+            : <IconStash direction={modalDirection} size={17} className="text-muted" />}
           width={480}
           busy={busy}
           onClose={closeModal}
-          onConfirm={() => { if (canSubmit) void submitModal(); }}
+          onConfirm={isDrop ? undefined : () => { if (canSubmit) void submitModal(); }}
           footer={
             <>
               <button type="button" className="git-btn git-btn-ghost" disabled={busy} onClick={closeModal}>
                 {needsReconfirm || scopeChanged ? msg("关闭") : msg("取消")}
               </button>
-              <button type="button" className="git-btn git-btn-primary" disabled={!canSubmit} onClick={() => void submitModal()}>
-                <IconStash direction={modalDirection} size={14} />
+              <button
+                type="button"
+                className={`git-btn ${isDrop ? "git-btn-danger" : "git-btn-primary"}`}
+                disabled={!canSubmit}
+                onClick={() => void submitModal()}
+              >
+                {isDrop ? <IconTrash size={14} /> : <IconStash direction={modalDirection} size={14} />}
                 <span>{modalSubmitLabel}</span>
               </button>
             </>
@@ -753,9 +988,11 @@ export function GitStashButton({
           <p className="text-ui-xs text-muted">
             {isPush
               ? msg("按功能储藏所选仓库和文件的更改，不受提交勾选影响。")
-              : keepStash
-                ? msg("仅应用更改，保留此储藏条目。")
-                : msg("取出成功后会从列表移除，发生冲突时保留。")}
+              : isDrop
+                ? msg("删除后无法通过储藏列表恢复，不会影响当前工作区文件。")
+                : keepStash
+                  ? msg("仅应用更改，保留此储藏条目。")
+                  : msg("取出成功后会从列表移除，发生冲突时保留。")}
           </p>
 
           {modal.kind === "push" ? (() => {
@@ -1033,14 +1270,16 @@ export function GitStashButton({
                   })}
                 </div>
 
-                <CheckOption
-                  checked={keepStash}
-                  disabled={modalLocked}
-                  label={msg("保留储藏")}
-                  onChange={setKeepStash}
-                />
+                {!isDrop && (
+                  <CheckOption
+                    checked={keepStash}
+                    disabled={modalLocked}
+                    label={msg("保留储藏")}
+                    onChange={setKeepStash}
+                  />
+                )}
 
-                {anySelectedDirty && !submitError && !outcomes && !driftNotice && (
+                {!isDrop && anySelectedDirty && !submitError && !outcomes && !driftNotice && (
                   <div className="git-note git-note-warn">
                     <IconAlertTriangle size={14} className="mt-0.5 shrink-0" />
                     <span>{msg("当前工作区已有未提交的更改，取出时可能产生冲突。")}</span>
@@ -1072,7 +1311,7 @@ export function GitStashButton({
                       })
                     : failedOutcomes.length === 1
                       ? failedOutcomes[0].message
-                      : isPush ? msg("储藏失败") : msg("取出储藏失败")}
+                      : isPush ? msg("储藏失败") : isDrop ? msg("删除储藏失败") : msg("取出储藏失败")}
               </span>
               <span className="text-ui-xs opacity-90">
                 {msg("操作未全部完成，仓库状态可能已变化。请关闭后重新打开以确认新范围。")}

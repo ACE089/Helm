@@ -4327,6 +4327,9 @@ export const useApp = create<AppState>((set, get) => {
         await bridge.onHarnessCatalogChanged?.(({ harness, cwd }) => {
           if (isHarnessId(harness)) void refreshAffectedHarnessCatalog(harness, cwd);
         });
+        await bridge.onCommitCleanupWarning?.(({ message }) => {
+          if (message.trim()) get().showToast(message, "warn");
+        });
         refreshPlugins();
         const harnessInitPromise = get().refreshHarnessStatus("startup", savedWorkspace.activeSession?.cwd ?? savedWorkspace.welcomeCwd);
         for (const id of get().workspace.acpSideSessionIds) void deleteSideSession("antigravity", id);

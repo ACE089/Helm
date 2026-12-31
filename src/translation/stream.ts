@@ -1,4 +1,5 @@
 import { bridge } from "../bridge";
+import { localizeBackendMessage } from "../bridge/localize";
 import { msg } from "../locale";
 import type { TranslationService, TranslationTarget } from "./config";
 import { joinSegments, prepare, splitSegments } from "./segments";
@@ -29,6 +30,16 @@ export function targetCacheKey(target: TranslationTarget): string {
 export function peekCachedTranslation(target: TranslationTarget, source: string): string | undefined {
   if (!source) return undefined;
   return readCache(targetCacheKey(target) + "block:" + source);
+}
+
+export function peekCachedPart(target: TranslationTarget, input: string): string | undefined {
+  if (!input) return undefined;
+  return readCache(targetCacheKey(target) + "part:" + input);
+}
+
+export function rememberCachedPart(target: TranslationTarget, input: string, translated: string) {
+  if (!input) return;
+  remember(targetCacheKey(target) + "part:" + input, translated);
 }
 
 interface ScheduleState {
@@ -205,7 +216,7 @@ function isAppleDownloading(target: TranslationTarget): boolean {
   return target.provider === "apple" && appleDownloadWatchers.has(appleWatcherKey(target));
 }
 
-function extractError(error: unknown): { code?: string; message: string } {
+export function extractTranslationError(error: unknown): { code?: string; message: string } {
   if (
     typeof error === "object" &&
     error !== null &&
@@ -220,6 +231,20 @@ function extractError(error: unknown): { code?: string; message: string } {
     };
   }
   return { message: msg("翻译失败，请重试") };
+}
+
+export function compactTranslationError(message: string): string {
+  if (message.includes("频繁")) return msg("请求过于频繁");
+  if (message.includes("超时")) return msg("翻译超时");
+  if (message.includes("无法连接") || message.includes("网络")) return msg("网络连接失败");
+  if (message.includes("ClaudeGuard") || message.includes("闸门")) return msg("代理未就绪");
+  if (message.includes("暂不支持")) return msg("暂不支持此语言");
+  if (message.includes("无法识别")) return msg("无法识别语言");
+  if (message.includes("语言资源")) return msg("语言资源未就绪");
+  if (message.includes("拒绝")) return msg("服务拒绝请求");
+  message = localizeBackendMessage(message);
+  if (message.length > 16) return message.slice(0, 15) + "…";
+  return message;
 }
 
 function flightSchedule(flight: SharedFlight): { eligible: boolean; priority: number; order: number } {
@@ -238,7 +263,7 @@ function flightSchedule(flight: SharedFlight): { eligible: boolean; priority: nu
   return { eligible, priority, order };
 }
 
-function request(
+export function requestTranslation(
   target: TranslationTarget,
   text: string,
   signal: AbortSignal,
@@ -537,7 +562,7 @@ export class TranslationStream {
     signal: AbortSignal,
     allowDownloadPrompt: boolean,
   ) {
-    request(this.target, task.masked, signal, { allowDownloadPrompt, schedule: this.schedule })
+    requestTranslation(this.target, task.masked, signal, { allowDownloadPrompt, schedule: this.schedule })
       .then(async result => {
         if (signal.aborted) return;
         let translated: string;
@@ -548,7 +573,7 @@ export class TranslationStream {
           // gracefully fall back to translating the plain text once instead of failing the whole block.
           if (task.hasPlaceholders && !task.hasCode) {
             try {
-              translated = (await request(this.target, input, signal, { schedule: this.schedule })).trim() || input;
+              translated = (await requestTranslation(this.target, input, signal, { schedule: this.schedule })).trim() || input;
             } catch {
               translated = input;
             }
@@ -565,7 +590,7 @@ export class TranslationStream {
       })
       .catch(error => {
         if (signal.aborted) return;
-        const parsed = extractError(error);
+        const parsed = extractTranslationError(error);
         if (parsed.code === "translation_downloading" && this.target.provider === "apple") {
           this.enterAppleDownloading(input);
           return;

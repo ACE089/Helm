@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import readline from "node:readline";
 import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { agyPolicy, connectRouter } from "./mock-router-tool.mjs";
 
@@ -14,9 +14,27 @@ if (process.argv[2] === "conversations" && process.argv[3] === "clean") {
   if (process.env.MOCK_ACP_DELETE_FILE) {
     appendFileSync(process.env.MOCK_ACP_DELETE_FILE, `${ids.join(",")}\n`);
   }
+  if (process.env.MOCK_ACP_DELETE_NOT_FOUND === "1") {
+    process.stderr.write(`Error: conversation "${ids[0] ?? ""}" not found\n`);
+    process.exit(1);
+  }
   if (process.env.MOCK_ACP_DELETE_FAIL === "1") {
     process.stderr.write("Error: mock delete failed\n");
     process.exit(1);
+  }
+  if (process.env.MOCK_ACP_DELETE_SKIP_ONCE_FILE && !existsSync(process.env.MOCK_ACP_DELETE_SKIP_ONCE_FILE)) {
+    writeFileSync(process.env.MOCK_ACP_DELETE_SKIP_ONCE_FILE, `${ids.join(",")}\n`);
+    process.stdout.write("No conversations matched.\nSkipped 1 conversation(s) modified before deletion.\n");
+    process.exit(0);
+  }
+  if (process.env.MOCK_ACP_DELETE_SKIP_ACTIVE === "1") {
+    const recovered = Boolean(process.env.MOCK_ACP_LOAD_FILE && existsSync(process.env.MOCK_ACP_LOAD_FILE));
+    if (!recovered) {
+      process.stdout.write(
+        `No conversations matched.\nSkipped ${ids.length} conversation(s) locked or marked active in summaries.\n`,
+      );
+      process.exit(0);
+    }
   }
   const count = process.env.MOCK_ACP_DELETE_ZERO === "1" ? 0 : ids.length;
   process.stdout.write(`Deleted ${count} conversation(s)\n`);
@@ -25,6 +43,16 @@ if (process.argv[2] === "conversations" && process.argv[3] === "clean") {
 process.stderr.write(`env:${Object.keys(process.env).sort().join(",")}\n`);
 if (process.env.MOCK_ACP_DELAY_TERM === "1") {
   process.on("SIGTERM", () => setTimeout(() => process.exit(0), 300));
+} else if (process.env.MOCK_ACP_TERM_FILE) {
+  let recorded = false;
+  const recordGraceful = () => {
+    if (recorded) return;
+    recorded = true;
+    appendFileSync(process.env.MOCK_ACP_TERM_FILE, "graceful\n");
+    process.exit(0);
+  };
+  process.on("SIGTERM", recordGraceful);
+  process.stdin.on("end", recordGraceful);
 }
 const router = process.argv.includes("--agent");
 let routerServer, routerClient;
@@ -353,6 +381,9 @@ input.on("line", (line) => {
     }
     if (method === "session/load") {
       sessionId = params.sessionId;
+      if (process.env.MOCK_ACP_LOAD_FILE) {
+        appendFileSync(process.env.MOCK_ACP_LOAD_FILE, `${sessionId}\n`);
+      }
       chunk("user_message_chunk", "Earlier question");
       chunk("agent_thought_chunk", "Earlier thought");
       chunk("agent_message_chunk", "Earlier answer");

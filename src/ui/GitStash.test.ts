@@ -74,6 +74,10 @@ describe("GitStash feature helpers", () => {
     ).toBe("no_head");
     expect(getStashBlockCode(makeRepo(), emptyDrafts, "push")).toBe("empty");
     expect(getStashBlockCode(makeRepo(), emptyDrafts, "pop")).toBeNull();
+    // Dropping a stash does not touch working files, so drafts/merges/no_head do not block it.
+    expect(getStashBlockCode(null, emptyDrafts, "drop")).toBe("unavailable");
+    expect(getStashBlockCode(makeRepo({ error: "boom" }), emptyDrafts, "drop")).toBe("unavailable");
+    expect(getStashBlockCode(makeRepo({ mergeHead: "abc", hasHead: false }), repoDrafts, "drop")).toBeNull();
   });
 
   it("computes tri-state file selection and excludes untracked files only when toggled off", () => {
@@ -134,6 +138,16 @@ describe("GitStash feature helpers", () => {
     expect(findSelectedDrift([repoA], liveWithBChanged, new Set(), "push")).toEqual({ drifted: false, blockCode: null });
     expect(findSelectedDrift([repoB], liveWithBChanged, new Set(), "push")).toEqual({ drifted: true, blockCode: null });
     expect(findSelectedDrift([repoA], liveWithBChanged, new Set(["a"]), "push")).toEqual({ drifted: true, blockCode: "draft" });
+    // Drop drift ignores unrelated worktree indexStamp/draft changes, but catches stashCount changes.
+    expect(findSelectedDrift([repoB], liveWithBChanged, new Set(["b"]), "drop")).toEqual({ drifted: false, blockCode: null });
+    expect(
+      findSelectedDrift(
+        [makeRepo({ relPath: "a", stashCount: 1 })],
+        [makeRepo({ relPath: "a", stashCount: 2 })],
+        new Set(),
+        "drop",
+      ),
+    ).toEqual({ drifted: true, blockCode: null });
   });
 
   it("formats group summaries, duplicate repo labels, and detached branches", () => {

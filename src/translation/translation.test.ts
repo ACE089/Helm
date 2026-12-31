@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bridge, type ProviderProfile } from "../bridge";
-import { defaultTranslation, destination, readTranslation, translationModels, translationTarget, type TranslationTarget } from "./config";
+import { defaultTranslation, destination, planTranslationTarget, readTranslation, translationModels, translationTarget, type TranslationTarget } from "./config";
+import { analyzeTextForTarget, peekCachedPlanTranslation, planNeedsTranslation, translatePlan } from "./plan";
 import { joinSegments, prepare, splitSegments } from "./segments";
 import { peekCachedTranslation, resetTranslationStateForTests, TranslationStream } from "./stream";
 
@@ -34,7 +35,7 @@ describe("translation settings", () => {
 
   it("binds approval to a saved profile and host; removed profiles and models fail closed", () => {
     const profile = { id: "p1", host: "example.com", model: "small", opusModel: "large", haikuModel: "small" } as ProviderProfile;
-    const settings = { enabled: true, provider: "custom", targetLanguage: "ja", profileId: "p1", model: "small" } as const;
+    const settings = { enabled: true, planEnabled: true, provider: "custom", targetLanguage: "ja", profileId: "p1", model: "small" } as const;
     expect(translationModels(profile)).toEqual(["small", "large"]);
     const approved = { ...settings, approvedDestination: destination(settings, profile)! };
     expect(translationTarget(approved, profile)).toEqual({
@@ -43,6 +44,46 @@ describe("translation settings", () => {
     expect(translationTarget(approved)).toBeNull();
     expect(translationTarget(approved, { ...profile, host: "other.example.com" })).toBeNull();
     expect(translationTarget({ ...approved, model: "missing" }, profile)).toBeNull();
+    expect(planTranslationTarget(settings, profile)).toEqual({
+      provider: "custom", profileHost: profile.host, profileId: "p1", model: "small", targetLanguage: "ja",
+    });
+    expect(planTranslationTarget(settings)).toBeNull();
+  });
+
+  it("decouples thinking and plan toggles, defaults plan to Google, and migrates untouched legacy defaults", () => {
+    expect(defaultTranslation).toEqual({
+      enabled: false,
+      planEnabled: true,
+      provider: "google",
+      targetLanguage: "auto",
+    });
+    // Untouched legacy settings stored { enabled: false, provider: "apple" } without planEnabled.
+    expect(readTranslation({ enabled: false, provider: "apple", targetLanguage: "auto" })).toEqual({
+      enabled: false,
+      planEnabled: true,
+      provider: "google",
+      targetLanguage: "auto",
+      profileId: undefined,
+      model: undefined,
+      approvedDestination: undefined,
+    });
+    // Active legacy thinking users keep their chosen provider while gaining plan translation.
+    expect(readTranslation({ enabled: true, provider: "apple", targetLanguage: "ja" })).toMatchObject({
+      enabled: true,
+      planEnabled: true,
+      provider: "apple",
+      targetLanguage: "ja",
+    });
+    // Explicitly persisted Apple choice after upgrade is respected even when both switches are off.
+    expect(readTranslation({ enabled: false, planEnabled: false, provider: "apple", targetLanguage: "auto" })).toMatchObject({
+      enabled: false,
+      planEnabled: false,
+      provider: "apple",
+    });
+    // Manual plan translation works on click with Google without blocking on thinking's auto-send approval.
+    expect(translationTarget(defaultTranslation)).toBeNull();
+    expect(planTranslationTarget(defaultTranslation)).toEqual({ provider: "google", targetLanguage: "zh-CN" });
+    expect(planTranslationTarget({ ...defaultTranslation, enabled: true, planEnabled: false })).toBeNull();
   });
 });
 
@@ -494,5 +535,124 @@ describe("incremental translation", () => {
     suspended.setSchedule({ priority: 3, suspended: false });
     expect(showSuspended.mock.lastCall?.[0].text).toBe("译:" + text);
     expect(translate).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("execution plan translation", () => {
+  it("skips plans already in target language without sending any requests", async () => {
+    const controller = new AbortController();
+    const chinesePlan = {
+      steps: [
+        { title: "运行单元测试和类型检查", status: "completed" as const },
+        { title: "更新 `src/ui/TurnPlanCard.tsx` 中的 UI 与 API 样式", status: "in_progress" as const },
+        { title: "支持 Helm 与 Claude 的配置", status: "pending" as const },
+      ],
+      description: "保持所有现有缓存逻辑不变。",
+    };
+    expect(planNeedsTranslation(chinesePlan, "zh-CN")).toBe(false);
+    const result = await translatePlan(chinesePlan, google, controller.signal);
+    expect(result.changed).toBe(false);
+    expect(translate).not.toHaveBeenCalled();
+
+    const englishPlan = {
+      steps: [
+        { title: "Add backend Drop stash and tests", status: "completed" as const },
+        { title: "Run tests and browser preview verification", status: "in_progress" as const },
+      ],
+    };
+    expect(planNeedsTranslation(englishPlan, "en")).toBe(false);
+  });
+
+  it("batches foreign steps (English, Russian, Japanese) into one request and caches per step", async () => {
+    translate.mockImplementation(async ({ text }) =>
+      text
+        .split("\n")
+        .map(line => `译(${line})`)
+        .join("\n"),
+    );
+    const plan = {
+      steps: [
+        { title: "Add backend Drop stash and tests", status: "completed" as const },
+        { title: "Добавить тесты и проверку", status: "in_progress" as const },
+        { title: "バックエンドのテストを追加する", status: "pending" as const },
+      ],
+    };
+    const result = await translatePlan(plan, google, new AbortController().signal);
+    expect(translate).toHaveBeenCalledTimes(1);
+    expect(result.changed).toBe(true);
+    expect(result.steps["Add backend Drop stash and tests"]).toBe("译(Add backend Drop stash and tests)");
+    expect(result.steps["Добавить тесты и проверку"]).toBe("译(Добавить тесты и проверку)");
+    expect(result.steps["バックエンドのテストを追加する"]).toBe("译(バックエンドのテストを追加する)");
+
+    // Status updates with identical titles hit cache synchronously with zero new requests.
+    const updated = {
+      steps: plan.steps.map(step => ({ ...step, status: "completed" as const })),
+    };
+    const cached = peekCachedPlanTranslation(updated, google);
+    expect(cached.complete).toBe(true);
+    expect(cached.result.changed).toBe(true);
+    await translatePlan(updated, google, new AbortController().signal);
+    expect(translate).toHaveBeenCalledTimes(1);
+  });
+
+  it("translates only non-Chinese segments in mixed Chinese + English/Russian/Japanese steps", async () => {
+    const dict: Record<string, string> = {
+      "backend Drop stash": "后端删除暂存",
+      "tests": "测试",
+      "ошибка сети": "网络错误",
+      "テスト": "测试",
+      "ファイルを確認する": "确认文件",
+    };
+    translate.mockImplementation(async ({ text }) =>
+      text
+        .split("\n")
+        .map(line => dict[line] ?? line)
+        .join("\n"),
+    );
+    const plan = {
+      steps: [
+        { title: "添加 backend Drop stash 和 tests", status: "completed" as const },
+        { title: "修复 ошибка сети 的超时问题", status: "in_progress" as const },
+        { title: "修复 テスト 失败的问题", status: "pending" as const },
+        { title: "步骤一：ファイルを確認する", status: "pending" as const },
+        { title: "纯中文步骤无需翻译", status: "pending" as const },
+      ],
+    };
+    expect(analyzeTextForTarget("纯中文步骤无需翻译", "zh-CN").mode).toBe("skip");
+    expect(analyzeTextForTarget("添加 backend Drop stash 和 tests", "zh-CN").mode).toBe("mixed");
+    expect(analyzeTextForTarget("修复 ошибка сети 的超时问题", "zh-CN").mode).toBe("mixed");
+    expect(analyzeTextForTarget("修复 テスト 失败的问题", "zh-CN").mode).toBe("mixed");
+
+    const result = await translatePlan(plan, google, new AbortController().signal);
+    expect(translate).toHaveBeenCalledTimes(1);
+    // Pure Chinese step is never sent to the backend.
+    expect(translate.mock.calls[0][0].text).not.toContain("纯中文步骤无需翻译");
+    expect(result.steps["添加 backend Drop stash 和 tests"]).toBe("添加后端删除暂存和测试");
+    expect(result.steps["修复 ошибка сети 的超时问题"]).toBe("修复网络错误的超时问题");
+    expect(result.steps["修复 テスト 失败的问题"]).toBe("修复测试失败的问题");
+    expect(result.steps["步骤一：ファイルを確認する"]).toBe("步骤一：确认文件");
+    expect(result.steps["纯中文步骤无需翻译"]).toBe("纯中文步骤无需翻译");
+  });
+
+  it("falls back to per-item translation if batch line counts drift and preserves code blocks in descriptions", async () => {
+    let calls = 0;
+    translate.mockImplementation(async ({ text }) => {
+      calls++;
+      if (calls === 1 && text.includes("\n")) return "single merged line";
+      return `中文:${text}`;
+    });
+    const plan = {
+      steps: [
+        { title: "Update bridge and `mock.ts`", status: "completed" as const },
+        { title: "Add right-click menu", status: "pending" as const },
+      ],
+      description: "## Scope\n1. Verify build.\n\n```ts\nconst x = 1;\n```",
+    };
+    const result = await translatePlan(plan, google, new AbortController().signal);
+    expect(result.steps["Update bridge and `mock.ts`"]).toBe("中文:Update bridge and `mock.ts`");
+    expect(result.steps["Add right-click menu"]).toBe("中文:Add right-click menu");
+    expect(result.description).toContain("## 中文:Scope\n");
+    expect(result.description).toContain("1. 中文:Verify build.");
+    expect(result.description).toContain("```ts\nconst x = 1;\n```");
   });
 });

@@ -70,3 +70,11 @@ export function restoreStashGroup(cwd: string, items: StashItem[], keep: boolean
     repo, request: { kind: "pop", stamp: repo.indexStamp ?? "", index: entry.index, oid: entry.oid, keep },
   })));
 }
+
+export function dropStashGroup(cwd: string, items: StashItem[]) {
+  // Drop higher indices first in case two items ever point at the same repository.
+  const ordered = [...items].sort((a, b) => b.entry.index - a.entry.index);
+  return runGroup(cwd, ordered.map(({ repo, entry }) => ({
+    repo, request: { kind: "drop", index: entry.index, oid: entry.oid },
+  })));
+}

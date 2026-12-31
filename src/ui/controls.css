@@ -315,6 +315,30 @@ body[data-helm-dragging="true"] .sidebar-row[data-active="true"] .sidebar-title-
   background-color: var(--nav-hover);
 }
 [data-theme="dark"] .sidebar-particles { filter: invert(1); }
+.sidebar-status-dot {
+  --dot-color: var(--blue);
+  --dot-core: 72%;
+  --dot-edge: 44%;
+  display: inline-block;
+  border-radius: 9999px;
+  background: radial-gradient(
+    circle closest-side,
+    color-mix(in srgb, var(--dot-color) var(--dot-core), transparent) 0%,
+    color-mix(in srgb, var(--dot-color) var(--dot-core), transparent) 84%,
+    color-mix(in srgb, var(--dot-color) var(--dot-edge), transparent) 94%,
+    transparent 100%
+  );
+}
+.sidebar-status-dot[data-tone="error"] {
+  --dot-color: var(--danger);
+}
+[data-theme="dark"] .sidebar-status-dot {
+  --dot-core: 76%;
+  --dot-edge: 48%;
+}
+[data-theme="dark"] .sidebar-status-dot[data-tone="unread"] {
+  --dot-color: color-mix(in srgb, var(--blue) 76%, #fff);
+}
 .sidebar-row-actions {
   opacity: 0;
   pointer-events: none;

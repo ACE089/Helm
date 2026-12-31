@@ -126,6 +126,7 @@ pub fn find_in_path(bin_name: &str, path_var: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+#[derive(Clone)]
 pub struct AcpLaunch {
     pub bin: PathBuf,
     pub args: Vec<String>,

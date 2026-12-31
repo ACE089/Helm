@@ -45,6 +45,7 @@ import type {
   GuardStatus,
   HarnessAuthChangedPayload,
   HarnessCatalogChangedPayload,
+  CommitCleanupWarningPayload,
   HarnessChangelog,
   HarnessUpdateCheck,
   HarnessUpdateProgress,
@@ -176,6 +177,10 @@ export function createTauriBridge(): Bridge {
       }),
     acpCancelCommitMessage: (requestId: string) =>
       invoke<void>("acp_cancel_commit_message", { requestId }),
+    onCommitCleanupWarning: (handler) =>
+      listen<CommitCleanupWarningPayload>("commit-cleanup-warning", ({ payload }) =>
+        handler({ ...payload, message: localizeBackendMessage(payload.message) }),
+      ),
     acpForkSession: (harness, sessionId, cwd, messageId) =>
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
     listSlashCommands: (harness, cwd) => invoke("list_slash_commands", { harness, cwd }),

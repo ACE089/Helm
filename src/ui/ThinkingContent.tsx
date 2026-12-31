@@ -5,6 +5,7 @@ import type { Block } from "../chat/types";
 import { msg, useUiLanguage } from "../locale";
 import { translationTarget } from "../translation/config";
 import {
+  compactTranslationError,
   peekCachedTranslation,
   targetCacheKey,
   TranslationStream,
@@ -14,20 +15,6 @@ import {
 export const TranslationVisible = createContext(true);
 
 const TRANSLATING_INDICATOR_DELAY_MS = 220;
-
-function compactErrorLabel(message: string): string {
-  if (message.includes("频繁")) return msg("请求过于频繁");
-  if (message.includes("超时")) return msg("翻译超时");
-  if (message.includes("无法连接") || message.includes("网络")) return msg("网络连接失败");
-  if (message.includes("ClaudeGuard") || message.includes("闸门")) return msg("代理未就绪");
-  if (message.includes("暂不支持")) return msg("暂不支持此语言");
-  if (message.includes("无法识别")) return msg("无法识别语言");
-  if (message.includes("语言资源")) return msg("语言资源未就绪");
-  if (message.includes("拒绝")) return msg("服务拒绝请求");
-  message = localizeBackendMessage(message);
-  if (message.length > 16) return message.slice(0, 15) + "…";
-  return message;
-}
 
 export const ThinkingContent = memo(function ThinkingContent({
   block, caret, variant = "main", allowTranslation = true, schedule,
@@ -169,7 +156,7 @@ export const ThinkingContent = memo(function ThinkingContent({
           ) : error ? (
             <>
               <span className="select-none text-ui-xs text-muted/80" title={localizeBackendMessage(error)}>
-                {translated ? msg("部分未译 · {error}", { error: compactErrorLabel(error) }) : compactErrorLabel(error)}
+                {translated ? msg("部分未译 · {error}", { error: compactTranslationError(error) }) : compactTranslationError(error)}
               </span>
               <button
                 type="button"

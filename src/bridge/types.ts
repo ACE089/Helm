@@ -439,6 +439,11 @@ export interface HarnessCatalogChangedPayload {
   cwd?: string;
 }
 
+export interface CommitCleanupWarningPayload {
+  harness: string;
+  message: string;
+}
+
 export interface HarnessUsage {
   groups: {
     name: string;
@@ -808,7 +813,8 @@ export interface GitStashEntry {
 
 export type GitStashRequest =
   | { kind: "push"; stamp: string; message: string; includeUntracked: boolean; paths: string[] }
-  | { kind: "pop"; stamp: string; index: number; oid: string; keep: boolean };
+  | { kind: "pop"; stamp: string; index: number; oid: string; keep: boolean }
+  | { kind: "drop"; index: number; oid: string };
 
 export type GitResetMode = "soft" | "mixed" | "hard";
 
@@ -1244,6 +1250,7 @@ export interface Bridge {
   codexRevert(tabId: string, sessionId: string, turnId: string): Promise<void>;
   acpGenerateCommitMessage(params: AcpGenerateCommitMessageParams): Promise<string>;
   acpCancelCommitMessage(requestId: string): Promise<void>;
+  onCommitCleanupWarning?(handler: (payload: CommitCleanupWarningPayload) => void): Promise<() => void>;
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
   listSlashCommands(harness: string, cwd: string): Promise<CommandInfo[]>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;

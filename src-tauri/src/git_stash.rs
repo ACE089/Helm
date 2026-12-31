@@ -37,6 +37,10 @@ pub enum Request {
         oid: String,
         keep: bool,
     },
+    Drop {
+        index: usize,
+        oid: String,
+    },
 }
 
 fn repository(cwd: &Path, rel: &str) -> Result<PathBuf, GitError> {
@@ -309,11 +313,23 @@ pub async fn execute(
 ) -> Result<GitActionResult, GitError> {
     let _guard = WRITES.lock().await;
     let repo = repository(cwd, rel)?;
+    let previous = entries(bin, &repo).await?;
+    if let Request::Drop { index, oid } = request {
+        if !previous.get(index).is_some_and(|entry| entry.oid == oid) {
+            return Err(GitError::bad_request("储藏列表已变化，请重新选择"));
+        }
+        let selector = format!("stash@{{{index}}}");
+        let drop = run_git(bin, &repo, &["stash", "drop", &selector], GIT_OP_TIMEOUT).await;
+        if drop.exit_code != 0 {
+            return Err(GitError::io(non_empty_error(&drop, "删除储藏失败")));
+        }
+        return Ok(success("已删除储藏"));
+    }
     let expected = match &request {
         Request::Push { stamp, .. } | Request::Pop { stamp, .. } => stamp,
+        Request::Drop { .. } => unreachable!(),
     };
     ensure_not_merging(bin, &repo).await?;
-    let previous = entries(bin, &repo).await?;
     let status = snapshot_status(bin, &repo).await;
     if status.exit_code != 0 {
         return Err(GitError::io(non_empty_error(
@@ -374,6 +390,7 @@ pub async fn execute(
             }
             Ok(success("更改已取出，未能移除原储藏，请检查储藏列表"))
         }
+        Request::Drop { .. } => unreachable!(),
     }
 }
 
@@ -572,6 +589,84 @@ mod tests {
             oid: entry.oid.clone(),
             keep,
         }
+    }
+
+    fn drop_req(entry: &Entry) -> Request {
+        Request::Drop {
+            index: entry.index,
+            oid: entry.oid.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn drops_selected_stash_with_oid_check_and_leaves_worktree_untouched() {
+        for rel in [".", "services/api"] {
+            let temp = TempDir::new("stash-drop");
+            let cwd = &temp.path;
+            let repo = cwd.join(rel);
+            setup(&repo);
+            if rel != "." {
+                setup(&cwd.join("other"));
+                fs::write(cwd.join("other/file.txt"), "other-stash\n").unwrap();
+                git(&cwd.join("other"), &["stash", "push", "-m", "other"]);
+            }
+            let file = repo.join("file.txt");
+            fs::write(&file, "first\n").unwrap();
+            git(&repo, &["stash", "push", "-m", "first"]);
+            let only_first = list(bin(), cwd, rel).await.unwrap();
+            fs::write(&file, "second\n").unwrap();
+            git(&repo, &["stash", "push", "-m", "second"]);
+            // Unrelated staged and unstaged changes must stay untouched and not block drop.
+            fs::write(&file, "staged\n").unwrap();
+            git(&repo, &["add", "file.txt"]);
+            fs::write(&file, "working\n").unwrap();
+
+            // Stale index/oid pair from before the second stash must be rejected.
+            assert!(execute(bin(), cwd, rel, drop_req(&only_first[0]))
+                .await
+                .is_err());
+            let saved = list(bin(), cwd, rel).await.unwrap();
+            assert_eq!(saved.len(), 2);
+
+            // Drop the older stash (index 1); newer stash (index 0) and worktree remain intact.
+            let res = execute(bin(), cwd, rel, drop_req(&saved[1])).await.unwrap();
+            assert!(res.ok);
+            let after = list(bin(), cwd, rel).await.unwrap();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].oid, saved[0].oid);
+            assert_eq!(git(&repo, &["show", ":file.txt"]), "staged\n");
+            assert_eq!(fs::read_to_string(&file).unwrap(), "working\n");
+            if rel != "." {
+                assert_eq!(list(bin(), cwd, "other").await.unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn drops_stash_even_while_conflicted_and_rejects_invalid_targets() {
+        let temp = TempDir::new("stash-drop-conflict");
+        let cwd = &temp.path;
+        setup(cwd);
+        fs::create_dir(cwd.join("subdir")).unwrap();
+        let file = cwd.join("file.txt");
+        fs::write(&file, "stashed\n").unwrap();
+        git(cwd, &["stash", "push", "-m", "old"]);
+        let saved = list(bin(), cwd, ".").await.unwrap();
+        for bad in ["..", "subdir"] {
+            assert!(execute(bin(), cwd, bad, drop_req(&saved[0])).await.is_err());
+        }
+        fs::write(&file, "conflicting\n").unwrap();
+        git(cwd, &["commit", "-am", "conflict"]);
+        // Force a merge conflict via stash apply so worktree is unmerged.
+        let dirty = snapshot(cwd, ".").await;
+        assert!(execute(bin(), cwd, ".", pop(&dirty, &saved[0], false))
+            .await
+            .is_err());
+        assert!(crate::git_merge::unmerged(bin(), cwd).await.unwrap());
+        // Dropping the stash still succeeds without touching unmerged files.
+        execute(bin(), cwd, ".", drop_req(&saved[0])).await.unwrap();
+        assert!(list(bin(), cwd, ".").await.unwrap().is_empty());
+        assert!(crate::git_merge::unmerged(bin(), cwd).await.unwrap());
     }
 
     #[tokio::test]

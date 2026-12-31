@@ -868,13 +868,42 @@ async fn antigravity_usage_fast_path_respects_advertised_command_and_errors() {
 #[tokio::test]
 async fn antigravity_commit_message_applies_options_handles_tools_and_deletes_session() {
     let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-    let close_file = std::env::temp_dir().join(format!("helm-agy-commit-close-{tag}"));
-    let delete_file = std::env::temp_dir().join(format!("helm-agy-commit-del-{tag}"));
+    let home = std::env::temp_dir().join(format!("helm-agy-commit-home-{tag}"));
+    let agy_dir = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    let db_path = agy_dir.join("conversation_summaries.db");
     let sid = "deadbeef-1234-5678-9abc-def012345678";
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE conversation_summaries (
+                 conversation_id TEXT PRIMARY KEY,
+                 status TEXT NOT NULL DEFAULT '',
+                 not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                 has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+                 killed INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0)",
+            [sid],
+        )
+        .unwrap();
+    }
+
+    let close_file = std::env::temp_dir().join(format!("helm-agy-commit-close-{tag}"));
+    let term_file = std::env::temp_dir().join(format!("helm-agy-commit-term-{tag}"));
+    let delete_file = std::env::temp_dir().join(format!("helm-agy-commit-del-{tag}"));
+    let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let warn_sink = warnings.clone();
     let h = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
         ("MOCK_ACP_SESSION_ID", sid),
         ("MOCK_ACP_DEFAULT_MODE", "plan"),
         ("MOCK_ACP_CLOSE_FILE", close_file.to_str().unwrap()),
+        ("MOCK_ACP_TERM_FILE", term_file.to_str().unwrap()),
         ("MOCK_ACP_DELETE_FILE", delete_file.to_str().unwrap()),
     ]);
 
@@ -885,38 +914,60 @@ async fn antigravity_commit_message_applies_options_handles_tools_and_deletes_se
             "commit-tools",
             Some("mock-deep"),
             Some("low"),
+            Some(Arc::new(move |msg| warn_sink.lock().unwrap().push(msg))),
         )
         .await
         .unwrap();
 
     assert!(out.contains("feat(acp): model=mock-deep effort=low mode=default"), "unexpected output: {out}");
+    // Cleanup runs asynchronously after returning the draft, keeping the session hidden and
+    // waiting for `conversation_summaries.db` to leave RUNNING before closing/stopping ACP.
+    assert!(h.manager.is_commit_session(sid));
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(!close_file.exists(), "session/close ran before summary settled to IDLE");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?1",
+            [sid],
+        )
+        .unwrap();
+    }
+
+    h.manager.wait_commit_cleanups().await;
+    assert!(!h.manager.is_commit_session(sid));
     assert_eq!(std::fs::read_to_string(&close_file).unwrap().trim(), sid);
+    assert_eq!(std::fs::read_to_string(&term_file).unwrap().trim(), "graceful");
     assert_eq!(std::fs::read_to_string(&delete_file).unwrap().trim(), sid);
+    assert!(warnings.lock().unwrap().is_empty(), "unexpected warnings: {:?}", warnings.lock().unwrap());
+
+    let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_file(&close_file);
+    let _ = std::fs::remove_file(&term_file);
     let _ = std::fs::remove_file(&delete_file);
 }
 
 #[tokio::test]
 async fn antigravity_commit_message_deletes_session_on_cancel_and_error() {
     let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let home = std::env::temp_dir().join(format!("helm-agy-commit-err-home-{tag}"));
+    std::fs::create_dir_all(&home).unwrap();
     let ready_file = std::env::temp_dir().join(format!("helm-agy-commit-ready-{tag}"));
     let delete_file = std::env::temp_dir().join(format!("helm-agy-commit-cancel-del-{tag}"));
     let sid = "cafebabe-1234-5678-9abc-def012345678";
     let h = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
         ("MOCK_ACP_SESSION_ID", sid),
         ("MOCK_ACP_READY_FILE", ready_file.to_str().unwrap()),
         ("MOCK_ACP_DELETE_FILE", delete_file.to_str().unwrap()),
     ]);
     let manager = Arc::new(AcpManager::new(Arc::new(|_, _| {})));
-    let launch = AcpLaunch {
-        bin: h.launch.bin.clone(),
-        args: h.launch.args.clone(),
-        env: h.launch.env.clone(),
-    };
+    let launch = h.launch.clone();
     let task_mgr = manager.clone();
     let task = tokio::spawn(async move {
         task_mgr.commit_job("agy-cancel-1".into()).unwrap()
-            .generate_antigravity(&launch, &std::env::temp_dir(), "commit-hang", None, None)
+            .generate_antigravity(&launch, &std::env::temp_dir(), "commit-hang", None, None, None)
             .await
     });
 
@@ -928,6 +979,7 @@ async fn antigravity_commit_message_deletes_session_on_cancel_and_error() {
     manager.cancel_commit_message("agy-cancel-1").await;
     let err = task.await.unwrap().unwrap_err();
     assert!(err.is_cancelled(), "expected cancelled error, got {err:?}");
+    manager.wait_commit_cleanups().await;
     assert_eq!(std::fs::read_to_string(&delete_file).unwrap().trim(), sid);
     let _ = std::fs::remove_file(&ready_file);
     let _ = std::fs::remove_file(&delete_file);
@@ -935,26 +987,170 @@ async fn antigravity_commit_message_deletes_session_on_cancel_and_error() {
     // Unsupported model still cleans up the created session and surfaces the config error (not masked by delete=0).
     let err_del_file = std::env::temp_dir().join(format!("helm-agy-commit-err-del-{tag}"));
     let h2 = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
         ("MOCK_ACP_SESSION_ID", sid),
         ("MOCK_ACP_DELETE_FILE", err_del_file.to_str().unwrap()),
         ("MOCK_ACP_DELETE_ZERO", "1"),
     ]);
     let err = h2.manager.commit_job("agy-err-1".into()).unwrap()
-        .generate_antigravity(&h2.launch, &std::env::temp_dir(), "commit-tools", Some("missing-model"), None)
+        .generate_antigravity(&h2.launch, &std::env::temp_dir(), "commit-tools", Some("missing-model"), None, None)
         .await
         .unwrap_err();
     assert!(err.message.contains("未能应用所选设置"), "unexpected error: {err:?}");
-    assert_eq!(std::fs::read_to_string(&err_del_file).unwrap().trim(), sid);
+    h2.manager.wait_commit_cleanups().await;
+    assert!(std::fs::read_to_string(&err_del_file).unwrap().lines().any(|line| line.trim() == sid));
     let _ = std::fs::remove_file(&err_del_file);
 
-    // Cleanup failure on a completed turn surfaces an error so orphaned history is never silent.
+    // Background cleanup failure keeps the generated draft and emits a non-blocking warning.
+    let h3_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let h3_warn_sink = h3_warnings.clone();
     let h3 = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
         ("MOCK_ACP_SESSION_ID", sid),
         ("MOCK_ACP_DELETE_FAIL", "1"),
     ]);
-    let err = h3.manager.commit_job("agy-del-fail".into()).unwrap()
-        .generate_antigravity(&h3.launch, &std::env::temp_dir(), "commit-tools", None, None)
+    let out = h3.manager.commit_job("agy-del-fail".into()).unwrap()
+        .generate_antigravity(
+            &h3.launch,
+            &std::env::temp_dir(),
+            "commit-tools",
+            None,
+            None,
+            Some(Arc::new(move |msg| h3_warn_sink.lock().unwrap().push(msg))),
+        )
         .await
-        .unwrap_err();
-    assert!(err.message.contains("清理失败"), "unexpected error: {err:?}");
+        .unwrap();
+    assert!(out.contains("<commit_message>"), "expected draft to be returned: {out}");
+    h3.manager.wait_commit_cleanups().await;
+    assert!(
+        h3_warnings.lock().unwrap().iter().any(|msg| msg.contains("清理失败")),
+        "expected cleanup failure warning, got {:?}",
+        h3_warnings.lock().unwrap()
+    );
+
+    // Exit-0 skip without any deleted count must never be silently treated as success.
+    let h4_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let h4_warn_sink = h4_warnings.clone();
+    let h4 = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_DELETE_SKIP_ACTIVE", "1"),
+    ]);
+    let out = h4.manager.commit_job("agy-del-skip-fail".into()).unwrap()
+        .generate_antigravity(
+            &h4.launch,
+            &std::env::temp_dir(),
+            "commit-tools",
+            None,
+            None,
+            Some(Arc::new(move |msg| h4_warn_sink.lock().unwrap().push(msg))),
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("<commit_message>"), "expected draft to be returned: {out}");
+    h4.manager.wait_commit_cleanups().await;
+    assert!(
+        h4_warnings.lock().unwrap().iter().any(|msg| msg.contains("清理失败")),
+        "expected warning on persistent exit-0 skip, got {:?}",
+        h4_warnings.lock().unwrap()
+    );
+
+    // Already-missing conversations count as cleaned with no spurious warning.
+    let h5_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let h5_warn_sink = h5_warnings.clone();
+    let h5 = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_DELETE_NOT_FOUND", "1"),
+    ]);
+    let _ = h5.manager.commit_job("agy-del-not-found".into()).unwrap()
+        .generate_antigravity(
+            &h5.launch,
+            &std::env::temp_dir(),
+            "commit-tools",
+            None,
+            None,
+            Some(Arc::new(move |msg| h5_warn_sink.lock().unwrap().push(msg))),
+        )
+        .await
+        .unwrap();
+    h5.manager.wait_commit_cleanups().await;
+    assert!(h5_warnings.lock().unwrap().is_empty(), "unexpected warning: {:?}", h5_warnings.lock().unwrap());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn antigravity_commit_message_recovers_skipped_sessions_via_retry_and_session_load() {
+    let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let home = std::env::temp_dir().join(format!("helm-agy-commit-recover-home-{tag}"));
+    std::fs::create_dir_all(&home).unwrap();
+    let sid = "feedface-1234-5678-9abc-def012345678";
+
+    // Case 1: Transient "modified before deletion" skip resolves on retry without session/load.
+    let skip_once_file = std::env::temp_dir().join(format!("helm-agy-skip-once-{tag}"));
+    let load_file_1 = std::env::temp_dir().join(format!("helm-agy-load-1-{tag}"));
+    let del_file_1 = std::env::temp_dir().join(format!("helm-agy-del-1-{tag}"));
+    let warn_1 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let warn_1_sink = warn_1.clone();
+    let h1 = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_DELETE_SKIP_ONCE_FILE", skip_once_file.to_str().unwrap()),
+        ("MOCK_ACP_LOAD_FILE", load_file_1.to_str().unwrap()),
+        ("MOCK_ACP_DELETE_FILE", del_file_1.to_str().unwrap()),
+    ]);
+    let out = h1.manager.commit_job("agy-retry-once".into()).unwrap()
+        .generate_antigravity(
+            &h1.launch,
+            &std::env::temp_dir(),
+            "commit-tools",
+            None,
+            None,
+            Some(Arc::new(move |msg| warn_1_sink.lock().unwrap().push(msg))),
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("<commit_message>"));
+    h1.manager.wait_commit_cleanups().await;
+    assert!(!load_file_1.exists(), "transient skip should retry without session/load");
+    assert_eq!(std::fs::read_to_string(&del_file_1).unwrap().lines().count(), 2);
+    assert!(warn_1.lock().unwrap().is_empty(), "unexpected warning: {:?}", warn_1.lock().unwrap());
+
+    // Case 2: Stuck "locked or marked active in summaries" skip recovers via session/load and then deletes.
+    let load_file_2 = std::env::temp_dir().join(format!("helm-agy-load-2-{tag}"));
+    let del_file_2 = std::env::temp_dir().join(format!("helm-agy-del-2-{tag}"));
+    let warn_2 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let warn_2_sink = warn_2.clone();
+    let h2 = Harness::new(&[
+        ("HOME", home.to_str().unwrap()),
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_DELETE_SKIP_ACTIVE", "1"),
+        ("MOCK_ACP_LOAD_FILE", load_file_2.to_str().unwrap()),
+        ("MOCK_ACP_DELETE_FILE", del_file_2.to_str().unwrap()),
+    ]);
+    let out = h2.manager.commit_job("agy-recover-load".into()).unwrap()
+        .generate_antigravity(
+            &h2.launch,
+            &std::env::temp_dir(),
+            "commit-tools",
+            None,
+            None,
+            Some(Arc::new(move |msg| warn_2_sink.lock().unwrap().push(msg))),
+        )
+        .await
+        .unwrap();
+    assert!(out.contains("<commit_message>"));
+    h2.manager.wait_commit_cleanups().await;
+    assert_eq!(std::fs::read_to_string(&load_file_2).unwrap().trim(), sid);
+    assert!(std::fs::read_to_string(&del_file_2).unwrap().lines().count() >= 3);
+    assert!(!h2.manager.is_commit_session(sid));
+    assert!(warn_2.lock().unwrap().is_empty(), "unexpected warning: {:?}", warn_2.lock().unwrap());
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_file(&skip_once_file);
+    let _ = std::fs::remove_file(&load_file_1);
+    let _ = std::fs::remove_file(&del_file_1);
+    let _ = std::fs::remove_file(&load_file_2);
+    let _ = std::fs::remove_file(&del_file_2);
 }

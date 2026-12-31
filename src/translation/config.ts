@@ -16,8 +16,8 @@ export const languages = [
 ] as const;
 
 export const services = {
-  get bing() { return msg("Bing 翻译"); },
   get google() { return msg("Google 翻译"); },
+  get bing() { return msg("Bing 翻译"); },
   get apple() { return msg("Apple 本机翻译"); },
   get custom() { return msg("自定义模型来源"); },
 };
@@ -27,6 +27,7 @@ type Language = typeof languages[number]["value"];
 
 export interface TranslationSettings {
   enabled: boolean;
+  planEnabled: boolean;
   provider: TranslationService;
   targetLanguage: Language;
   profileId?: string;
@@ -49,14 +50,26 @@ export interface TranslationCapabilities {
 }
 
 export const defaultTranslation: TranslationSettings = {
-  enabled: false, provider: "apple", targetLanguage: "auto",
+  enabled: false, planEnabled: true, provider: "google", targetLanguage: "auto",
 };
 
 export function readTranslation(value?: Partial<TranslationSettings>): TranslationSettings {
   if (typeof value?.provider !== "string" || !Object.hasOwn(services, value.provider)) return defaultTranslation;
+  const hasExplicitPlan = typeof value.planEnabled === "boolean";
+  const enabled = value.enabled === true;
+  const planEnabled = hasExplicitPlan ? value.planEnabled === true : true;
+  // Migrate untouched legacy defaults ({ enabled: false, provider: "apple" }) to Google
+  // while preserving any provider choice from users who configured thinking translation.
+  const untouchedLegacyApple =
+    !hasExplicitPlan &&
+    !enabled &&
+    value.provider === "apple" &&
+    !value.approvedDestination &&
+    !value.profileId;
   return {
-    enabled: value.enabled === true,
-    provider: value.provider,
+    enabled,
+    planEnabled,
+    provider: untouchedLegacyApple ? "google" : value.provider,
     targetLanguage: languages.find(l => l.value === value.targetLanguage)?.value ?? "auto",
     profileId: typeof value.profileId === "string" ? value.profileId : undefined,
     model: typeof value.model === "string" ? value.model : undefined,
@@ -76,13 +89,23 @@ export function destination(settings: TranslationSettings, profile?: ProviderPro
   return JSON.stringify([profile.id, profile.host]);
 }
 
-export function translationTarget(settings: TranslationSettings, profile?: ProviderProfile): TranslationTarget | null {
-  if (!settings.enabled) return null;
-  const recipient = destination(settings, profile);
-  if (!recipient || (recipient !== "apple" && settings.approvedDestination !== recipient)) return null;
+function buildTarget(settings: TranslationSettings, profile?: ProviderProfile): TranslationTarget {
   return {
     provider: settings.provider,
     targetLanguage: settings.targetLanguage === "auto" ? uiLanguage() : settings.targetLanguage,
     ...(settings.provider === "custom" && { profileId: profile?.id, profileHost: profile?.host, model: settings.model }),
   };
+}
+
+export function translationTarget(settings: TranslationSettings, profile?: ProviderProfile): TranslationTarget | null {
+  if (!settings.enabled) return null;
+  const recipient = destination(settings, profile);
+  if (!recipient || (recipient !== "apple" && settings.approvedDestination !== recipient)) return null;
+  return buildTarget(settings, profile);
+}
+
+export function planTranslationTarget(settings: TranslationSettings, profile?: ProviderProfile): TranslationTarget | null {
+  if (!settings.planEnabled) return null;
+  if (!destination(settings, profile)) return null;
+  return buildTarget(settings, profile);
 }

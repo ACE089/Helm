@@ -45,5 +45,13 @@ describe("Git stash in the browser preview", () => {
     const others = initial.repos.filter(r => r.relPath !== rel);
     expect((await snapshot()).repos.filter(r => r.relPath !== rel)).toEqual(others);
     expect(await bridge.gitStashList("/path/to/another-workspace", rel)).toEqual([]);
+    // Drop the kept stash by verified (index, oid) and reject mismatched oid.
+    const [kept] = await bridge.gitStashList(cwd, rel);
+    expect((await bridge.gitStash(cwd, rel, { kind: "drop", index: kept.index, oid: "wrong-oid" })).ok).toBe(false);
+    expect((await bridge.gitStash(cwd, rel, { kind: "drop", index: kept.index, oid: kept.oid })).ok).toBe(true);
+    expect(await bridge.gitStashList(cwd, rel)).toEqual([]);
+    expect((await current()).stashCount).toBe(0);
+    expect((await current()).staged).toEqual(restored.staged);
+    expect((await current()).unstaged).toEqual(restored.unstaged);
   });
 });
