@@ -438,6 +438,127 @@ export function attachmentDisplayLabel(item: AttachmentItem): string {
   return item.name;
 }
 
+const IMAGE_ANCHOR_RE = /^\[(?:图片|Image|画像|이미지) ([1-9]\d*)(?:: ([^\r\n]+))?\]$/;
+const IMAGE_MENTION_LABEL_RE = /^(?:图片|Image|画像|이미지)\s+([1-9]\d*)$/;
+const INLINE_IMAGE_REF_RE = /\[(?:图片|Image|画像|이미지) ([1-9]\d*)\]/g;
+
+export interface ParsedImageAnchor {
+  index: number;
+  path?: string;
+}
+
+/** Parse a synthetic image anchor block such as `[图片 1]` or `[图片 2: assets/a.png]`. */
+export function parseImageAnchor(text: string): ParsedImageAnchor | null {
+  const match = text.trim().match(IMAGE_ANCHOR_RE);
+  if (!match) return null;
+  const index = Number(match[1]);
+  if (!Number.isSafeInteger(index) || index < 1) return null;
+  const path = match[2]?.trim();
+  return path ? { index, path } : { index };
+}
+
+/** Extract a 1-based ordinal from a localized image mention label such as `图片 2` or `Image 2`. */
+export function parseImageMentionLabelIndex(label: string): number | null {
+  const match = label.trim().match(IMAGE_MENTION_LABEL_RE);
+  if (!match) return null;
+  const index = Number(match[1]);
+  return Number.isSafeInteger(index) && index >= 1 ? index : null;
+}
+
+/**
+ * Return whether `blocks[index]` is a synthetic image anchor text block generated for
+ * `blocks[index + 1]`. Requires an exact 1-based ordinal match and either multiple images
+ * in the message or an explicit path annotation so a user's literal `[图片 1]` on a single
+ * pathless image is never stripped.
+ */
+export function isImageAnchorBlockAt<T>(
+  blocks: readonly T[],
+  index: number,
+  getText: (block: T) => string | null,
+  isImage: (block: T) => boolean,
+): boolean {
+  if (index < 0 || index + 1 >= blocks.length) return false;
+  if (!isImage(blocks[index + 1])) return false;
+  const text = getText(blocks[index]);
+  if (text === null) return false;
+  const anchor = parseImageAnchor(text);
+  if (!anchor) return false;
+
+  let totalImages = 0;
+  let nextImageOrdinal = 0;
+  for (let i = 0; i < blocks.length; i += 1) {
+    if (!isImage(blocks[i])) continue;
+    totalImages += 1;
+    if (i === index + 1) {
+      nextImageOrdinal = totalImages;
+    }
+  }
+  return anchor.index === nextImageOrdinal && (totalImages >= 2 || Boolean(anchor.path));
+}
+
+export function reindexAttachments(attachments: readonly AttachmentItem[]): AttachmentItem[] {
+  const counts: Record<AttachmentKind, number> = {
+    image: 0,
+    video: 0,
+    code: 0,
+    doc: 0,
+    file: 0,
+  };
+  let changed = false;
+  const next = attachments.map((item) => {
+    const nextIndex = counts[item.kind] + 1;
+    counts[item.kind] = nextIndex;
+    if (item.index === nextIndex) return item;
+    changed = true;
+    return { ...item, index: nextIndex };
+  });
+  return changed ? next : (attachments as AttachmentItem[]);
+}
+
+export function syncMentionLabels(
+  segments: readonly DraftSegment[],
+  attachments: readonly AttachmentItem[],
+): DraftSegment[] {
+  if (segments.length === 0) return segments as DraftSegment[];
+  const byId = new Map<string, AttachmentItem>();
+  for (const att of attachments) {
+    byId.set(att.id, att);
+  }
+  let changed = false;
+  const next = segments.map((seg) => {
+    if (seg.type !== "mention") return seg;
+    const matched = byId.get(seg.attachmentId);
+    if (!matched) return seg;
+    const nextLabel = attachmentDisplayLabel(matched);
+    const nextPath = matched.path;
+    if (seg.label === nextLabel && seg.kind === matched.kind && seg.path === nextPath) {
+      return seg;
+    }
+    changed = true;
+    return {
+      type: "mention" as const,
+      attachmentId: matched.id,
+      label: nextLabel,
+      ...(nextPath ? { path: nextPath } : {}),
+      kind: matched.kind,
+    };
+  });
+  return changed ? next : (segments as DraftSegment[]);
+}
+
+export function removeAttachmentWithReindex(
+  attachments: readonly AttachmentItem[],
+  segments: readonly DraftSegment[],
+  attachmentId: string,
+): { attachments: AttachmentItem[]; segments: DraftSegment[] } {
+  const nextAttachments = reindexAttachments(
+    attachments.filter((item) => item.id !== attachmentId),
+  );
+  const withoutRemoved = removeMentionSegments([...segments], attachmentId);
+  const nextSegments = syncMentionLabels(withoutRemoved, nextAttachments);
+  return { attachments: nextAttachments, segments: nextSegments };
+}
+
 export interface TextTriggerMatch {
   kind: "at" | "slash";
   query: string;
@@ -669,11 +790,95 @@ export function textToSegments(text: string): DraftSegment[] {
   return text ? [{ type: "text", text }] : [];
 }
 
+export interface HistoryMediaRef {
+  id: string;
+  kind: AttachmentKind;
+  index?: number;
+  label?: string;
+  path?: string;
+}
+
+function expandImageRefTokensInText(
+  text: string,
+  imageRefs: readonly HistoryMediaRef[],
+): DraftSegment[] {
+  if (!text || imageRefs.length === 0) return textToSegments(text);
+  const lines = text.split("\n");
+  const out: DraftSegment[] = [];
+  let activeFence: string | null = null;
+  let matchedAny = false;
+
+  const pushText = (chunk: string) => {
+    if (!chunk) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += chunk;
+    } else {
+      out.push({ type: "text", text: chunk });
+    }
+  };
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    if (lineIdx > 0) pushText("\n");
+    const line = lines[lineIdx];
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!activeFence) {
+        activeFence = marker[0];
+      } else if (
+        marker[0] === activeFence &&
+        line.trim().replace(new RegExp(`^\\${activeFence}+`), "") === ""
+      ) {
+        activeFence = null;
+      }
+      pushText(line);
+      continue;
+    }
+    if (activeFence) {
+      pushText(line);
+      continue;
+    }
+
+    INLINE_IMAGE_REF_RE.lastIndex = 0;
+    let lastPos = 0;
+    let match: RegExpExecArray | null;
+    while ((match = INLINE_IMAGE_REF_RE.exec(line)) !== null) {
+      const ordinal = Number(match[1]);
+      if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > imageRefs.length) {
+        continue;
+      }
+      const ref = imageRefs[ordinal - 1];
+      if (match.index > lastPos) {
+        pushText(line.slice(lastPos, match.index));
+      }
+      matchedAny = true;
+      out.push({
+        type: "mention",
+        attachmentId: ref.id,
+        label: ref.label || msg("图片 {index}", { index: ordinal }),
+        ...(ref.path ? { path: ref.path } : {}),
+        kind: "image",
+      });
+      lastPos = match.index + match[0].length;
+    }
+    if (lastPos < line.length) {
+      pushText(line.slice(lastPos));
+    }
+  }
+
+  return matchedAny ? out : textToSegments(text);
+}
+
 /**
- * Parse top-level Markdown blockquote blocks (`> ...`) back into `quote` + `text`
- * segments for rendering reloaded history messages and optimistic prompts.
+ * Parse top-level Markdown blockquote blocks (`> ...`), inline code references,
+ * and (when `media` is supplied) inline image references (`[图片 N]` / `[Image N]`)
+ * back into structured segments for rendering reloaded history messages and recalls.
  */
-export function parseMarkdownQuotesToSegments(text: string): DraftSegment[] {
+export function parseMarkdownQuotesToSegments(
+  text: string,
+  media?: readonly HistoryMediaRef[],
+): DraftSegment[] {
   if (!text) return [];
   const normalized = text.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
@@ -744,7 +949,9 @@ export function parseMarkdownQuotesToSegments(text: string): DraftSegment[] {
   flushQuote();
   flushText(false);
 
-  const expandCodeRefs = (input: DraftSegment[]): DraftSegment[] => {
+  const imageRefs = media ? media.filter((item) => item.kind === "image") : [];
+
+  const expandInlineRefs = (input: DraftSegment[]): DraftSegment[] => {
     let refCounter = 0;
     const expanded: DraftSegment[] = [];
     for (const seg of input) {
@@ -752,19 +959,29 @@ export function parseMarkdownQuotesToSegments(text: string): DraftSegment[] {
         expanded.push(seg);
         continue;
       }
-      const parsed = parseTextWithCodeRefsToSegments(seg.text, () => {
+      const codeRefSegments = parseTextWithCodeRefsToSegments(seg.text, () => {
         refCounter += 1;
         return `parsed-coderef-${refCounter}`;
       });
-      expanded.push(...parsed);
+      if (imageRefs.length === 0) {
+        expanded.push(...codeRefSegments);
+        continue;
+      }
+      for (const sub of codeRefSegments) {
+        if (sub.type !== "text") {
+          expanded.push(sub);
+          continue;
+        }
+        expanded.push(...expandImageRefTokensInText(sub.text, imageRefs));
+      }
     }
     return expanded;
   };
 
   if (quoteCount === 0) {
-    return expandCodeRefs(textToSegments(text));
+    return expandInlineRefs(textToSegments(text));
   }
-  return expandCodeRefs(out);
+  return expandInlineRefs(out);
 }
 
 export function segmentsToPlainText(segments: DraftSegment[]): string {
@@ -1161,6 +1378,7 @@ function formatMentionForPrompt(
   segment: Extract<DraftSegment, { type: "mention" }>,
   attachment: AttachmentItem | undefined,
   cwd: string,
+  payloadImageIndex?: number,
 ): string {
   const path = attachment?.path ?? segment.path;
   if (path) {
@@ -1168,7 +1386,12 @@ function formatMentionForPrompt(
   }
   const kind = attachment?.kind ?? segment.kind;
   if (kind === "image") {
-    const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
+    const label =
+      payloadImageIndex !== undefined
+        ? msg("图片 {index}", { index: payloadImageIndex })
+        : attachment
+          ? attachmentDisplayLabel(attachment)
+          : segment.label;
     return `[${label}]`;
   }
   const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
@@ -1195,9 +1418,23 @@ export function serializeDraftForSend(
   attachments: AttachmentItem[],
   cwd: string,
 ): { text: string; images: ImagePayload[]; displayText: string } {
+  const normalizedAttachments = reindexAttachments(attachments);
   const byId = new Map<string, AttachmentItem>();
-  for (const attachment of attachments) {
+  const payloadImages: { attachment: AttachmentItem; index: number }[] = [];
+  const payloadImageIndexById = new Map<string, number>();
+
+  for (const attachment of normalizedAttachments) {
     byId.set(attachment.id, attachment);
+    if (
+      attachment.kind === "image" &&
+      attachment.mediaType &&
+      attachment.data &&
+      !payloadImageIndexById.has(attachment.id)
+    ) {
+      const imageIndex = payloadImages.length + 1;
+      payloadImageIndexById.set(attachment.id, imageIndex);
+      payloadImages.push({ attachment, index: imageIndex });
+    }
   }
 
   const mentionedIds = new Set<string>();
@@ -1206,7 +1443,12 @@ export function serializeDraftForSend(
     (segment) => {
       mentionedIds.add(segment.attachmentId);
       const attachment = byId.get(segment.attachmentId);
-      return formatMentionForPrompt(segment, attachment, cwd);
+      return formatMentionForPrompt(
+        segment,
+        attachment,
+        cwd,
+        payloadImageIndexById.get(segment.attachmentId),
+      );
     },
     (segment) => formatCodeRefForPrompt(segment, cwd),
   ).trim();
@@ -1215,25 +1457,41 @@ export function serializeDraftForSend(
     segments,
     (segment) => {
       const attachment = byId.get(segment.attachmentId);
-      const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
+      const imageIndex = payloadImageIndexById.get(segment.attachmentId);
+      const label =
+        imageIndex !== undefined
+          ? msg("图片 {index}", { index: imageIndex })
+          : attachment
+            ? attachmentDisplayLabel(attachment)
+            : segment.label;
       return `@${label}`;
     },
     (segment) => formatCodeRefText(segment.path, segment.startLine, segment.endLine),
   ).trim();
 
   const unreferencedNonImages: string[] = [];
-  const images: ImagePayload[] = [];
-  const seenImages = new Set<string>();
+  const attachMultiLabels = payloadImages.length >= 2;
+  const images: ImagePayload[] = payloadImages.map(({ attachment, index }) => {
+    const relPath = attachment.path ? formatRelativeOrFullPath(attachment.path, cwd) : undefined;
+    const baseLabel = msg("图片 {index}", { index });
+    const label = relPath
+      ? `[${baseLabel}: ${relPath}]`
+      : attachMultiLabels
+        ? `[${baseLabel}]`
+        : undefined;
+    return {
+      mediaType: attachment.mediaType!,
+      data: attachment.data!,
+      ...(label ? { label } : {}),
+    };
+  });
 
-  for (const attachment of attachments) {
+  for (const attachment of normalizedAttachments) {
     if (attachment.kind === "image") {
-      if (attachment.mediaType && attachment.data) {
-        if (!seenImages.has(attachment.id)) {
-          seenImages.add(attachment.id);
-          images.push({ mediaType: attachment.mediaType, data: attachment.data });
+      if (!attachment.mediaType || !attachment.data) {
+        if (!mentionedIds.has(attachment.id) && attachment.path) {
+          unreferencedNonImages.push(formatUnreferencedAttachment(attachment, cwd));
         }
-      } else if (!mentionedIds.has(attachment.id) && attachment.path) {
-        unreferencedNonImages.push(formatUnreferencedAttachment(attachment, cwd));
       }
       continue;
     }
@@ -1264,9 +1522,21 @@ export function prepareDraftForQueue(
   images: UserImage[];
   hasContent: boolean;
 } {
+  const normalizedInput = reindexAttachments(attachments);
   const byId = new Map<string, AttachmentItem>();
-  for (const attachment of attachments) {
+  const payloadImageIndexById = new Map<string, number>();
+  let payloadImageCount = 0;
+  for (const attachment of normalizedInput) {
     byId.set(attachment.id, attachment);
+    if (
+      attachment.kind === "image" &&
+      attachment.mediaType &&
+      attachment.data &&
+      !payloadImageIndexById.has(attachment.id)
+    ) {
+      payloadImageCount += 1;
+      payloadImageIndexById.set(attachment.id, payloadImageCount);
+    }
   }
 
   const mentionedIds = new Set<string>();
@@ -1275,14 +1545,19 @@ export function prepareDraftForQueue(
     (segment) => {
       mentionedIds.add(segment.attachmentId);
       const attachment = byId.get(segment.attachmentId);
-      return formatMentionForPrompt(segment, attachment, cwd);
+      return formatMentionForPrompt(
+        segment,
+        attachment,
+        cwd,
+        payloadImageIndexById.get(segment.attachmentId),
+      );
     },
     (segment) => formatCodeRefForPrompt(segment, cwd),
   ).trim();
 
   const kept: AttachmentItem[] = [];
   const seen = new Set<string>();
-  for (const attachment of attachments) {
+  for (const attachment of normalizedInput) {
     if (seen.has(attachment.id)) continue;
     if (attachment.kind === "image") {
       if ((attachment.mediaType && attachment.data) || (!mentionedIds.has(attachment.id) && attachment.path)) {

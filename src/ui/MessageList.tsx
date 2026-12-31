@@ -1948,6 +1948,7 @@ const UserItemView = memo(function UserItemView({
     if (!canRecall) setConfirming(false);
   }, [canRecall]);
   const [previewMediaIndex, setPreviewMediaIndex] = useState<number | null>(null);
+  const [hoveredMediaId, setHoveredMediaId] = useState<string | null>(null);
   const isThisRecalling = recallingItemId === item.id;
   const isAnyRecalling = recallingItemId !== null;
   const imageIds = new Set(item.images.map((img) => img.id));
@@ -1960,16 +1961,23 @@ const UserItemView = memo(function UserItemView({
       att.kind !== "video" &&
       !(att.kind === "image" && (imageIds.has(att.id) || (att.mediaType && att.data))),
   );
-  const mediaItems = useMemo<MediaPreviewItem[]>(
-    () => [
-      ...item.images.map((img, idx) => ({
-        id: img.id,
-        kind: "image" as const,
-        label: msg("图片 {index}", { index: idx + 1 }),
-        index: idx + 1,
-        mediaType: img.mediaType,
-        data: img.data,
-      })),
+  const mediaItems = useMemo<MediaPreviewItem[]>(() => {
+    const attachmentById = new Map((item.attachments ?? []).map((att) => [att.id, att]));
+    return [
+      ...item.images.map((img, idx) => {
+        const att = attachmentById.get(img.id);
+        return {
+          id: img.id,
+          kind: "image" as const,
+          label: msg("图片 {index}", { index: idx + 1 }),
+          index: idx + 1,
+          mediaType: img.mediaType,
+          data: img.data,
+          ...(att?.name ? { name: att.name } : {}),
+          ...(att?.path ? { path: att.path } : {}),
+          ...(att?.size !== undefined ? { size: att.size } : {}),
+        };
+      }),
       ...videoAttachments.map((att) => ({
         id: att.id,
         kind: "video" as const,
@@ -1981,9 +1989,8 @@ const UserItemView = memo(function UserItemView({
         mediaType: att.mediaType,
         previewUrl: att.previewUrl,
       })),
-    ],
-    [item.images, videoAttachments],
-  );
+    ];
+  }, [item.images, item.attachments, videoAttachments]);
   const hasSegments = Boolean(item.segments && item.segments.length > 0);
   const copyText = item.text || (item.segments ? segmentsToPlainText(item.segments) : "");
   const timeLabel = formatClockTime(item.timestamp);
@@ -2000,10 +2007,17 @@ const UserItemView = memo(function UserItemView({
         media={mediaItems}
         files={pillAttachments}
         onPreview={setPreviewMediaIndex}
+        highlightedMediaId={hoveredMediaId}
       />
       {(hasSegments || item.text) && (
         <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
-          <UserBubbleContent segments={item.segments} text={item.text} />
+          <UserBubbleContent
+            segments={item.segments}
+            text={item.text}
+            media={mediaItems}
+            onPreviewMedia={setPreviewMediaIndex}
+            onHoverMedia={setHoveredMediaId}
+          />
         </div>
       )}
 

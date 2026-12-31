@@ -287,7 +287,7 @@ async fn image_blocks_reach_the_cli_as_a_user_turn() {
     let harness = Harness::new("image");
     harness.start("tab-img", UiMode::Bypass).await;
     harness.wait_for("init", is_init).await;
-    let image = ImageInput { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+    let image = ImageInput { media_type: "image/png".into(), data: "iVBORw0KGgo=".into(), label: None };
     harness.manager.send_user("tab-img", "describe", &[image]).await.unwrap();
 
     harness.wait_for("result", is_result).await;

@@ -3402,8 +3402,13 @@ export function createMockBridge(scenario: string): Bridge {
       if (acpRuns.get(tabId) !== state) throw { code: "not_running", message: "session is not running" };
       if (state.active) throw { code: "busy", message: "上一轮还在进行" };
       state.active = true;
-      acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+      if (text) {
+        acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+      }
       for (const image of images) {
+        if (image.label?.trim()) {
+          acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text: image.label.trim() } });
+        }
         acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: image.mediaType, data: image.data } });
       }
       const generation = ++state.generation;

@@ -1,5 +1,6 @@
 import {
   attachmentsToUserImages,
+  reindexAttachments,
   segmentsStructurallyEqual,
   type AttachmentItem,
   type DraftSegment,
@@ -494,7 +495,12 @@ function attachmentsEqualByIdentity(
 ): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i].id !== b[i].id || a[i].path !== b[i].path || a[i].name !== b[i].name) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].index !== b[i].index ||
+      a[i].path !== b[i].path ||
+      a[i].name !== b[i].name
+    ) {
       return false;
     }
   }
@@ -618,17 +624,18 @@ export function mergeHydratedAttachments(
     rememberHydratedAttachments(list);
   }
 
-  const attachments = restored.map((att, idx) => {
-    const hydrated = hydratedAttachmentCache.get(att.id);
-    return {
-      ...att,
-      ...(hydrated?.size !== undefined ? { size: hydrated.size } : {}),
-      ...(hydrated?.mediaType ? { mediaType: hydrated.mediaType } : {}),
-      ...(hydrated?.data ? { data: hydrated.data } : {}),
-      ...(hydrated?.previewUrl ? { previewUrl: hydrated.previewUrl } : {}),
-      index: idx + 1,
-    };
-  });
+  const attachments = reindexAttachments(
+    restored.map((att) => {
+      const hydrated = hydratedAttachmentCache.get(att.id);
+      return {
+        ...att,
+        ...(hydrated?.size !== undefined ? { size: hydrated.size } : {}),
+        ...(hydrated?.mediaType ? { mediaType: hydrated.mediaType } : {}),
+        ...(hydrated?.data ? { data: hydrated.data } : {}),
+        ...(hydrated?.previewUrl ? { previewUrl: hydrated.previewUrl } : {}),
+      };
+    }),
+  );
   return {
     attachments,
     images: attachmentsToUserImages(attachments),

@@ -873,6 +873,8 @@ pub async fn start_session(
 pub struct ImagePayload {
     pub media_type: String,
     pub data: String,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[tauri::command]
@@ -903,6 +905,7 @@ pub async fn send_user_message(
         .map(|image| ImageInput {
             media_type: image.media_type,
             data: image.data,
+            label: image.label,
         })
         .collect();
     state.sessions.send_user_with_router(&tab_id, &text, &images, router_mode).await.map_err(CommandError::from)
@@ -1167,13 +1170,13 @@ pub async fn acp_prompt(app: AppHandle, state: State<'_, AppState>, tab_id: Stri
             ));
         }
     }
-    let images: Vec<_> = images.into_iter().map(|image| ImageInput { media_type: image.media_type, data: image.data }).collect();
+    let images: Vec<_> = images.into_iter().map(|image| ImageInput { media_type: image.media_type, data: image.data, label: image.label }).collect();
     state.acp.prompt_with_router(&tab_id, &text, &images, router_mode).await.map_err(CommandError::from)
 }
 
 #[tauri::command]
 pub async fn acp_steer(state: State<'_, AppState>, tab_id: String, text: String, images: Vec<ImagePayload>) -> Result<(), CommandError> {
-    let images: Vec<_> = images.into_iter().map(|image| ImageInput { media_type: image.media_type, data: image.data }).collect();
+    let images: Vec<_> = images.into_iter().map(|image| ImageInput { media_type: image.media_type, data: image.data, label: image.label }).collect();
     state.acp.steer(&tab_id, &text, &images).await.map_err(CommandError::from)
 }
 

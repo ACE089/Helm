@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type RefObject } from "react";
 import { bridge } from "../bridge";
-import { attachmentDisplayLabel, normalizeAttachments, type AttachmentItem } from "../chat/composer-model";
+import { attachmentDisplayLabel, normalizeAttachments, reindexAttachments, type AttachmentItem } from "../chat/composer-model";
 import { hasCapability, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { readAttachments } from "../schedule-images";
@@ -152,7 +152,7 @@ export function useScheduleAttachments(
                 className="size-12 rounded-lg object-cover ring-1 ring-line" />
               <button type="button" aria-label={msg("移除附件")}
                 className="absolute -right-1.5 -top-1.5 flex size-[18px] items-center justify-center rounded-full bg-surface text-muted shadow-sm ring-1 ring-line transition-colors hover:text-ink"
-                onClick={() => { setItems(prev => prev.filter(a => a.id !== item.id)); setError(""); }}>
+                onClick={() => { setItems(prev => reindexAttachments(prev.filter(a => a.id !== item.id))); setError(""); }}>
                 <IconX size={11} />
               </button>
             </div>
@@ -163,7 +163,7 @@ export function useScheduleAttachments(
               <span className="min-w-0 truncate">{item.name}</span>
               <button type="button" aria-label={msg("移除附件")}
                 className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface hover:text-ink"
-                onClick={() => { setItems(prev => prev.filter(a => a.id !== item.id)); setError(""); }}>
+                onClick={() => { setItems(prev => reindexAttachments(prev.filter(a => a.id !== item.id))); setError(""); }}>
                 <IconX size={12} />
               </button>
             </div>

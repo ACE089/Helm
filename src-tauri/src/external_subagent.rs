@@ -855,6 +855,7 @@ mod tests {
         bridge.remember_images(&[ImageInput {
             media_type: "image/png".into(),
             data: BASE64_STANDARD.encode(&bytes),
+            label: None,
         }]);
         let id = bridge.state.images.lock().unwrap().list()[0]["imageIds"][0].clone();
         for run in ["interrupt", "close"] {

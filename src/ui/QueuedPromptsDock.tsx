@@ -5,6 +5,7 @@ import {
   formatQueuedAttachmentSummary,
   imagesToAttachments,
   normalizeAttachments,
+  reindexAttachments,
   type AttachmentItem,
   type AttachmentKind,
 } from "../chat/composer-model";
@@ -495,7 +496,7 @@ export function QueuedPromptsDock({
                                     onClick={() =>
                                       setEditing((prev) =>
                                         prev
-                                          ? { ...prev, attachments: prev.attachments.filter((item) => item.id !== att.id) }
+                                          ? { ...prev, attachments: reindexAttachments(prev.attachments.filter((item) => item.id !== att.id)) }
                                           : prev,
                                       )
                                     }
@@ -536,7 +537,7 @@ export function QueuedPromptsDock({
                                     onClick={() =>
                                       setEditing((prev) =>
                                         prev
-                                          ? { ...prev, attachments: prev.attachments.filter((item) => item.id !== att.id) }
+                                          ? { ...prev, attachments: reindexAttachments(prev.attachments.filter((item) => item.id !== att.id)) }
                                           : prev,
                                       )
                                     }
@@ -570,7 +571,7 @@ export function QueuedPromptsDock({
                                   onClick={() =>
                                     setEditing((prev) =>
                                       prev
-                                        ? { ...prev, attachments: prev.attachments.filter((item) => item.id !== att.id) }
+                                        ? { ...prev, attachments: reindexAttachments(prev.attachments.filter((item) => item.id !== att.id)) }
                                         : prev,
                                     )
                                   }

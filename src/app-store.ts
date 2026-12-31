@@ -62,7 +62,8 @@ import {
   normalizeQuotedText,
   parseMarkdownQuotesToSegments,
   prepareDraftForQueue,
-  removeMentionSegments,
+  reindexAttachments,
+  removeAttachmentWithReindex,
   removeQueuedPromptAt,
   resolveComposerPermissionMode,
   resolveQueuedItemAttachments,
@@ -72,6 +73,7 @@ import {
   serializeDraftForSend,
   serializeQueuedPrompt,
   stripBtwPrefixFromSegments,
+  syncMentionLabels,
   takeQueuedPromptAt,
   textToSegments,
   type AttachmentItem,
@@ -6271,10 +6273,11 @@ export const useApp = create<AppState>((set, get) => {
             tab.composerHistory?.savedDraft.attachments ?? [],
             tab.composerHistory?.recalledDraft?.attachments ?? [],
           ]);
+          const syncedSegments = syncMentionLabels(segments, merged.attachments);
           return {
             ...tab,
-            segments,
-            draft: segmentsToPlainText(segments),
+            segments: syncedSegments,
+            draft: segmentsToPlainText(syncedSegments),
             attachments: merged.attachments,
             images: merged.images,
             composerHistory: null,
@@ -6508,8 +6511,11 @@ export const useApp = create<AppState>((set, get) => {
     removeAttachment: (attachmentId) => {
       set((state) =>
         withActiveOrWelcomeTab(state, (tab) => {
-          const attachments = tab.attachments.filter((item) => item.id !== attachmentId);
-          const segments = removeMentionSegments(tab.segments, attachmentId);
+          const { attachments, segments } = removeAttachmentWithReindex(
+            tab.attachments,
+            tab.segments,
+            attachmentId,
+          );
           return {
             ...tab,
             attachments,
@@ -6802,7 +6808,7 @@ export const useApp = create<AppState>((set, get) => {
           chat: { ...t.chat, seq, items: [...t.chat.items, message] },
         })));
         try {
-          await bridge.acpSteer(targetId, serialized.text, imgs);
+          await bridge.acpSteer(targetId, serialized.text, serialized.images);
         } catch (error) {
           set((state) => withTab(state, targetId, (t) => ({
             ...t,
@@ -6835,7 +6841,7 @@ export const useApp = create<AppState>((set, get) => {
         })),
       );
       try {
-        await bridge.sendUserMessage(targetId, serialized.text, imgs);
+        await bridge.sendUserMessage(targetId, serialized.text, serialized.images);
         get().showToast(msg("已发送至 Claude，将在当前步骤完成后生效"), "info");
       } catch (error) {
         flushEvents();
@@ -7068,10 +7074,11 @@ export const useApp = create<AppState>((set, get) => {
           get().showToast(msg("当前运行环境不支持侧边会话"), "warn");
           return;
         }
-        const btwAttachments = tab.attachments;
+        const btwAttachments = reindexAttachments(tab.attachments);
+        const syncedBtwSegments = syncMentionLabels(btwSegments, btwAttachments);
         const btwLocalImages = attachmentsToUserImages(btwAttachments);
         const btwFallbackImages = btwLocalImages.length > 0 ? btwLocalImages : tab.images;
-        const btwSerialized = serializeDraftForSend(btwSegments, btwAttachments, tab.cwd);
+        const btwSerialized = serializeDraftForSend(syncedBtwSegments, btwAttachments, tab.cwd);
         const btwImages: ImagePayload[] =
           btwSerialized.images.length > 0
             ? btwSerialized.images
@@ -7086,7 +7093,7 @@ export const useApp = create<AppState>((set, get) => {
           Boolean(btwSerialized.text) ||
           btwImages.length > 0 ||
           btwAttachments.length > 0 ||
-          hasDraftSegmentsContent(btwSegments);
+          hasDraftSegmentsContent(syncedBtwSegments);
 
         if (!hasBtwPayload) {
           mainComposerUndoRegistry.delete(tabId);
@@ -7191,7 +7198,7 @@ export const useApp = create<AppState>((set, get) => {
           images: btwImages,
           localImages: btwFallbackImages,
           attachments: btwAttachments,
-          segments: btwSegments,
+          segments: syncedBtwSegments,
           ...(prevMainComposer ? { restoreMainComposer: prevMainComposer } : {}),
         });
         return;
@@ -7205,9 +7212,11 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
 
+      const normalizedTabAttachments = reindexAttachments(tab.attachments);
+      const normalizedTabSegments = syncMentionLabels(tab.segments, normalizedTabAttachments);
       const { text, images: payloadImages, displayText } = serializeDraftForSend(
-        tab.segments,
-        tab.attachments,
+        normalizedTabSegments,
+        normalizedTabAttachments,
         tab.cwd,
       );
       if (!text && payloadImages.length === 0) return;
@@ -7221,7 +7230,7 @@ export const useApp = create<AppState>((set, get) => {
         tab.chat.status === "starting" ||
         tab.injectedPrompts.length > 0
       ) {
-        const prepared = prepareDraftForQueue(tab.segments, tab.attachments, tab.cwd);
+        const prepared = prepareDraftForQueue(normalizedTabSegments, normalizedTabAttachments, tab.cwd);
         if (prepared.hasContent) {
           mainComposerUndoRegistry.delete(tabId);
           set((current) =>
@@ -7267,9 +7276,9 @@ export const useApp = create<AppState>((set, get) => {
       }
       if (tab.chat.pending.length > 0) return;
 
-      const prevDraft = tab.draft;
-      const prevSegments = tab.segments;
-      const prevAttachments = tab.attachments;
+      const prevDraft = segmentsToPlainText(normalizedTabSegments) || tab.draft;
+      const prevSegments = normalizedTabSegments;
+      const prevAttachments = normalizedTabAttachments;
       const prevImages = tab.images;
       const prevComposerHistory = tab.composerHistory ?? null;
       const localImages = attachmentsToUserImages(prevAttachments);
@@ -8191,7 +8200,9 @@ export const useApp = create<AppState>((set, get) => {
       set((state) =>
         withSideChatThread(state, mainId, threadId, (t) => ({
           ...t,
-          attachments: (t.attachments ?? []).filter((item) => item.id !== attachmentId),
+          attachments: reindexAttachments(
+            (t.attachments ?? []).filter((item) => item.id !== attachmentId),
+          ),
           sideChatHistory: null,
         })),
       );
@@ -8294,7 +8305,7 @@ export const useApp = create<AppState>((set, get) => {
       const resolvedThreadId = targetThread.id;
       const prevQuotes = targetThread.quotes ?? [];
       const useComposerPayload = promptOverride === undefined;
-      const prevAttachments = useComposerPayload ? (targetThread.attachments ?? []) : [];
+      const prevAttachments = useComposerPayload ? reindexAttachments(targetThread.attachments ?? []) : [];
       const prevLocalImages = useComposerPayload ? attachmentsToUserImages(prevAttachments) : [];
       const draftTrimmed = targetThread.draft.trim();
       const outgoingSegments: DraftSegment[] | undefined =
@@ -10839,8 +10850,10 @@ export const useApp = create<AppState>((set, get) => {
 
         dispatchLocal(tabId, { kind: "local_rewind", beforeItemId: itemId, sessionId: nextSessionId });
 
-        const restoredAttachments = item.attachments ?? imagesToAttachments(item.images);
-        const restoredSegments = item.segments ?? parseMarkdownQuotesToSegments(item.text);
+        const restoredAttachments = reindexAttachments(item.attachments ?? imagesToAttachments(item.images));
+        const restoredSegments = item.segments
+          ? syncMentionLabels(item.segments, restoredAttachments)
+          : parseMarkdownQuotesToSegments(item.text, restoredAttachments);
         const restoredDraft = segmentsToPlainText(restoredSegments);
         const restoredImages = attachmentsToUserImages(restoredAttachments);
         const recalledSnapshot: ComposerDraftSnapshot = {

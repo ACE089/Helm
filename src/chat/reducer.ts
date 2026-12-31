@@ -2,6 +2,7 @@ import type { SessionEvent, UiMode } from "../bridge/types";
 import { harnessLabel } from "../harness";
 import { msg } from "../locale";
 import { reduceAcpEvent } from "./acp-reducer";
+import { isImageAnchorBlockAt } from "./composer-model";
 import { requestRetry } from "./retry";
 import { normalizeQuestions } from "./questions";
 import { setDirectToolStatus, observeExternalTool, receiveExternal } from "./external-subagents";
@@ -759,7 +760,16 @@ function extractUserPayload(message: Record<string, unknown>): {
   if (!Array.isArray(body.content)) return { text: "", images: [] };
   const blocks = body.content as Record<string, unknown>[];
   const texts = blocks
-    .filter((b) => b.type === "text")
+    .filter(
+      (b, idx) =>
+        b.type === "text" &&
+        !isImageAnchorBlockAt(
+          blocks,
+          idx,
+          (block) => (block.type === "text" ? String(block.text ?? "") : null),
+          (block) => block.type === "image",
+        ),
+    )
     .map((b) => String(b.text ?? ""))
     .filter((t) => !isInterruptedUserText(t));
   const images = blocks
@@ -905,8 +915,18 @@ function reduceUser(state: ChatState, message: Record<string, unknown>, now?: nu
   );
   let next = afterTools;
 
-  const rawTexts = (body.content as Record<string, unknown>[])
-    .filter((b) => b.type === "text")
+  const contentBlocks = body.content as Record<string, unknown>[];
+  const rawTexts = contentBlocks
+    .filter(
+      (b, idx) =>
+        b.type === "text" &&
+        !isImageAnchorBlockAt(
+          contentBlocks,
+          idx,
+          (block) => (block.type === "text" ? String(block.text ?? "") : null),
+          (block) => block.type === "image",
+        ),
+    )
     .map((b) => String(b.text ?? ""));
   const sawInterruptedText = rawTexts.some((t) => isInterruptedUserText(t));
   const texts = rawTexts.filter((t) => !isInterruptedUserText(t));

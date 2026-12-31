@@ -157,8 +157,12 @@ fn real_user_prompt(record: &Value) -> Option<String> {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .enumerate()
+            .filter(|(idx, block)| {
+                block.get("type").and_then(Value::as_str) == Some("text")
+                    && !crate::protocol::is_image_anchor_block_at(blocks, *idx)
+            })
+            .filter_map(|(_, block)| block.get("text").and_then(Value::as_str))
             .map(str::trim)
             .find(|t| {
                 !t.is_empty()
@@ -535,8 +539,13 @@ fn scan_claude_history(
         let content = &record["message"]["content"];
         let recent = matcher.is_recent();
         let text = if let Some(text) = content.as_str() { text.to_owned() } else {
-            content.as_array().into_iter().flatten().filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str())
+            let blocks = content.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            blocks.iter().enumerate()
+                .filter(|(idx, block)| {
+                    block["type"] == "text"
+                        && (role != "user" || !crate::protocol::is_image_anchor_block_at(blocks, *idx))
+                })
+                .filter_map(|(_, block)| block["text"].as_str())
                 .filter(|text| !is_hidden_prompt_prefix(text.trim()) && (!recent || !is_interrupted_marker(text)))
                 .collect::<Vec<_>>().join("\n")
         };
@@ -1153,8 +1162,9 @@ fn summarize_claude_subagent_file(
             if let Some(content) = record.pointer("/message/content") {
                 let text = match content {
                     Value::String(s) => Some(s.as_str()),
-                    Value::Array(blocks) => blocks.iter().find_map(|b| {
-                        (b.get("type").and_then(Value::as_str) == Some("text"))
+                    Value::Array(blocks) => blocks.iter().enumerate().find_map(|(idx, b)| {
+                        (b.get("type").and_then(Value::as_str) == Some("text")
+                            && !crate::protocol::is_image_anchor_block_at(blocks, idx))
                             .then(|| b.get("text").and_then(Value::as_str))
                             .flatten()
                     }),
@@ -1988,5 +1998,37 @@ mod tests {
         assert!(!loaded.truncated);
         assert_eq!(loaded.lines, [first, last]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_user_prompt_skips_synthetic_image_anchors() {
+        let image_only = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "[图片 1]" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAA" } },
+                    { "type": "text", "text": "[图片 2]" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "BBB" } }
+                ]
+            }
+        });
+        assert_eq!(real_user_prompt(&image_only), None);
+
+        let with_text = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "[图片 1]" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAA" } },
+                    { "type": "text", "text": "看看这两张图" },
+                    { "type": "text", "text": "[图片 2]" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "BBB" } }
+                ]
+            }
+        });
+        assert_eq!(real_user_prompt(&with_text).as_deref(), Some("看看这两张图"));
     }
 }

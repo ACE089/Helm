@@ -145,6 +145,71 @@ pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
 pub struct ImageInput {
     pub media_type: String,
     pub data: String,
+    pub label: Option<String>,
+}
+
+pub fn image_anchor_text(image: &ImageInput) -> Option<&str> {
+    image.label.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub fn parse_image_anchor(text: &str) -> Option<(usize, bool)> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let rest = inner
+        .strip_prefix("图片 ")
+        .or_else(|| inner.strip_prefix("Image "))
+        .or_else(|| inner.strip_prefix("画像 "))
+        .or_else(|| inner.strip_prefix("이미지 "))?;
+    let (digits, has_path) = match rest.split_once(": ") {
+        Some((num, path)) => {
+            if path.is_empty() || path.contains('\n') || path.contains('\r') {
+                return None;
+            }
+            (num, true)
+        }
+        None => (rest, false),
+    };
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let index = digits.parse::<usize>().ok()?;
+    (index >= 1).then_some((index, has_path))
+}
+
+pub fn is_image_anchor_block_at(blocks: &[Value], index: usize) -> bool {
+    let Some(current) = blocks.get(index) else {
+        return false;
+    };
+    let Some(next) = blocks.get(index + 1) else {
+        return false;
+    };
+    let is_image = |block: &Value| {
+        matches!(
+            block.get("type").and_then(Value::as_str),
+            Some("image" | "localImage")
+        )
+    };
+    if current.get("type").and_then(Value::as_str) != Some("text") || !is_image(next) {
+        return false;
+    }
+    let Some(text) = current.get("text").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some((anchor_index, has_path)) = parse_image_anchor(text) else {
+        return false;
+    };
+    let mut total_images = 0usize;
+    let mut next_ordinal = 0usize;
+    for (i, block) in blocks.iter().enumerate() {
+        if !is_image(block) {
+            continue;
+        }
+        total_images += 1;
+        if i == index + 1 {
+            next_ordinal = total_images;
+        }
+    }
+    anchor_index == next_ordinal && (total_images >= 2 || has_path)
 }
 
 pub fn initialize_request() -> Value {
@@ -159,12 +224,15 @@ pub fn user_message(text: &str, images: &[ImageInput]) -> Value {
         if !text.is_empty() {
             blocks.push(json!({ "type": "text", "text": text }));
         }
-        blocks.extend(images.iter().map(|image| {
-            json!({
+        for image in images {
+            if let Some(anchor) = image_anchor_text(image) {
+                blocks.push(json!({ "type": "text", "text": anchor }));
+            }
+            blocks.push(json!({
                 "type": "image",
                 "source": { "type": "base64", "media_type": image.media_type, "data": image.data }
-            })
-        }));
+            }));
+        }
         Value::Array(blocks)
     };
     json!({ "type": "user", "message": { "role": "user", "content": content } })
@@ -617,11 +685,46 @@ mod tests {
 
     #[test]
     fn text_and_image_user_message_puts_text_block_first() {
-        let image = ImageInput { media_type: "image/png".into(), data: "AAAA".into() };
+        let image = ImageInput { media_type: "image/png".into(), data: "AAAA".into(), label: None };
         let msg = user_message("look", &[image]);
         let blocks = msg["message"]["content"].as_array().unwrap();
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn labeled_images_interleave_anchors_and_strip_cleanly() {
+        let images = vec![
+            ImageInput { media_type: "image/png".into(), data: "AAA".into(), label: Some("[图片 1]".into()) },
+            ImageInput { media_type: "image/jpeg".into(), data: "BBB".into(), label: Some("[图片 2: assets/a.jpg]".into()) },
+        ];
+        let msg = user_message("compare [图片 1] and [图片 2]", &images);
+        let blocks = msg["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0], json!({ "type": "text", "text": "compare [图片 1] and [图片 2]" }));
+        assert_eq!(blocks[1], json!({ "type": "text", "text": "[图片 1]" }));
+        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(blocks[3], json!({ "type": "text", "text": "[图片 2: assets/a.jpg]" }));
+        assert_eq!(blocks[4]["type"], "image");
+
+        assert!(!is_image_anchor_block_at(blocks, 0));
+        assert!(is_image_anchor_block_at(blocks, 1));
+        assert!(!is_image_anchor_block_at(blocks, 2));
+        assert!(is_image_anchor_block_at(blocks, 3));
+
+        // Single pathless image whose user text happens to be "[图片 1]" must NOT be treated as an anchor.
+        let single_user_text = vec![
+            json!({ "type": "text", "text": "[图片 1]" }),
+            json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAA" } }),
+        ];
+        assert!(!is_image_anchor_block_at(&single_user_text, 0));
+
+        // Single image WITH path anchor IS treated as an anchor.
+        let single_path_anchor = vec![
+            json!({ "type": "text", "text": "[图片 1: assets/a.png]" }),
+            json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAA" } }),
+        ];
+        assert!(is_image_anchor_block_at(&single_path_anchor, 0));
     }
 
     #[test]

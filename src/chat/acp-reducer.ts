@@ -6,6 +6,7 @@ import { harnessLabel, hasCapability, isPluginId } from "../harness";
 import { msg } from "../locale";
 import { mapAcpToolCall } from "./acp-tool-mapping";
 import { acpOptionCategory } from "./acp-thought";
+import { parseImageAnchor } from "./composer-model";
 import { normalizeQuestions } from "./questions";
 import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
 import {
@@ -507,18 +508,194 @@ function contentUpdate(
   return { items: next, seq, ...(touchedTool ? { touchedTool } : {}) };
 }
 
+type AcpReplayState = NonNullable<AcpChatState["replay"]>;
+
+function appendAnchorTextToItems(
+  items: Item[],
+  seq: number,
+  userId: string,
+  text: string,
+  mutable: boolean,
+): { items: Item[]; seq: number } {
+  const next = mutable ? items : items.slice();
+  if (userId) {
+    for (let i = next.length - 1; i >= 0; i -= 1) {
+      const item = next[i];
+      if (item.kind === "user" && item.id === userId) {
+        if (mutable) item.text += text;
+        else next[i] = { ...item, text: item.text + text };
+        setItemsMeta(next, EMPTY_INDICES, EMPTY_INDICES);
+        return { items: next, seq };
+      }
+    }
+  }
+  const id = `i${++seq}`;
+  next.push({ kind: "user", id, text, images: [] });
+  setItemsMeta(next, EMPTY_INDICES, EMPTY_INDICES);
+  return { items: next, seq };
+}
+
+function flushReplayImageAnchors(
+  replay: AcpReplayState,
+  seq: number,
+  mutable: boolean,
+  options: { tentative?: boolean; pending?: boolean } = { tentative: true, pending: true },
+): { replay: AcpReplayState; seq: number } {
+  const flushTentative = Boolean(options.tentative && replay.tentativeFirstAnchor);
+  const flushPending = Boolean(options.pending && replay.pendingImageAnchor);
+  if (!flushTentative && !flushPending) return { replay, seq };
+
+  let nextItems = replay.items;
+  let nextSeq = seq;
+  if (flushTentative && replay.tentativeFirstAnchor) {
+    const res = appendAnchorTextToItems(
+      nextItems,
+      nextSeq,
+      replay.tentativeFirstAnchor.userId,
+      replay.tentativeFirstAnchor.text,
+      mutable,
+    );
+    nextItems = res.items;
+    nextSeq = res.seq;
+  }
+  if (flushPending && replay.pendingImageAnchor) {
+    const res = appendAnchorTextToItems(
+      nextItems,
+      nextSeq,
+      replay.pendingImageAnchor.userId,
+      replay.pendingImageAnchor.text,
+      mutable,
+    );
+    nextItems = res.items;
+    nextSeq = res.seq;
+  }
+  return {
+    seq: nextSeq,
+    replay: {
+      ...replay,
+      items: nextItems,
+      ...(flushTentative ? { tentativeFirstAnchor: undefined } : {}),
+      ...(flushPending ? { pendingImageAnchor: undefined } : {}),
+    },
+  };
+}
+
 function applyContentWithTool(
   state: ChatState,
   update: Record<string, unknown>,
   now: number,
   mutable = false,
 ): { state: ChatState; touchedTool?: Tool } {
-  const replay = state.acp?.replay;
+  let replay = state.acp?.replay;
+  let seq = state.seq;
+
+  if (replay) {
+    const kind = update.sessionUpdate;
+    if (kind === "user_message_chunk") {
+      const content = object(update.content);
+      const text = content.type === "text" && typeof content.text === "string" ? content.text : undefined;
+      const image = content.type === "image" && typeof content.mimeType === "string" &&
+        /^image\/[a-z0-9.+-]+$/i.test(content.mimeType) && typeof content.data === "string" && content.data.length > 0
+        ? { mediaType: content.mimeType, data: content.data }
+        : undefined;
+      const inlineReply = update.inlineReply ?? update.codexInlineReply;
+      const separateMessage = typeof inlineReply === "boolean";
+
+      if (!separateMessage && text !== undefined && !image) {
+        const anchor = parseImageAnchor(text);
+        const last = replay.items.at(-1);
+        const activeUser = last?.kind === "user" && !last.inlineReply ? last : undefined;
+        const expectedOrdinal = activeUser ? activeUser.images.length + 1 : 1;
+        if (anchor && anchor.index === expectedOrdinal) {
+          let nextReplay = replay;
+          let nextSeq = seq;
+          if (nextReplay.pendingImageAnchor) {
+            const flushed = flushReplayImageAnchors(nextReplay, nextSeq, mutable, {
+              tentative: false,
+              pending: true,
+            });
+            nextReplay = flushed.replay;
+            nextSeq = flushed.seq;
+          }
+          const latest = nextReplay.items.at(-1);
+          const targetUser = latest?.kind === "user" && !latest.inlineReply ? latest : undefined;
+          return {
+            state: {
+              ...state,
+              seq: nextSeq,
+              acp: {
+                ...state.acp!,
+                replay: {
+                  ...nextReplay,
+                  pendingImageAnchor: {
+                    userId: targetUser?.id ?? "",
+                    text,
+                    index: anchor.index,
+                    hasPath: Boolean(anchor.path),
+                  },
+                },
+              },
+            },
+          };
+        }
+        const flushed = flushReplayImageAnchors(replay, seq, mutable);
+        replay = flushed.replay;
+        seq = flushed.seq;
+      } else if (!separateMessage && image) {
+        const pending = replay.pendingImageAnchor;
+        const result = contentUpdate(
+          replay.items,
+          seq,
+          update,
+          now,
+          true,
+          isPluginId(state.harness),
+          false,
+          mutable,
+        );
+        const target = result.items.at(-1);
+        const targetUser = target?.kind === "user" ? target : undefined;
+        const nextTentative =
+          targetUser && targetUser.images.length >= 2
+            ? undefined
+            : pending && pending.index === 1 && !pending.hasPath && targetUser
+              ? { userId: targetUser.id, text: pending.text }
+              : pending?.hasPath
+                ? undefined
+                : replay.tentativeFirstAnchor;
+        return {
+          state: {
+            ...state,
+            seq: result.seq,
+            acp: {
+              ...state.acp!,
+              replay: {
+                ...replay,
+                items: result.items,
+                pendingImageAnchor: undefined,
+                tentativeFirstAnchor: nextTentative,
+              },
+            },
+          },
+          touchedTool: result.touchedTool,
+        };
+      } else if (separateMessage) {
+        const flushed = flushReplayImageAnchors(replay, seq, mutable);
+        replay = flushed.replay;
+        seq = flushed.seq;
+      }
+    } else if (replay.pendingImageAnchor || replay.tentativeFirstAnchor) {
+      const flushed = flushReplayImageAnchors(replay, seq, mutable);
+      replay = flushed.replay;
+      seq = flushed.seq;
+    }
+  }
+
   const crossTurnTool = !replay && update.sessionUpdate === "tool_call_update" &&
     (object(update.rawInput).IsDaemon === true || state.shellTasks.some((task) => task.id === update.toolCallId));
   const currentItems = replay?.items ?? state.items;
-  const result = contentUpdate(currentItems, state.seq, update, now, Boolean(replay), isPluginId(state.harness), crossTurnTool, mutable);
-  if (result.items === currentItems && result.seq === state.seq) {
+  const result = contentUpdate(currentItems, seq, update, now, Boolean(replay), isPluginId(state.harness), crossTurnTool, mutable);
+  if (result.items === currentItems && result.seq === state.seq && replay === state.acp?.replay) {
     return { state, touchedTool: result.touchedTool };
   }
   if (replay) {
@@ -1273,8 +1450,11 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
         mergedSubagents = nextMap;
       }
       let nextItems = state.items;
+      let nextSeq = state.seq;
       if (replay && shouldSettle) {
-        const settled = settle(replay.items, "interrupted", now, true);
+        const flushed = flushReplayImageAnchors(replay, nextSeq, false);
+        nextSeq = flushed.seq;
+        const settled = settle(flushed.replay.items, "interrupted", now, true);
         if (replay.baseCount < state.items.length) {
           const tail = state.items.slice(replay.baseCount);
           nextItems = [...settled, ...tail];
@@ -1286,7 +1466,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
         }
       }
       return {
-        ...state, sessionId: event.sessionId,
+        ...state, seq: nextSeq, sessionId: event.sessionId,
         status: state.status === "starting" ? "idle" : state.status,
         items: nextItems,
         ...(mergedSubagents ? { subagents: mergedSubagents } : {}),

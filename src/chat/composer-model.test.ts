@@ -15,17 +15,21 @@ import {
   hasBtwPrefixInSegments,
   hasDraftSegmentsContent,
   inlineQuotePreview,
+  isImageAnchorBlockAt,
   matchComposerTrigger,
   matchesAttachmentQuery,
   normalizeAfterEditorInput,
   normalizeAttachments,
   normalizeQuotedText,
   parseCodeReferenceToken,
+  parseImageAnchor,
   parseMarkdownQuotesToSegments,
   parseTextWithCodeRefsToSegments,
   pasteChipLabel,
   prepareDraftForQueue,
   reconcileEditingQueueIndex,
+  reindexAttachments,
+  removeAttachmentWithReindex,
   removeCodeRefSegment,
   removeMentionSegments,
   removePasteSegment,
@@ -124,10 +128,162 @@ describe("composer-model", () => {
     const result = serializeDraftForSend(segments, attachments, "/Users/demo/app");
     expect(result.text).toBe('@"docs/my spec.md"\n\nCheck [图片 1] and [图片 1]');
     expect(result.images).toEqual([
-      { mediaType: "image/png", data: "AAA" },
-      { mediaType: "image/jpeg", data: "BBB" },
+      { mediaType: "image/png", data: "AAA", label: "[图片 1]" },
+      { mediaType: "image/jpeg", data: "BBB", label: "[图片 2: assets/drop.jpg]" },
     ]);
     expect(result.displayText).toBe("Check @图片 1 and @图片 1");
+  });
+
+  it("re-indexes images and updates mention labels when removing an earlier image", () => {
+    const initial = normalizeAttachments(
+      [],
+      [1, 2, 3, 4, 5].map((n) => ({
+        id: `img-${n}`,
+        kind: "image" as const,
+        index: 1,
+        name: `shot-${n}.png`,
+        mediaType: "image/png",
+        data: `DATA-${n}`,
+      })),
+    );
+    const segments: DraftSegment[] = [
+      { type: "text", text: "对比 " },
+      { type: "mention", attachmentId: "img-2", label: "图片 2", kind: "image" },
+      { type: "text", text: " 和 " },
+      { type: "mention", attachmentId: "img-3", label: "图片 3", kind: "image" },
+    ];
+
+    const afterRemove = removeAttachmentWithReindex(initial, segments, "img-1");
+    expect(afterRemove.attachments.map((a) => `${a.id}:${a.index}`)).toEqual([
+      "img-2:1",
+      "img-3:2",
+      "img-4:3",
+      "img-5:4",
+    ]);
+    expect(afterRemove.segments).toEqual([
+      { type: "text", text: "对比 " },
+      { type: "mention", attachmentId: "img-2", label: "图片 1", kind: "image" },
+      { type: "text", text: " 和 " },
+      { type: "mention", attachmentId: "img-3", label: "图片 2", kind: "image" },
+    ]);
+
+    const serialized = serializeDraftForSend(afterRemove.segments, afterRemove.attachments, "/path/to/workspace");
+    expect(serialized.text).toBe("对比 [图片 1] 和 [图片 2]");
+    expect(serialized.displayText).toBe("对比 @图片 1 和 @图片 2");
+    expect(serialized.images).toEqual([
+      { mediaType: "image/png", data: "DATA-2", label: "[图片 1]" },
+      { mediaType: "image/png", data: "DATA-3", label: "[图片 2]" },
+      { mediaType: "image/png", data: "DATA-4", label: "[图片 3]" },
+      { mediaType: "image/png", data: "DATA-5", label: "[图片 4]" },
+    ]);
+
+    const afterAppend = normalizeAttachments(afterRemove.attachments, [
+      { id: "img-6", kind: "image", index: 1, name: "shot-6.png", mediaType: "image/png", data: "DATA-6" },
+    ]);
+    expect(afterAppend.at(-1)?.index).toBe(5);
+  });
+
+  it("omits anchor label for a single pathless image but keeps path anchor for a single disk image", () => {
+    const pasted = serializeDraftForSend(
+      [{ type: "text", text: "看看" }],
+      [{ id: "p1", kind: "image", index: 1, name: "图片", mediaType: "image/png", data: "AAA" }],
+      "/path/to/workspace",
+    );
+    expect(pasted.images).toEqual([{ mediaType: "image/png", data: "AAA" }]);
+
+    const localFile = serializeDraftForSend(
+      [{ type: "text", text: "看看" }],
+      [
+        {
+          id: "d1",
+          kind: "image",
+          index: 1,
+          name: "login.png",
+          path: "/path/to/workspace/assets/login.png",
+          mediaType: "image/png",
+          data: "BBB",
+        },
+      ],
+      "/path/to/workspace",
+    );
+    expect(localFile.images).toEqual([
+      { mediaType: "image/png", data: "BBB", label: "[图片 1: assets/login.png]" },
+    ]);
+  });
+
+  it("keeps queued prompt mentions aligned even when input attachments have gapped indices", () => {
+    const gapped: AttachmentItem[] = [
+      { id: "img-2", kind: "image", index: 2, name: "b.png", mediaType: "image/png", data: "BBB" },
+      { id: "img-3", kind: "image", index: 3, name: "c.png", mediaType: "image/png", data: "CCC" },
+    ];
+    const segments: DraftSegment[] = [
+      { type: "text", text: "只看 " },
+      { type: "mention", attachmentId: "img-2", label: "图片 2", kind: "image" },
+    ];
+    const queued = prepareDraftForQueue(segments, gapped, "/path/to/workspace");
+    expect(queued.promptText).toBe("只看 [图片 1]");
+    expect(queued.attachments.map((a) => `${a.id}:${a.index}`)).toEqual(["img-2:1", "img-3:2"]);
+  });
+
+  it("parses image anchors safely and reconstructs inline image mentions on history reload", () => {
+    expect(parseImageAnchor("[图片 1]")).toEqual({ index: 1 });
+    expect(parseImageAnchor("[图片 2: assets/demo.png]")).toEqual({ index: 2, path: "assets/demo.png" });
+    expect(parseImageAnchor("[Image 3]")).toEqual({ index: 3 });
+    expect(parseImageAnchor("[图片 0]")).toBeNull();
+    expect(parseImageAnchor("请看 [图片 1]")).toBeNull();
+
+    type Block = { type: "text"; text: string } | { type: "image" };
+    const getText = (b: Block) => (b.type === "text" ? b.text : null);
+    const isImage = (b: Block) => b.type === "image";
+
+    const multi: Block[] = [
+      { type: "text", text: "[图片 1]" },
+      { type: "text", text: "[图片 1]" },
+      { type: "image" },
+      { type: "text", text: "[图片 2]" },
+      { type: "image" },
+    ];
+    expect(isImageAnchorBlockAt(multi, 0, getText, isImage)).toBe(false);
+    expect(isImageAnchorBlockAt(multi, 1, getText, isImage)).toBe(true);
+    expect(isImageAnchorBlockAt(multi, 3, getText, isImage)).toBe(true);
+
+    const singleUserLiteral: Block[] = [{ type: "text", text: "[图片 1]" }, { type: "image" }];
+    expect(isImageAnchorBlockAt(singleUserLiteral, 0, getText, isImage)).toBe(false);
+
+    const singlePathAnchor: Block[] = [
+      { type: "text", text: "[图片 1: assets/a.png]" },
+      { type: "image" },
+    ];
+    expect(isImageAnchorBlockAt(singlePathAnchor, 0, getText, isImage)).toBe(true);
+
+    const media = [
+      { id: "hist-0", kind: "image" as const, index: 1, label: "图片 1" },
+      { id: "hist-1", kind: "image" as const, index: 2, label: "图片 2" },
+    ];
+    const parsed = parseMarkdownQuotesToSegments(
+      "参考 [图片 1] 和 [Image 2]，忽略越界 [图片 9]\n```\n[图片 1]\n```",
+      media,
+    );
+    expect(parsed).toEqual([
+      { type: "text", text: "参考 " },
+      { type: "mention", attachmentId: "hist-0", label: "图片 1", kind: "image" },
+      { type: "text", text: " 和 " },
+      { type: "mention", attachmentId: "hist-1", label: "图片 2", kind: "image" },
+      { type: "text", text: "，忽略越界 [图片 9]\n```\n[图片 1]\n```" },
+    ]);
+    expect(
+      reindexAttachments([
+        { id: "f1", kind: "code", index: 3, name: "a.ts" },
+        { id: "i2", kind: "image", index: 2, name: "b.png" },
+        { id: "v3", kind: "video", index: 4, name: "c.mp4" },
+        { id: "i5", kind: "image", index: 5, name: "d.png" },
+      ]),
+    ).toEqual([
+      { id: "f1", kind: "code", index: 1, name: "a.ts" },
+      { id: "i2", kind: "image", index: 1, name: "b.png" },
+      { id: "v3", kind: "video", index: 1, name: "c.mp4" },
+      { id: "i5", kind: "image", index: 2, name: "d.png" },
+    ]);
   });
 
   it("handles attachments without body text and mentions without paths", () => {

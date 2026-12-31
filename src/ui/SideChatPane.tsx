@@ -1457,6 +1457,7 @@ export function SideChatUserItem({ item, cwd, tabId, threadId }: {
   item: Extract<Item, { kind: "user" }>; cwd?: string; tabId?: string; threadId?: string;
 }) {
   const [previewMediaIndex, setPreviewMediaIndex] = useState<number | null>(null);
+  const [hoveredMediaId, setHoveredMediaId] = useState<string | null>(null);
   const imageIds = new Set(item.images.map((img) => img.id));
   const pillAttachments = (item.attachments ?? []).filter(
     (att) =>
@@ -1490,11 +1491,18 @@ export function SideChatUserItem({ item, cwd, tabId, threadId }: {
         media={mediaItems}
         files={pillAttachments}
         onPreview={setPreviewMediaIndex}
+        highlightedMediaId={hoveredMediaId}
         compact
       />
       {(hasSegments || item.text) && (
         <div className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
-          <UserBubbleContent segments={item.segments} text={item.text} />
+          <UserBubbleContent
+            segments={item.segments}
+            text={item.text}
+            media={mediaItems}
+            onPreviewMedia={setPreviewMediaIndex}
+            onHoverMedia={setHoveredMediaId}
+          />
         </div>
       )}
       {previewMediaIndex !== null && (

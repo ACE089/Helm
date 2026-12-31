@@ -343,9 +343,11 @@ describe("2) Per-thread image draft isolation, removal, and clearing", () => {
       { id: "b1", index: 1 },
     ]);
 
-    // Removing one image from threadA does not affect threadB.
+    // Removing one image from threadA re-indexes remaining images and does not affect threadB.
     useApp.getState().removeSideChatAttachment("a1", mainId, threadA);
-    expect(getThread(mainId, threadA)?.attachments?.map((a) => a.id)).toEqual(["a2"]);
+    expect(getThread(mainId, threadA)?.attachments?.map((a) => ({ id: a.id, index: a.index }))).toEqual([
+      { id: "a2", index: 1 },
+    ]);
     expect(getThread(mainId, threadB)?.attachments?.map((a) => a.id)).toEqual(["b1"]);
 
     // Sending threadA clears threadA draft without touching threadB.

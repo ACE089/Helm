@@ -225,6 +225,7 @@ mod tests {
         let image = ImageInput {
             media_type: "image/png".into(),
             data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=".into(),
+            label: None,
         };
         let mut broken = image.clone();
         broken.data = "invalid!".into();

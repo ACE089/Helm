@@ -491,7 +491,7 @@ it("queues composer file and image attachments cleanly while busy and supports i
   expect(mock.sendUserMessage).toHaveBeenLastCalledWith(
     "b",
     "@src/main.ts\n\n顺便看一下这个文件",
-    [{ id: "c-img", mediaType: "image/png", data: "ERR==" }],
+    [{ mediaType: "image/png", data: "ERR==" }],
   );
   expect(target().queuedPrompts).toEqual([]);
   expect(target().injectedPrompts).toEqual(["顺便看一下这个文件"]);
@@ -549,4 +549,90 @@ it("preserves Markdown links when summarizing and closes Task Center when jumpin
   const panel = state().rightPanels.b;
   expect(panel.open).toBe(true);
   expect(panel.tabs.find((t) => t.id === panel.activeId)?.fileRevealRequest?.path).toBe("src/App.tsx");
+});
+
+it("re-indexes main composer images, updates mention labels on remove, and restores image mentions on recall", async () => {
+  state().selectTab("a");
+  state().addAttachments(
+    [1, 2, 3, 4, 5].map((n) => ({
+      id: `shot-${n}`,
+      kind: "image" as const,
+      index: 1,
+      name: `shot-${n}.png`,
+      mediaType: "image/png",
+      data: `DATA-${n}`,
+    })),
+  );
+  state().setDraftSegments([
+    { type: "text", text: "看 " },
+    { type: "mention", attachmentId: "shot-2", label: "图片 2", kind: "image" },
+    { type: "text", text: " 和 " },
+    { type: "mention", attachmentId: "shot-4", label: "图片 4", kind: "image" },
+  ]);
+
+  // Removing image 1 re-indexes remaining 4 to 1..4 and updates inline mention chips to 图片 1 / 图片 3
+  state().removeAttachment("shot-1");
+  const tabA = state().tabs.a;
+  expect(tabA.attachments.map((att) => `${att.id}:${att.index}`)).toEqual([
+    "shot-2:1",
+    "shot-3:2",
+    "shot-4:3",
+    "shot-5:4",
+  ]);
+  expect(tabA.segments).toEqual([
+    { type: "text", text: "看 " },
+    { type: "mention", attachmentId: "shot-2", label: "图片 1", kind: "image" },
+    { type: "text", text: " 和 " },
+    { type: "mention", attachmentId: "shot-4", label: "图片 3", kind: "image" },
+  ]);
+  expect(tabA.draft).toBe("看 @图片 1 和 @图片 3");
+
+  // Reloaded history user message recalled back into composer restores interactive image mentions
+  emit(result, "a");
+  await flush();
+  useApp.setState((s) => ({
+    tabs: {
+      ...s.tabs,
+      a: {
+        ...s.tabs.a,
+        draft: "",
+        segments: [],
+        attachments: [],
+        images: [],
+        chat: {
+          ...s.tabs.a.chat,
+          status: "idle",
+          items: [
+            {
+              kind: "user",
+              id: "hist-u-1",
+              uuid: "uuid-u-1",
+              text: "参考 [图片 1] 和 [图片 2]",
+              images: [
+                { id: "hist-img-0", mediaType: "image/png", data: "AAA" },
+                { id: "hist-img-1", mediaType: "image/png", data: "BBB" },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  }));
+  const rewindSpy = vi.spyOn(mock, "rewindSession").mockResolvedValueOnce({ sessionId: "sa-rewound", path: null });
+  try {
+    await state().recallMessage("a", "hist-u-1");
+    const recalled = state().tabs.a;
+    expect(recalled.attachments.map((att) => `${att.id}:${att.index}`)).toEqual([
+      "hist-img-0:1",
+      "hist-img-1:2",
+    ]);
+    expect(recalled.segments).toEqual([
+      { type: "text", text: "参考 " },
+      { type: "mention", attachmentId: "hist-img-0", label: "图片 1", kind: "image" },
+      { type: "text", text: " 和 " },
+      { type: "mention", attachmentId: "hist-img-1", label: "图片 2", kind: "image" },
+    ]);
+  } finally {
+    rewindSpy.mockRestore();
+  }
 });

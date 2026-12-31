@@ -21,6 +21,23 @@ describe("sent message attachments", () => {
     expect(markup).toContain(">.gitignore</span>");
   });
 
+  it("renders corner index badges for multiple images and highlights the hovered image", () => {
+    const markup = renderToStaticMarkup(React.createElement(UserMessageAttachments, {
+      media: [
+        { id: "img-1", kind: "image", label: "图片 1", index: 1, mediaType: "image/png", data: "AAA" },
+        { id: "img-2", kind: "image", label: "图片 2", index: 2, mediaType: "image/png", data: "BBB" },
+      ],
+      files: [],
+      highlightedMediaId: "img-2",
+      onPreview: vi.fn(),
+    }));
+
+    expect(markup).toContain('data-find-ignore="true"');
+    expect(markup).toContain(">1</span>");
+    expect(markup).toContain(">2</span>");
+    expect(markup).toContain("ring-2 ring-blue");
+  });
+
   it("finds full filenames and extensions once across split labels", () => {
     const suffix = { nodeValue: ".md" };
     const stem = {

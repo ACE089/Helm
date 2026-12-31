@@ -1988,4 +1988,83 @@ describe("interrupted / cancelled turns", () => {
     state = reduceChat(state, { kind: "local_rewind", beforeItemId: firstUserId }, 50);
     expect(state.tokenSpeed).toBeUndefined();
   });
+
+  it("strips synthetic image anchor blocks when reloading Claude history while preserving real user text", () => {
+    const history = reduceChat(
+      createChatState(),
+      {
+        kind: "local_history",
+        sessionId: "sess-img-anchors",
+        cwd: "/path/to/workspace",
+        truncated: false,
+        lines: [
+          {
+            type: "user",
+            uuid: "u-multi",
+            message: {
+              role: "user",
+              content: [
+                { type: "text", text: "参考 [图片 1] 和 [图片 2]" },
+                { type: "text", text: "[图片 1]" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: "AAA" } },
+                { type: "text", text: "[图片 2: assets/b.png]" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: "BBB" } },
+              ],
+            },
+          },
+          {
+            type: "user",
+            uuid: "u-img-only",
+            message: {
+              role: "user",
+              content: [
+                { type: "text", text: "[图片 1]" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: "CCC" } },
+                { type: "text", text: "[图片 2]" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: "DDD" } },
+              ],
+            },
+          },
+          {
+            type: "user",
+            uuid: "u-single-literal",
+            message: {
+              role: "user",
+              content: [
+                { type: "text", text: "[图片 1]" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: "EEE" } },
+              ],
+            },
+          },
+        ],
+      },
+      100,
+    );
+
+    expect(history.items).toHaveLength(3);
+    expect(history.items[0]).toMatchObject({
+      kind: "user",
+      uuid: "u-multi",
+      text: "参考 [图片 1] 和 [图片 2]",
+      images: [
+        { mediaType: "image/png", data: "AAA" },
+        { mediaType: "image/png", data: "BBB" },
+      ],
+    });
+    expect(history.items[1]).toMatchObject({
+      kind: "user",
+      uuid: "u-img-only",
+      text: "",
+      images: [
+        { mediaType: "image/png", data: "CCC" },
+        { mediaType: "image/png", data: "DDD" },
+      ],
+    });
+    expect(history.items[2]).toMatchObject({
+      kind: "user",
+      uuid: "u-single-literal",
+      text: "[图片 1]",
+      images: [{ mediaType: "image/png", data: "EEE" }],
+    });
+  });
 });

@@ -895,7 +895,7 @@ describe("ACP immediate follow-ups", () => {
       const image = { id: "steer-image", mediaType: "image/png", data: "YQ==" };
       useApp.getState().enqueuePrompt("", tabId, [image]);
       await useApp.getState().sendQueuedNow(0, tabId);
-      expect(steers).toHaveBeenLastCalledWith(tabId, "", [image]);
+      expect(steers).toHaveBeenLastCalledWith(tabId, "", [{ mediaType: "image/png", data: "YQ==" }]);
       expect(tab().queuedPrompts).toEqual([""]);
       expect(tab().task?.queuedImages).toEqual([[image]]);
       expect(tab().chat.items.filter((item) => item.kind === "user")).toHaveLength(2);

@@ -196,7 +196,14 @@ export interface AcpChatState {
   agentVersion?: string;
   autoCompactOverride?: AutoCompactOverride;
   title?: string;
-  replay?: { baseCount: number; items: Item[]; subagents?: Record<string, SubagentRecord>; preview?: HistoryPreviewMessage[] };
+  replay?: {
+    baseCount: number;
+    items: Item[];
+    subagents?: Record<string, SubagentRecord>;
+    preview?: HistoryPreviewMessage[];
+    pendingImageAnchor?: { userId: string; text: string; index: number; hasPath: boolean };
+    tentativeFirstAnchor?: { userId: string; text: string };
+  };
   optionalQuestions?: PermissionRequest[];
 }
 

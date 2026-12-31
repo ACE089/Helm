@@ -115,51 +115,81 @@ export function UserMessageAttachments({
   media,
   files,
   onPreview,
+  highlightedMediaId,
   compact = false,
 }: AttachmentTarget & {
   media: MediaPreviewItem[];
   files: AttachmentItem[];
   onPreview: (index: number) => void;
+  highlightedMediaId?: string | null;
   compact?: boolean;
 }) {
   const width = compact ? "max-w-[86%]" : "max-w-[82%]";
+  const imageCount = media.reduce((count, item) => count + (item.kind === "image" ? 1 : 0), 0);
+  const showImageBadge = imageCount >= 2;
+  let imageOrdinal = 0;
+
   return (
     <>
       {media.length > 0 && (
         <div className={`flex flex-wrap items-end justify-end ${width} ${compact ? "gap-1.5" : "gap-2"}`}>
-          {media.map((item, index) => item.kind === "image" ? (
-            <img
-              key={item.id}
-              src={`data:${item.mediaType};base64,${item.data}`}
-              alt=""
-              title={msg("双击查看大图")}
-              onDoubleClick={() => onPreview(index)}
-              className={`continuous-media cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95 ${compact ? "max-h-36 max-w-[min(100%,220px)]" : "max-h-40 max-w-[min(100%,240px)]"}`}
-            />
-          ) : (
-            <VideoThumbnail
-              key={item.id}
-              src={item.previewUrl}
-              path={item.path}
-              alt={item.label}
-              title={
-                item.name && item.name !== item.label
-                  ? msg("{label} · {name}（点击预览）", { label: item.label, name: item.name })
-                  : msg("{label}（点击预览）", { label: item.label })
-              }
-              playIconSize={20}
-              onClick={() => onPreview(index)}
-              className={`continuous-media max-w-full cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95 ${compact ? "h-24 w-40" : "h-28 w-44"}`}
-              badge={
-                <span className={`pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent text-[11px] text-white ${compact ? "px-2 pb-1 pt-3" : "px-2.5 pb-1.5 pt-4"}`}>
-                  <span className="truncate font-medium">{item.name || item.label}</span>
-                  <span className="shrink-0 rounded-full bg-black/65 px-1.5 font-mono text-[10px] leading-[15px]">
-                    {item.index}
+          {media.map((item, index) => {
+            const isHighlighted = Boolean(highlightedMediaId && highlightedMediaId === item.id);
+            const highlightClass = isHighlighted
+              ? "ring-2 ring-blue ring-offset-2 ring-offset-canvas opacity-100"
+              : "";
+            if (item.kind === "image") {
+              imageOrdinal += 1;
+              const badgeIndex = item.index ?? imageOrdinal;
+              const imgEl = (
+                <img
+                  key={showImageBadge ? undefined : item.id}
+                  src={`data:${item.mediaType};base64,${item.data}`}
+                  alt=""
+                  title={msg("双击查看大图")}
+                  onDoubleClick={() => onPreview(index)}
+                  className={`continuous-media cursor-zoom-in rounded-[12px] border border-line object-cover transition-[opacity,box-shadow] hover:opacity-95 ${compact ? "max-h-36 max-w-[min(100%,220px)]" : "max-h-40 max-w-[min(100%,240px)]"} ${highlightClass}`}
+                />
+              );
+              if (!showImageBadge) return imgEl;
+              return (
+                <div key={item.id} className="relative">
+                  {imgEl}
+                  <span
+                    data-find-ignore
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-full bg-black/70 px-1.5 font-mono text-[10px] leading-[15px] text-white"
+                  >
+                    {badgeIndex}
                   </span>
-                </span>
-              }
-            />
-          ))}
+                </div>
+              );
+            }
+            return (
+              <VideoThumbnail
+                key={item.id}
+                src={item.previewUrl}
+                path={item.path}
+                alt={item.label}
+                title={
+                  item.name && item.name !== item.label
+                    ? msg("{label} · {name}（点击预览）", { label: item.label, name: item.name })
+                    : msg("{label}（点击预览）", { label: item.label })
+                }
+                playIconSize={20}
+                onClick={() => onPreview(index)}
+                className={`continuous-media max-w-full cursor-pointer rounded-[12px] border border-line transition-[opacity,box-shadow] hover:opacity-95 ${compact ? "h-24 w-40" : "h-28 w-44"} ${highlightClass}`}
+                badge={
+                  <span className={`pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent text-[11px] text-white ${compact ? "px-2 pb-1 pt-3" : "px-2.5 pb-1.5 pt-4"}`}>
+                    <span className="truncate font-medium">{item.name || item.label}</span>
+                    <span className="shrink-0 rounded-full bg-black/65 px-1.5 font-mono text-[10px] leading-[15px]">
+                      {item.index}
+                    </span>
+                  </span>
+                }
+              />
+            );
+          })}
         </div>
       )}
       {files.length > 0 && (

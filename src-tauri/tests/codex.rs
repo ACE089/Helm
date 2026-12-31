@@ -192,6 +192,7 @@ async fn chat_approval_image_usage_and_cancel() {
             &[helm_lib::protocol::ImageInput {
                 media_type: "image/png".into(),
                 data: "YQ==".into(),
+                label: None,
             }],
         )
         .await
@@ -286,7 +287,7 @@ async fn steers_the_active_codex_turn_with_text_and_image() {
             break;
         }
     }
-    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into(), label: None };
     manager.steer("main", "focus on tests", &[image]).await.unwrap();
     let events = through_turn_end(&mut rx).await;
     assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
@@ -313,7 +314,7 @@ async fn steers_the_active_ephemeral_side_chat_turn() {
             break;
         }
     }
-    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into(), label: None };
     manager.steer("btw:main:side", "focus on tests", &[image]).await.unwrap();
     let events = through_turn_end(&mut rx).await;
     assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }

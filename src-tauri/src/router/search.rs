@@ -414,12 +414,15 @@ pub(crate) fn codex_turn(matcher: &mut Matcher, turn: &Value, index: Option<usiz
     while let Some(item) = if matcher.is_recent() { items.next_back() } else { items.next() } {
         match item["type"].as_str() {
             Some("userMessage") => {
-                let mut texts = item["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|block| block["type"] == "text")
-                    .filter_map(|block| block["text"].as_str());
+                let blocks = item["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let mut texts = blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, block)| {
+                        block["type"] == "text"
+                            && !crate::protocol::is_image_anchor_block_at(blocks, *idx)
+                    })
+                    .filter_map(|(_, block)| block["text"].as_str());
                 if let Some(text) = texts.next() {
                     if !text
                         .trim_start()

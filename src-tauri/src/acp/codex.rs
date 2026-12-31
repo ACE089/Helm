@@ -1411,10 +1411,13 @@ fn prompt_input(text: &str, images: &[ImageInput]) -> Vec<Value> {
     if !text.is_empty() {
         input.push(json!({"type":"text","text":text}));
     }
-    input.extend(images.iter().map(|image| {
+    for image in images {
+        if let Some(anchor) = crate::protocol::image_anchor_text(image) {
+            input.push(json!({"type":"text","text":anchor}));
+        }
         let url = format!("data:{};base64,{}", image.media_type, image.data);
-        json!({"type":"image", "url":url})
-    }));
+        input.push(json!({"type":"image", "url":url}));
+    }
     input
 }
 
@@ -1633,12 +1636,42 @@ fn question_reply(text: &str) -> Option<String> {
     )
 }
 
+fn parse_image_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    if !mime.starts_with("image/") || data.is_empty() {
+        return None;
+    }
+    Some((mime, data))
+}
+
 fn user_message_updates(item: &Value, seen_user: bool) -> Vec<Value> {
-    let text = items(&item["content"]).iter().filter_map(|part| match string(&part["type"]) {
-        "text" => Some(string(&part["text"])),
-        "image" | "localImage" => Some("[图片]"),
-        _ => None,
-    }).collect::<Vec<_>>().join("");
+    let parts = items(&item["content"]);
+    let mut text = String::new();
+    let mut image_chunks = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if crate::protocol::is_image_anchor_block_at(parts, idx) {
+            continue;
+        }
+        match string(&part["type"]) {
+            "text" => text.push_str(string(&part["text"])),
+            "image" => {
+                if !seen_user {
+                    if let Some((mime, data)) = parse_image_data_url(string(&part["url"])) {
+                        image_chunks.push(json!({
+                            "sessionUpdate": "user_message_chunk",
+                            "content": { "type": "image", "mimeType": mime, "data": data },
+                        }));
+                        continue;
+                    }
+                }
+                text.push_str("[图片]");
+            }
+            "localImage" => text.push_str("[图片]"),
+            _ => {}
+        }
+    }
     let reply = question_reply(&text);
     if seen_user || reply.is_some() {
         let display = reply.unwrap_or(text);
@@ -1647,10 +1680,13 @@ fn user_message_updates(item: &Value, seen_user: bool) -> Vec<Value> {
             "content":{"type":"text","text":display},
             "inlineReply":seen_user,
         })]
-    } else if !text.is_empty() {
-        vec![json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":text}})]
     } else {
-        Vec::new()
+        let mut updates = Vec::new();
+        if !text.is_empty() {
+            updates.push(json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":text}}));
+        }
+        updates.extend(image_chunks);
+        updates
     }
 }
 
@@ -2947,4 +2983,37 @@ fn formats_codex_quota_windows_cleanly_including_non_standard_durations_and_expi
     .unwrap();
     assert_eq!(parsed.groups[0].buckets[0].name, "主要额度");
     assert_eq!(parsed.groups[0].buckets[0].reset_time, None);
+}
+
+#[test]
+fn codex_prompt_and_replay_handle_image_anchors_and_data_urls() {
+    let images = vec![
+        ImageInput {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+            label: Some("[图片 1]".into()),
+        },
+        ImageInput {
+            media_type: "image/jpeg".into(),
+            data: "BBBB".into(),
+            label: Some("[图片 2: assets/b.jpg]".into()),
+        },
+    ];
+    let input = prompt_input("对比 [图片 1] 和 [图片 2]", &images);
+    assert_eq!(input.len(), 5);
+    assert_eq!(input[0], json!({"type":"text","text":"对比 [图片 1] 和 [图片 2]"}));
+    assert_eq!(input[1], json!({"type":"text","text":"[图片 1]"}));
+    assert_eq!(input[2], json!({"type":"image","url":"data:image/png;base64,AAAA"}));
+    assert_eq!(input[3], json!({"type":"text","text":"[图片 2: assets/b.jpg]"}));
+    assert_eq!(input[4], json!({"type":"image","url":"data:image/jpeg;base64,BBBB"}));
+
+    let replayed = user_message_updates(&json!({ "type": "userMessage", "content": input }), false);
+    assert_eq!(
+        replayed,
+        vec![
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"对比 [图片 1] 和 [图片 2]"}}),
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"image","mimeType":"image/png","data":"AAAA"}}),
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"image","mimeType":"image/jpeg","data":"BBBB"}}),
+        ]
+    );
 }

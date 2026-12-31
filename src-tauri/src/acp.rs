@@ -555,7 +555,12 @@ impl AcpManager {
             };
             prompt.push(json!({"type":"text","text":text}));
         }
-        prompt.extend(images.iter().map(|image| json!({"type":"image","mimeType":image.media_type,"data":image.data})));
+        for image in images {
+            if let Some(anchor) = crate::protocol::image_anchor_text(image) {
+                prompt.push(json!({"type":"text","text":anchor}));
+            }
+            prompt.push(json!({"type":"image","mimeType":image.media_type,"data":image.data}));
+        }
         if steer && shared.extension_steering.load(Ordering::SeqCst) {
             // The steering extension acknowledges an injection separately. Only the original
             // session/prompt owns the eventual turn completion.

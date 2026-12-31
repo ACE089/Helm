@@ -887,4 +887,52 @@ describe("ACP reducer", () => {
 
   });
 
+  it("strips synthetic image anchors on ACP replay while keeping user literal image references intact", () => {
+    const imgChunk = (data: string) =>
+      update({ sessionUpdate: "user_message_chunk", content: { type: "image", mimeType: "image/png", data } });
+
+    let state = reduce(createChatState({ harness: "antigravity" }), { kind: "local_acp_replay" });
+    // Turn 1: text + 2 anchored images
+    state = reduce(state, chunk("user_message_chunk", "参考 [图片 1] 和 [图片 2]"));
+    state = reduce(state, chunk("user_message_chunk", "[图片 1]"));
+    state = reduce(state, imgChunk("AAA"));
+    state = reduce(state, chunk("user_message_chunk", "[图片 2: assets/b.png]"));
+    state = reduce(state, imgChunk("BBB"));
+    state = reduce(state, chunk("agent_message_chunk", "ok1"));
+
+    // Turn 2: image-only 2 anchored images
+    state = reduce(state, chunk("user_message_chunk", "[图片 1]"));
+    state = reduce(state, imgChunk("CCC"));
+    state = reduce(state, chunk("user_message_chunk", "[图片 2]"));
+    state = reduce(state, imgChunk("DDD"));
+    state = reduce(state, chunk("agent_message_chunk", "ok2"));
+
+    // Turn 3: user literally typed "[图片 1]" with a single pathless image -> must keep "[图片 1]"
+    state = reduce(state, chunk("user_message_chunk", "[图片 1]"));
+    state = reduce(state, imgChunk("EEE"));
+    state = reduce(state, chunk("agent_message_chunk", "ok3"));
+
+    // Turn 4: user literally typed "[图片 1]" with 2 anchored images -> keep user's "[图片 1]", strip anchors
+    state = reduce(state, chunk("user_message_chunk", "[图片 1]"));
+    state = reduce(state, chunk("user_message_chunk", "[图片 1]"));
+    state = reduce(state, imgChunk("FFF"));
+    state = reduce(state, chunk("user_message_chunk", "[图片 2]"));
+    state = reduce(state, imgChunk("GGG"));
+    state = reduce(state, chunk("agent_message_chunk", "ok4"));
+
+    // Turn 5: single disk image with path anchor -> strip anchor
+    state = reduce(state, chunk("user_message_chunk", "[图片 1: assets/only.png]"));
+    state = reduce(state, imgChunk("HHH"));
+
+    state = reduce(state, ready);
+    const users = state.items.filter((item): item is Extract<Item, { kind: "user" }> => item.kind === "user");
+    expect(users.map((u) => ({ text: u.text, images: u.images.map((i) => i.data) }))).toEqual([
+      { text: "参考 [图片 1] 和 [图片 2]", images: ["AAA", "BBB"] },
+      { text: "", images: ["CCC", "DDD"] },
+      { text: "[图片 1]", images: ["EEE"] },
+      { text: "[图片 1]", images: ["FFF", "GGG"] },
+      { text: "", images: ["HHH"] },
+    ]);
+  });
+
 });

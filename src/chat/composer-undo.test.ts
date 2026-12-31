@@ -229,4 +229,15 @@ describe("SmartUndoHistory", () => {
       { id: "img-1", mediaType: "image/png", data: "HYDRATED_PNG_BASE64" },
     ]);
   });
+
+  it("re-indexes restored attachments per kind instead of globally across mixed kinds", () => {
+    const merged = mergeHydratedAttachments(
+      [
+        { id: "doc-1", kind: "doc", index: 1, name: "notes.md", path: "/path/to/notes.md" },
+        { id: "img-1", kind: "image", index: 2, name: "shot.png", mediaType: "image/png", data: "AAA" },
+      ],
+      [],
+    );
+    expect(merged.attachments.map((a) => `${a.kind}:${a.index}`)).toEqual(["doc:1", "image:1"]);
+  });
 });

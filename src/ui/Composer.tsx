@@ -215,7 +215,14 @@ interface ActiveTrigger {
 }
 
 type HoveredChip =
-  | { variant: "mention"; text: string; kind: AttachmentKind; left: number; top: number }
+  | {
+      variant: "mention";
+      attachmentId: string;
+      text: string;
+      kind: AttachmentKind;
+      left: number;
+      top: number;
+    }
   | { variant: "quote"; quoteId: string; text: string; anchor: QuotePopoverAnchor }
   | { variant: "paste"; pasteId: string; text: string; anchor: QuotePopoverAnchor }
   | {
@@ -3227,7 +3234,8 @@ export function Composer({
       const top = chipRect.top - wrapRect.top - 6;
       const text = chip.dataset.path || chip.dataset.label || chip.textContent || "";
       const kind = (chip.dataset.kind as AttachmentKind) || "file";
-      setHoveredChip({ variant: "mention", text, kind, left: clampedLeft, top });
+      const attachmentId = chip.dataset.attachmentId || chip.dataset.mentionId || "";
+      setHoveredChip({ variant: "mention", attachmentId, text, kind, left: clampedLeft, top });
       setCopiedChip(false);
       return;
     }
@@ -3956,6 +3964,8 @@ export function Composer({
               const displayLabel = attachmentDisplayLabel(att);
               const sizeText = formatFileSize(att.size);
               const canPreviewImage = att.kind === "image" && Boolean(att.data && att.mediaType);
+              const isChipHighlighted =
+                hoveredChip?.variant === "mention" && hoveredChip.attachmentId === att.id;
               return (
                 <div
                   key={att.id}
@@ -3979,7 +3989,9 @@ export function Composer({
                             : msg("{label}（双击预览）", { label: displayLabel })
                           : att.name
                       }
-                      className="continuous-media relative h-16 w-16 cursor-default select-none overflow-hidden rounded-[12px] border border-line bg-surface"
+                      className={`continuous-media relative h-16 w-16 cursor-default select-none overflow-hidden rounded-[12px] border border-line bg-surface transition-shadow ${
+                        isChipHighlighted ? "ring-2 ring-blue ring-offset-1 ring-offset-canvas" : ""
+                      }`}
                     >
                       {att.data && att.mediaType ? (
                         <img
@@ -4013,7 +4025,9 @@ export function Composer({
                           ? msg("{label} · {name}（双击预览）", { label: displayLabel, name: att.name })
                           : msg("{label}（双击预览）", { label: displayLabel })
                       }
-                      className="continuous-media h-16 w-16 cursor-default rounded-[12px] border border-line"
+                      className={`continuous-media h-16 w-16 cursor-default rounded-[12px] border border-line transition-shadow ${
+                        isChipHighlighted ? "ring-2 ring-blue ring-offset-1 ring-offset-canvas" : ""
+                      }`}
                       badge={
                         <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
                           {att.index}
@@ -4139,38 +4153,108 @@ export function Composer({
                 }}
                 onMouseLeave={scheduleHoverClose}
               />
-            ) : (
-              <div
-                onMouseEnter={() => {
-                  if (hoverCloseTimerRef.current) {
-                    clearTimeout(hoverCloseTimerRef.current);
-                    hoverCloseTimerRef.current = null;
-                  }
-                }}
-                onMouseLeave={scheduleHoverClose}
-                style={{ left: `${hoveredChip.left}px`, top: `${hoveredChip.top}px` }}
-                className="popover-panel absolute z-30 flex max-w-[340px] -translate-x-1/2 -translate-y-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-[12px]"
-              >
-                <span className="shrink-0 text-muted">
-                  <KindIcon kind={hoveredChip.kind} size={13} />
-                </span>
-                <span className="min-w-0 flex-1 truncate font-mono text-ink" title={hoveredChip.text}>
-                  {hoveredChip.text}
-                </span>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <button
-                    type="button"
-                    aria-label={msg("复制路径")}
-                    title={msg("复制")}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void copyHoveredChip()}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            ) : (() => {
+              const hoveredAtt = hoveredChip.attachmentId
+                ? tab.attachments.find((att) => att.id === hoveredChip.attachmentId)
+                : undefined;
+              const canPreviewHoveredImage =
+                hoveredChip.kind === "image" && Boolean(hoveredAtt?.data && hoveredAtt?.mediaType);
+              const hoveredLabel = hoveredAtt ? attachmentDisplayLabel(hoveredAtt) : hoveredChip.text;
+              const hoveredSubtext =
+                hoveredAtt?.path ||
+                (hoveredAtt?.name && hoveredAtt.name !== hoveredLabel && hoveredAtt.name !== "图片"
+                  ? hoveredAtt.name
+                  : undefined);
+              if (canPreviewHoveredImage && hoveredAtt) {
+                return (
+                  <div
+                    onMouseEnter={() => {
+                      if (hoverCloseTimerRef.current) {
+                        clearTimeout(hoverCloseTimerRef.current);
+                        hoverCloseTimerRef.current = null;
+                      }
+                    }}
+                    onMouseLeave={scheduleHoverClose}
+                    style={{ left: `${hoveredChip.left}px`, top: `${hoveredChip.top}px` }}
+                    className="popover-panel absolute z-30 flex w-max max-w-[232px] -translate-x-1/2 -translate-y-full flex-col gap-1.5 rounded-[12px] p-1.5 text-[12px]"
                   >
-                    {copiedChip ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
-                  </button>
+                    <button
+                      type="button"
+                      title={msg("点击查看大图")}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setHoveredChip(null);
+                        setPreviewMediaId(hoveredAtt.id);
+                      }}
+                      className="block cursor-zoom-in overflow-hidden rounded-[8px] border border-line bg-canvas"
+                    >
+                      <img
+                        src={`data:${hoveredAtt.mediaType};base64,${hoveredAtt.data}`}
+                        alt={hoveredLabel}
+                        className="continuous-media max-h-[140px] max-w-[212px] object-contain"
+                      />
+                    </button>
+                    <div className="flex min-w-0 items-center justify-between gap-2 px-1">
+                      <span className="shrink-0 text-[11px] font-medium text-ink">
+                        {hoveredLabel}
+                      </span>
+                      {hoveredSubtext && (
+                        <span
+                          className="min-w-0 truncate font-mono text-[11px] text-muted"
+                          title={hoveredSubtext}
+                        >
+                          {hoveredSubtext}
+                        </span>
+                      )}
+                      {hoveredAtt.path && (
+                        <button
+                          type="button"
+                          aria-label={msg("复制路径")}
+                          title={msg("复制")}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => void copyHoveredChip()}
+                          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                        >
+                          {copiedChip ? <IconCheck size={12} className="text-ok" /> : <IconCopy size={12} />}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div
+                  onMouseEnter={() => {
+                    if (hoverCloseTimerRef.current) {
+                      clearTimeout(hoverCloseTimerRef.current);
+                      hoverCloseTimerRef.current = null;
+                    }
+                  }}
+                  onMouseLeave={scheduleHoverClose}
+                  style={{ left: `${hoveredChip.left}px`, top: `${hoveredChip.top}px` }}
+                  className="popover-panel absolute z-30 flex max-w-[340px] -translate-x-1/2 -translate-y-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-[12px]"
+                >
+                  <span className="shrink-0 text-muted">
+                    <KindIcon kind={hoveredChip.kind} size={13} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-ink" title={hoveredChip.text}>
+                    {hoveredChip.text}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      aria-label={msg("复制路径")}
+                      title={msg("复制")}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void copyHoveredChip()}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                    >
+                      {copiedChip ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )
+              );
+            })()
           )}
 
           {composerDrag?.indicator && (
@@ -4241,6 +4325,19 @@ export function Composer({
             }}
             onMouseDown={handleEditorMouseDown}
             onMouseUp={refreshTrigger}
+            onDoubleClick={(event) => {
+              const chip = (event.target as HTMLElement | null)?.closest(".mention-chip") as HTMLElement | null;
+              if (!chip) return;
+              const attId = chip.dataset.attachmentId || chip.dataset.mentionId || "";
+              const att = tab.attachments.find((item) => item.id === attId);
+              if (!att) return;
+              if ((att.kind === "image" && att.data && att.mediaType) || att.kind === "video") {
+                event.preventDefault();
+                event.stopPropagation();
+                setHoveredChip(null);
+                setPreviewMediaId(att.id);
+              }
+            }}
             onFocus={() => {
               editorFocusedRef.current = true;
               saveCaretPosition();

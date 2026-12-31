@@ -9,6 +9,7 @@ import {
   formatQueuedAttachmentSummary,
   imagesToAttachments,
   normalizeAttachments,
+  reindexAttachments,
   resolveQueuedItemAttachments,
   type AttachmentItem,
   type AttachmentKind,
@@ -1207,7 +1208,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                       ? (id) =>
                           setEditing((prev) =>
                             prev
-                              ? { ...prev, attachments: prev.attachments.filter((att) => att.id !== id) }
+                              ? { ...prev, attachments: reindexAttachments(prev.attachments.filter((att) => att.id !== id)) }
                               : prev,
                           )
                       : undefined

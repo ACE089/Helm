@@ -51,6 +51,7 @@ export interface CommandError {
 export interface ImagePayload {
   mediaType: string;
   data: string;
+  label?: string;
 }
 
 export interface AuthStatus {

@@ -442,5 +442,21 @@ describe("CodeRefChip and UserBubbleContent rendering", () => {
     expect(fromPlainText).toContain("code-ref-chip");
     expect(fromPlainText).toContain("RuleChecker.java");
     expect(fromPlainText).toContain(":915-923");
+
+    // Reloaded history message with inline [图片 N] and attached media renders interactive mention chips
+    const reloadedWithImages = renderToStaticMarkup(
+      React.createElement(UserBubbleContent, {
+        text: "参考 [图片 1] 和 [图片 2]，忽略 [图片 5]",
+        media: [
+          { id: "hist-0", kind: "image", label: "图片 1", index: 1, mediaType: "image/png", data: "AAA" },
+          { id: "hist-1", kind: "image", label: "图片 2", index: 2, mediaType: "image/png", data: "BBB" },
+        ],
+        onPreviewMedia: () => {},
+      }),
+    );
+    expect(reloadedWithImages).toContain("mention-chip mention-chip--interactive");
+    expect(reloadedWithImages).toContain(">图片 1</button>");
+    expect(reloadedWithImages).toContain(">图片 2</button>");
+    expect(reloadedWithImages).toContain("忽略 [图片 5]");
   });
 });

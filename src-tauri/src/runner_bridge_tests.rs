@@ -193,6 +193,7 @@ emit({event:'result',result:{conversation_id:id,status:'SUCCESS',response:'Read 
     let image = |data: &str| ImageInput {
         media_type: "image/png".into(),
         data: data.into(),
+        label: None,
     };
     bridge.remember_images(&[image("AQ=="), image("AP9hCg==")]);
     bridge.remember_images(&[]);

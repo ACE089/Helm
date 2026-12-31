@@ -360,7 +360,7 @@ async fn antigravity_steering_keeps_the_turn_open_through_prompt_handoffs() {
             if update["content"]["text"] == "steer-hold")).await;
         assert!(h.manager.prompt("tab", "queued", &[]).await.is_err());
         assert!(!h.events().iter().any(|e| matches!(e, SessionEvent::AcpTurnEnd { .. } | SessionEvent::AcpError { .. })));
-        let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+        let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into(), label: None };
         h.manager.steer("tab", "steer-finish", &[image]).await.unwrap();
     };
     let (held, ()) = tokio::join!(held, continued);
@@ -385,7 +385,7 @@ async fn antigravity_side_chat_supports_mid_turn_steering() {
     h.manager.prompt("btw:main:side", "slow", &[]).await.unwrap();
     h.wait(0, "slow side prompt", |e| matches!(e, SessionEvent::AcpUpdate { update }
         if update["content"]["text"] == "waiting")).await;
-    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into(), label: None };
     h.manager.steer("btw:main:side", "steer-finish", &[image]).await.unwrap();
     h.wait(0, "side turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
     assert_eq!(h.events().iter().filter(|e| matches!(e, SessionEvent::AcpTurnEnd { .. })).count(), 1);
