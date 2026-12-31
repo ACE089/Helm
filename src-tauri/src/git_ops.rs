@@ -81,6 +81,7 @@ pub struct RepoFileChange {
 pub struct RepoSummary {
     pub merge_head: Option<String>,
     pub index_stamp: String,
+    pub stash_count: usize,
     pub rel_path: String,
     pub name: String,
     pub abs_path: String,
@@ -327,7 +328,7 @@ pub(crate) async fn run_git(
     run_git_impl(git_bin, cwd, &[], args, timeout).await
 }
 
-async fn run_git_impl(
+pub(crate) async fn run_git_impl(
     git_bin: &Path,
     cwd: &Path,
     extra_env: &[(&str, &std::ffi::OsStr)],
@@ -500,6 +501,14 @@ fn compute_repo_state_stamp_blocking(repo: &Path, porcelain_v2_z: &[u8]) -> Stri
     while index < tokens.len() {
         let record = tokens[index];
         index += 1;
+        // A stash can be dropped or created from another linked worktree without
+        // touching this index. Also pin confirmations to the current branch tip.
+        if record.starts_with(b"# stash ") || record.starts_with(b"# branch.oid ")
+            || record.starts_with(b"# branch.head ")
+        {
+            fnv1a_mix(&mut hash, record);
+            fnv1a_mix(&mut hash, &[0]);
+        }
         if record.is_empty() || record.starts_with(b"# ") || record.starts_with(b"! ") {
             continue;
         }
@@ -546,14 +555,14 @@ fn compute_repo_state_stamp_blocking(repo: &Path, porcelain_v2_z: &[u8]) -> Stri
     format!("{base}:{hash:016x}")
 }
 
-async fn compute_repo_state_stamp_from_porcelain_v2(repo: &Path, porcelain_v2_z: Vec<u8>) -> String {
+pub(crate) async fn compute_repo_state_stamp_from_porcelain_v2(repo: &Path, porcelain_v2_z: Vec<u8>) -> String {
     let repo_owned = repo.to_path_buf();
     tokio::task::spawn_blocking(move || compute_repo_state_stamp_blocking(&repo_owned, &porcelain_v2_z))
         .await
         .unwrap_or_else(|_| crate::git_merge::stamp(repo))
 }
 
-async fn snapshot_status(git_bin: &Path, repo: &Path) -> GitOutput {
+pub(crate) async fn snapshot_status(git_bin: &Path, repo: &Path) -> GitOutput {
     run_git(
         git_bin,
         repo,
@@ -562,6 +571,7 @@ async fn snapshot_status(git_bin: &Path, repo: &Path) -> GitOutput {
             "status",
             "--porcelain=v2",
             "--branch",
+            "--show-stash",
             "-uall",
             "-z",
         ],
@@ -594,6 +604,9 @@ pub(crate) async fn compute_repo_state_stamp(git_bin: &Path, repo: &Path) -> Str
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--show-stash",
             "-uall",
             "-z",
         ],
@@ -974,6 +987,7 @@ fn parse_numstat(output: &[u8]) -> HashMap<String, NumstatEntry> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedPorcelainStatus {
     pub(crate) branch: String,
+    stash_count: usize,
     pub(crate) detached: bool,
     pub(crate) upstream: Option<String>,
     pub(crate) has_head: bool,
@@ -999,6 +1013,7 @@ fn parse_branch_ab(record: &str) -> Option<(u32, u32)> {
 
 pub(crate) fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcelainStatus {
     let mut branch = "HEAD".to_string();
+    let mut stash_count = 0;
     let mut detached = false;
     let mut upstream: Option<String> = None;
     let mut has_head = true;
@@ -1017,6 +1032,11 @@ pub(crate) fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> P
             continue;
         }
         let record = String::from_utf8_lossy(record_bytes);
+
+        if let Some(val) = record.strip_prefix("# stash ") {
+            stash_count = val.trim().parse().unwrap_or_default();
+            continue;
+        }
 
         if let Some(val) = record.strip_prefix("# branch.oid ") {
             let trimmed = val.trim();
@@ -1173,6 +1193,7 @@ pub(crate) fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> P
 
     ParsedPorcelainStatus {
         branch,
+        stash_count,
         detached,
         upstream,
         has_head,
@@ -1293,6 +1314,7 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
         return RepoSummary {
             merge_head,
             index_stamp,
+            stash_count: 0,
             rel_path: repo.rel_path,
             name: repo.name,
             abs_path: abs_path_str,
@@ -1390,6 +1412,7 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
     RepoSummary {
         merge_head,
         index_stamp,
+        stash_count: parsed.stash_count,
         rel_path: repo.rel_path,
         name: repo.name,
         abs_path: abs_path_str,
@@ -2161,7 +2184,7 @@ pub(crate) fn non_empty_error(res: &GitOutput, fallback: &str) -> String {
     fallback.to_string()
 }
 
-async fn ensure_not_merging(git_bin: &Path, repo: &Path) -> Result<(), GitError> {
+pub(crate) async fn ensure_not_merging(git_bin: &Path, repo: &Path) -> Result<(), GitError> {
     if crate::git_merge::head(repo).is_some() || crate::git_merge::unmerged(git_bin, repo).await? {
         return Err(GitError::bad_request("请先解决冲突或完成当前合并"));
     }
@@ -2514,7 +2537,7 @@ async fn read_staged_renames(
     Ok(parse_staged_renames_from_porcelain_v2(&status_res.stdout))
 }
 
-struct TempIndexGuard(PathBuf);
+pub(crate) struct TempIndexGuard(pub(crate) PathBuf);
 
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
@@ -2523,7 +2546,7 @@ impl Drop for TempIndexGuard {
     }
 }
 
-fn new_temp_index_path() -> TempIndexGuard {
+pub(crate) fn new_temp_index_path() -> TempIndexGuard {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 

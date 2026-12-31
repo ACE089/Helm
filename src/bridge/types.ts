@@ -779,6 +779,7 @@ export type MergeRequest =
 export interface RepoSummary {
   mergeHead?: string | null;
   indexStamp?: string;
+  stashCount?: number;
   relPath: string;
   name: string;
   absPath: string;
@@ -796,6 +797,17 @@ export interface RepoSummary {
   deletions: number;
   error: string | null;
 }
+
+export interface GitStashEntry {
+  index: number;
+  oid: string;
+  subject: string;
+  timestamp: number;
+}
+
+export type GitStashRequest =
+  | { kind: "push"; stamp: string; message: string; includeUntracked: boolean; paths: string[] }
+  | { kind: "pop"; stamp: string; index: number; oid: string; keep: boolean };
 
 export type GitResetMode = "soft" | "mixed" | "hard";
 
@@ -1404,6 +1416,8 @@ export interface Bridge {
     expectedBranch?: string,
   ): Promise<GitCommitResult>;
   gitIndexStamps(cwd: string, repos: string[]): Promise<string[]>;
+  gitStashList(cwd: string, repoRelPath: string): Promise<GitStashEntry[]>;
+  gitStash(cwd: string, repoRelPath: string, request: GitStashRequest): Promise<GitActionResult>;
   gitMerge(cwd: string, repoRelPath: string, request: MergeRequest): Promise<MergeConflict | null>;
   gitSync(cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push"): Promise<GitSyncResult>;
   gitBranches(cwd: string, repoRelPath: string): Promise<GitBranchInfo>;

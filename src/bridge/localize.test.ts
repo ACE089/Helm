@@ -54,6 +54,14 @@ describe("backend messages", () => {
     // An unknown reason is passed through inside a translated wrapper.
     expect(localizeBackendMessage("Guard 闸门关闭，消息不会发出 · custom reason", "en"))
       .toBe("The Guard gate is closed. The message will not be sent · custom reason");
+    expect(
+      localizeBackendMessage(
+        "取出未完成，已保留储藏。请检查工作区：目标文件的暂存版本已变化，请先处理当前暂存的更改",
+        "en",
+      ),
+    ).toBe(
+      "Restore incomplete. The stash was kept. Check the working tree: The staged version of a target file changed. Resolve staged changes first.",
+    );
   });
 
   it("translates the gate reasons and launch errors ClaudeGuard returns", () => {

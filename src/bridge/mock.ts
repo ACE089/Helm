@@ -1,5 +1,6 @@
 import { codexOptions } from "../codex";
 import { createMockRouter } from "./mock-router";
+import { localizeBackendMessage } from "./localize";
 import { demoUsage } from "../usage-demo";
 import defaultTurn from "../fixtures/mock-claude/default.ndjson?raw";
 import editTurn from "../fixtures/mock-claude/edit.ndjson?raw";
@@ -43,6 +44,7 @@ import type {
   GitPushPreview,
   GitPushTarget,
   GitResetMode,
+  GitStashEntry,
   GitSyncResult,
   GuardStatus,
   HarnessAuthChangedPayload,
@@ -1327,6 +1329,7 @@ interface MockGitCommit {
 }
 
 interface MockGitRepo {
+  stashes?: (Omit<GitStashEntry, "index"> & { entries: MockGitEntry[] })[];
   mergeHead?: string;
   relPath: string;
   name: string;
@@ -2074,7 +2077,7 @@ export function createMockBridge(scenario: string): Bridge {
 
   const mockRepoStamp = (repo: MockGitRepo): string => {
     const sig = repo.entries.map((e) => `${e.staged ? "S" : "U"}:${e.status}:${e.path}:${e.additions}:${e.deletions}`).join("|");
-    return `${repo.branch}:${repo.mergeHead ?? ""}:${repo.commits.length}:${sig}`;
+    return `${repo.branch}:${repo.mergeHead ?? ""}:${repo.commits.length}:${repo.stashes?.length ?? 0}:${sig}`;
   };
 
   const buildSnapshot = (cwd: string): WorkspaceGitSnapshot => {
@@ -2100,6 +2103,7 @@ export function createMockBridge(scenario: string): Bridge {
           relPath: repo.relPath,
           mergeHead: repo.mergeHead,
           indexStamp: mockRepoStamp(repo),
+          stashCount: repo.stashes?.length ?? 0,
           name: repo.name,
           absPath: repo.relPath === "." ? baseCwd : `${baseCwd}/${repo.relPath}`,
           branch: repo.branch,
@@ -5101,6 +5105,47 @@ export function createMockBridge(scenario: string): Bridge {
         const repo = repos.find((r) => r.relPath === rel);
         return repo ? mockRepoStamp(repo) : "";
       });
+    },
+    gitStashList: async (cwd, rel) => {
+      const repo = getMockRepos(cwd.replace(/\/+$/, "")).find(r => r.relPath === rel);
+      if (!repo) throw new Error(localizeBackendMessage("找不到 Git 仓库"));
+      return (repo.stashes ?? []).map(({ oid, timestamp, subject }, index) =>
+        ({ oid, timestamp, subject, index }));
+    },
+    gitStash: async (cwd, rel, request) => {
+      const repo = getMockRepos(cwd.replace(/\/+$/, "")).find(r => r.relPath === rel);
+      const fail = (message: string) => ({ ok: false, message: localizeBackendMessage(message) });
+      if (!repo) return fail("找不到 Git 仓库");
+      if (repo.mergeHead || repo.entries.some(e => e.status === "conflicted")) {
+        return fail("请先解决冲突或完成当前合并");
+      }
+      if (mockRepoStamp(repo) !== request.stamp) return fail("仓库状态已变化，请刷新后重新确认");
+      const stashes = repo.stashes ??= [];
+      if (request.kind === "push") {
+        const paths = new Set(request.paths);
+        const selected = (entry: MockGitEntry) =>
+          paths.has(entry.path) && (request.includeUntracked || entry.status !== "untracked");
+        const entries = repo.entries.filter(selected);
+        if (new Set(entries.map(e => e.path)).size !== paths.size) return fail("仓库状态已变化，请刷新后重新确认");
+        if (!entries.length) return fail("没有可储藏的更改");
+        const subject = request.message.trim()
+          ? `On ${repo.branch}: ${request.message.trim()}`
+          : `WIP on ${repo.branch}: ${repo.commits[0].subject}`;
+        stashes.unshift({
+          oid: makeMockHash(`${Date.now()}:${rel}:${subject}:${request.stamp}`),
+          timestamp: Math.floor(Date.now() / 1000), subject, entries,
+        });
+        repo.entries = repo.entries.filter(e => !selected(e));
+        return { ok: true, message: localizeBackendMessage("已储藏当前更改") };
+      }
+      const stash = stashes[request.index];
+      if (!stash || stash.oid !== request.oid) return fail("储藏列表已变化，请重新选择");
+      if (stash.entries.some(e => repo.entries.some(current => e.path === current.path))) {
+        return fail("取出未完成，已保留储藏。请检查工作区：conflict");
+      }
+      repo.entries.push(...structuredClone(stash.entries));
+      if (!request.keep) stashes.splice(request.index, 1);
+      return { ok: true, message: localizeBackendMessage(request.keep ? "已取出更改并保留储藏" : "已取出储藏") };
     },
     gitMerge: async (cwd, rel, request) => {
       const repo = getMockRepos(cwd.replace(/\/+$/, "")).find(r => r.relPath === rel)!;

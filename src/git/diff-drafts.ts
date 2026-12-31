@@ -63,6 +63,13 @@ export function useDiffSources(tabId: string, cwd: string) {
     .filter((source) => source.tabId === tabId && source.cwd === cwd)));
 }
 
+// A stash can rewrite files being edited in other tabs of the same workspace.
+export function useWorkspaceDraftRepos(cwd: string) {
+  return useDiffDrafts(useShallow((state) => new Set(Object.values(state)
+    .filter(({ source }) => source.cwd === cwd)
+    .map(({ source }) => source.repoRelPath))));
+}
+
 export function beginDiffSave(key: string, draft: DiffDraft) {
   if (draft.saving || useDiffDrafts.getState()[key] !== draft) return;
   const saving = Symbol();

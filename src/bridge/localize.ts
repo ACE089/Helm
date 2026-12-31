@@ -39,11 +39,12 @@ function capture(message: string, literals: string[], names: string[]): Map<stri
   return values;
 }
 
-// The reason inside these messages comes from ClaudeGuard, whose gate reasons are listed in backend.json too.
-const guardReasonWrappers = new Set([
+// The reason inside these messages comes from ClaudeGuard or nested backend checks listed in backend.json too.
+const nestedReasonWrappers = new Set([
   "守卫闸门未开放（{reason}），已阻止启动。",
   "守卫闸门未开放（{reason}），已阻止启动 Claude Code 以防泄露。",
   "Guard 闸门关闭，消息不会发出 · {reason}",
+  "取出未完成，已保留储藏。请检查工作区：{reason}",
 ]);
 
 function translate(message: string, index: number, translateReason: boolean): string {
@@ -54,7 +55,7 @@ function translate(message: string, index: number, translateReason: boolean): st
     const values = capture(message, literals, names);
     if (!values) continue;
     if (translateReason && names.length === 1 && names[0] === "reason" &&
-        guardReasonWrappers.has(literals.join("{reason}"))) {
+        nestedReasonWrappers.has(literals.join("{reason}"))) {
       values.set("reason", translate(values.get("reason")!, index, false));
     }
     return translations[index].replace(placeholder, (token, name: string) => values.get(name) ?? token);

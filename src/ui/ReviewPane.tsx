@@ -59,6 +59,7 @@ import { GitBranchReview } from "./GitBranchReview";
 import { GitModal } from "./GitControls";
 import { GitMergeDialog } from "./GitMergeDialog";
 import { GitPushDialog } from "./GitPushDialog";
+import { GitStashButton } from "./GitStash";
 import { writeClipboardText } from "./clipboard";
 import { RecoveredMergeDrafts } from "./MergeEditor";
 import { MergePanel } from "./MergePanel";
@@ -92,7 +93,7 @@ import {
   type ChangedFileSummary,
   type FileEditOperation,
 } from "./ChangesDrawer";
-import { useDiffSources } from "../git/diff-drafts";
+import { useDiffSources, useWorkspaceDraftRepos } from "../git/diff-drafts";
 import { GitDiffViewer, InlineGitDiffPreview } from "./GitDiffViewer";
 import {
   FlatReviewFilesView,
@@ -2605,6 +2606,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         : undefined;
 
   const drafts = useDiffSources(tab.id, tab.cwd);
+  const draftRepos = useWorkspaceDraftRepos(tab.cwd);
+  const handleStashChanged = useCallback((paths: string[]) => {
+    if (activeCwdRef.current !== tab.cwd) return;
+    const affected = new Set(paths);
+    for (const path of affected) cancelCommitGeneration(tab.id, path);
+    setSelected(prev => prev && affected.has(prev.repoRelPath) ? null : prev);
+    setFocused(prev => prev && affected.has(prev.repoRelPath) ? null : prev);
+    setInlineExpandedOrder(prev => prev.filter(key => !paths.some(path => key.startsWith(reviewFileKey(path, "")))));
+    void refreshGit();
+  }, [tab.cwd, tab.id, refreshGit]);
   const draftKeys = useMemo(() => new Set(drafts.map(({ repoRelPath, file }) =>
     reviewFileKey(repoRelPath, file.path))), [drafts]);
   // Staging or externally restoring a file may remove its last working-tree
@@ -4745,6 +4756,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {liveGitScope && snapshot && snapshot.repos.length > 0 && (
+            <GitStashButton
+              key={tab.cwd}
+              cwd={tab.cwd}
+              repos={snapshot.repos}
+              disabled={Boolean(busyRepo)}
+              draftRepos={draftRepos}
+              onChanged={handleStashChanged}
+            />
+          )}
           {liveGitScope && (snapshot?.repos.length ?? 0) > 0 && (
             <button
               type="button"

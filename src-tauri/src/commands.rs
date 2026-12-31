@@ -2815,6 +2815,31 @@ pub async fn git_commit(
 }
 
 #[tauri::command]
+pub async fn git_stash_list(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+) -> Result<Vec<crate::git_stash::Entry>, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_stash::list(&git_bin, Path::new(&cwd), &repo_rel_path)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_stash(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    request: crate::git_stash::Request,
+) -> Result<GitActionResult, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_stash::execute(&git_bin, Path::new(&cwd), &repo_rel_path, request)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn git_index_stamps(
     state: State<'_, AppState>,
     cwd: String,

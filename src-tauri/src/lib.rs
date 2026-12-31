@@ -8,6 +8,7 @@ pub mod git_branches;
 mod git_blame;
 pub mod git_commits;
 pub mod git_ops;
+mod git_stash;
 mod git_merge;
 pub mod guard;
 pub mod history;
@@ -408,6 +409,8 @@ pub fn run() {
         commands::git_sync,
         commands::git_merge,
         commands::git_index_stamps,
+        commands::git_stash_list,
+        commands::git_stash,
         commands::review_capture_trees,
         commands::review_tree_diff_files,
         commands::review_tree_file_diff,
@@ -574,6 +577,8 @@ pub fn run() {
         commands::git_sync,
         commands::git_merge,
         commands::git_index_stamps,
+        commands::git_stash_list,
+        commands::git_stash,
         commands::review_capture_trees,
         commands::review_tree_diff_files,
         commands::review_tree_file_diff,

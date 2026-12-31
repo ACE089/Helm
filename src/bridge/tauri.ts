@@ -40,6 +40,7 @@ import type {
   GitPushTarget,
   GitResetMode,
   GitSyncResult,
+  GitStashEntry,
   MergeConflict,
   GuardStatus,
   HarnessAuthChangedPayload,
@@ -477,6 +478,11 @@ export function createTauriBridge(): Bridge {
         expectedBranch: expectedBranch ?? null,
       }).then(result => ({ ...result, message: localizeBackendMessage(result.message) })),
     gitIndexStamps: (cwd, repos) => invoke<string[]>("git_index_stamps", { cwd, repos }),
+    gitStashList: (cwd, repoRelPath) =>
+      invoke<GitStashEntry[]>("git_stash_list", { cwd, repoRelPath }),
+    gitStash: (cwd, repoRelPath, request) =>
+      invoke<GitActionResult>("git_stash", { cwd, repoRelPath, request })
+        .then(result => ({ ...result, message: localizeBackendMessage(result.message) })),
     gitMerge: (cwd, repoRelPath, request) =>
       invoke<MergeConflict | null>("git_merge", { cwd, repoRelPath, request }),
     gitSync: (cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push") =>
