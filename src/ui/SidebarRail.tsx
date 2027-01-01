@@ -2,6 +2,7 @@ import { useApp } from "../app-store";
 import { msg } from "../locale";
 import { projectNameOf } from "../sidebar-order";
 import { IconCompose, IconSearch, IconSettings, IconSidebar } from "./Icons";
+import { RailTooltip } from "./RailTooltip";
 import { HoverHighlight } from "./SelectionMotion";
 import { shortcutLabel } from "./shortcuts";
 import { resolvePrimaryNewChatCwd, startPrimaryNewChat } from "./sidebar-new-chat";
@@ -46,45 +47,58 @@ export function SidebarRail() {
 
       <div className="relative isolate flex flex-col items-center gap-1.5">
         <HoverHighlight />
-        <button
-          type="button"
-          onClick={() => toggleSidebarCollapsed()}
-          title={msg("展开侧边栏 ({shortcut})", { shortcut: shortcutLabel("sidebar", shortcuts) })}
-          aria-label={msg("展开侧边栏")}
-          className={railButton}
+        <RailTooltip
+          label={msg("展开侧边栏")}
+          shortcut={shortcutLabel("sidebar", shortcuts)}
         >
-          <IconSidebar size={16} />
-        </button>
+          <button
+            type="button"
+            onClick={() => toggleSidebarCollapsed()}
+            aria-label={msg("展开侧边栏 ({shortcut})", { shortcut: shortcutLabel("sidebar", shortcuts) })}
+            className={railButton}
+          >
+            <IconSidebar size={16} />
+          </button>
+        </RailTooltip>
 
         <div className="my-1 h-px w-6 shrink-0 bg-line" aria-hidden="true" />
 
-        <button
-          type="button"
-          onClick={() => void startPrimaryNewChat()}
-          title={
-            primaryNewChatCwd
-              ? msg("在 {name} 新建会话 ({shortcut})", {
-                  name: projectNameOf(primaryNewChatCwd),
-                  shortcut: shortcutLabel("new-chat", shortcuts),
-                })
-              : msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })
-          }
-          aria-label={msg("新建会话")}
-          aria-current={welcome ? "page" : undefined}
-          className="nav-row flex size-10 items-center justify-center"
+        <RailTooltip
+          label={msg("新建会话")}
+          detail={primaryNewChatCwd ? projectNameOf(primaryNewChatCwd) : undefined}
+          shortcut={shortcutLabel("new-chat", shortcuts)}
         >
-          <IconCompose size={16} />
-        </button>
+          <button
+            type="button"
+            onClick={() => void startPrimaryNewChat()}
+            aria-label={
+              primaryNewChatCwd
+                ? msg("在 {name} 新建会话 ({shortcut})", {
+                    name: projectNameOf(primaryNewChatCwd),
+                    shortcut: shortcutLabel("new-chat", shortcuts),
+                  })
+                : msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })
+            }
+            aria-current={welcome ? "page" : undefined}
+            className="nav-row flex size-10 items-center justify-center"
+          >
+            <IconCompose size={16} />
+          </button>
+        </RailTooltip>
 
-        <button
-          type="button"
-          onClick={expandAndFocusSessionSearch}
-          title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
-          aria-label={msg("搜索")}
-          className="nav-row flex size-10 items-center justify-center"
+        <RailTooltip
+          label={msg("搜索")}
+          shortcut={shortcutLabel("search", shortcuts)}
         >
-          <IconSearch size={16} />
-        </button>
+          <button
+            type="button"
+            onClick={expandAndFocusSessionSearch}
+            aria-label={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
+            className="nav-row flex size-10 items-center justify-center"
+          >
+            <IconSearch size={16} />
+          </button>
+        </RailTooltip>
 
         <TaskEntry rail />
         <ScheduleEntry rail />
@@ -97,15 +111,19 @@ export function SidebarRail() {
 
       {/* Bottom settings trigger */}
       <div className="flex shrink-0 flex-col items-center pb-3 pt-1">
-        <button
-          type="button"
-          onClick={() => setSettingsOpen(true)}
-          title={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
-          aria-label={msg("设置")}
-          className={railButton}
+        <RailTooltip
+          label={msg("设置")}
+          shortcut={shortcutLabel("settings", shortcuts)}
         >
-          <IconSettings size={16} />
-        </button>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            aria-label={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
+            className={railButton}
+          >
+            <IconSettings size={16} />
+          </button>
+        </RailTooltip>
       </div>
     </aside>
   );

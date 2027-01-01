@@ -67,6 +67,21 @@ it("clamps sidebar width updates and ignores non-finite values", () => {
   expect(useApp.getState().workspace.sidebarWidth).toBe(220);
 });
 
+it("persists grouped sidebar navigation style across layout switches", () => {
+  expect(loadWorkspaceMeta().sidebarNavStyle).toBe("inline");
+  useApp.getState().setSidebarNavStyle("rail");
+  expect(useApp.getState().workspace.sidebarNavStyle).toBe("rail");
+  expect(loadWorkspaceMeta().sidebarNavStyle).toBe("rail");
+
+  useApp.getState().setSidebarView("cards");
+  expect(loadWorkspaceMeta().sidebarNavStyle).toBe("rail");
+  useApp.getState().setSidebarView("grouped");
+  expect(useApp.getState().workspace.sidebarNavStyle).toBe("rail");
+
+  useApp.getState().setSidebarNavStyle("inline");
+  expect(loadWorkspaceMeta().sidebarNavStyle).toBe("inline");
+});
+
 describe("archiveSessions", () => {
   const tabFor = (base: TabState, id: string, sessionId: string, patch: Partial<TabState> = {}, chat: Partial<TabState["chat"]> = {}): TabState => ({
     ...base, id, cwd: "/project", live: true, ...patch,

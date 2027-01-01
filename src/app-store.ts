@@ -181,6 +181,7 @@ import {
   type SettingsSection,
   type SidebarSort,
   type SidebarTab,
+  type SidebarNavStyle,
   type SidebarView,
   type WorktreeSpace,
   type WorkspaceMeta,
@@ -921,6 +922,7 @@ export interface AppState {
   renameSession: (key: string, title: string) => void;
   setSidebarTab: (tab: SidebarTab) => void;
   setSidebarView: (view: SidebarView) => void;
+  setSidebarNavStyle: (style: SidebarNavStyle) => void;
   setSidebarSort: (sort: SidebarSort) => void;
   toggleSidebarCollapsed: () => void;
   toggleProjectCollapsed: (cwd: string) => void;
@@ -11112,6 +11114,9 @@ export const useApp = create<AppState>((set, get) => {
       if (sidebarView !== "cards") set({ sidebarProject: null });
       updateWorkspace((w) => ({ ...w, sidebarView, sidebarTab: sidebarView === "cards" ? "active" : w.sidebarTab }));
     },
+
+    setSidebarNavStyle: (sidebarNavStyle) =>
+      updateWorkspace((w) => ({ ...w, sidebarNavStyle })),
 
     setSidebarSort: (sidebarSort) => {
       if (sidebarSort === "manual") {

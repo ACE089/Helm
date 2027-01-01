@@ -102,13 +102,21 @@
   background: var(--sample-sky);
   box-shadow: inset 0 0 0 1px var(--line);
 }
-.theme-scene.sidebar-sample {
+.theme-scene.sidebar-sample,
+.theme-scene.sidebar-nav-sample {
   display: flex;
   flex-direction: column;
   justify-content: center;
   height: 126px;
   padding: 10px clamp(6px, 2cqw, 16px);
   background: var(--desk);
+}
+.theme-scene.sidebar-nav-sample-rail {
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: stretch;
+  padding: 0;
+  overflow: hidden;
 }
 .theme-choice[aria-pressed="false"]:hover .theme-scene { box-shadow: 0 0 0 1px var(--line-strong); }
 .theme-choice[aria-pressed="true"] .theme-scene {

@@ -27,7 +27,7 @@ const stateRef: {
   settingsOpen: boolean;
   recentProjects: string[];
   sessions: never[];
-  workspace: { managedProjects: string[]; worktreeSpaces: never[]; sidebarView: "grouped" };
+  workspace: { managedProjects: string[]; worktreeSpaces: never[]; sidebarView: "grouped" | "flat" | "cards"; sidebarNavStyle: "inline" | "rail" };
   harnessUsage: Record<string, undefined>;
   harnessStatuses: Record<string, { installed: boolean; version?: string; binPath?: string }>;
   harnessCatalog: Record<
@@ -89,7 +89,7 @@ const stateRef: {
   settingsOpen: true,
   recentProjects: [],
   sessions: [],
-  workspace: { managedProjects: [], worktreeSpaces: [], sidebarView: "grouped" },
+  workspace: { managedProjects: [], worktreeSpaces: [], sidebarView: "grouped", sidebarNavStyle: "inline" },
   harnessUsage: {},
   harnessStatuses: { codex: { installed: false } },
   harnessCatalog: {},
@@ -139,6 +139,7 @@ import {
 afterEach(() => {
   stateRef.settings = { ...DEFAULT_SETTINGS };
   stateRef.settingsSection = "general";
+  stateRef.workspace = { managedProjects: [], worktreeSpaces: [], sidebarView: "grouped", sidebarNavStyle: "inline" };
   stateRef.provider = null;
   stateRef.providerView = undefined;
   stateRef.guardEnabled = false;
@@ -162,6 +163,23 @@ describe("Settings UX & accessibility regressions", () => {
     expect(html).toContain('aria-label="按项目分组" aria-pressed="true"');
     expect(html).toContain('aria-label="项目卡片" aria-pressed="false"');
     expect(html).toContain('aria-label="平铺列表" aria-pressed="false"');
+    expect(html).toContain('role="group" aria-label="导航栏样式"');
+    expect(html).toContain('aria-label="顶部列表" aria-pressed="true"');
+    expect(html).toContain('aria-label="左侧图标栏" aria-pressed="false"');
+  });
+
+  it("shows grouped navigation style choices only when grouped layout is selected", () => {
+    stateRef.workspace = { ...stateRef.workspace, sidebarView: "grouped", sidebarNavStyle: "rail" };
+    const groupedRail = renderSection("appearance");
+    expect(groupedRail).toContain('role="group" aria-label="导航栏样式"');
+    expect(groupedRail).toContain('aria-label="顶部列表" aria-pressed="false"');
+    expect(groupedRail).toContain('aria-label="左侧图标栏" aria-pressed="true"');
+
+    stateRef.workspace = { ...stateRef.workspace, sidebarView: "flat", sidebarNavStyle: "rail" };
+    expect(renderSection("appearance")).not.toContain('aria-label="导航栏样式"');
+
+    stateRef.workspace = { ...stateRef.workspace, sidebarView: "cards", sidebarNavStyle: "rail" };
+    expect(renderSection("appearance")).not.toContain('aria-label="导航栏样式"');
   });
 
   it("offers opt-in archiving by inactivity in General", () => {
@@ -186,6 +204,9 @@ describe("Settings UX & accessibility regressions", () => {
 
     expect(searchSettingsSectionIds("侧边栏布局")).toContain("appearance");
     expect(searchSettingsSectionIds("项目卡片")).toContain("appearance");
+    for (const query of ["导航栏样式", "顶部列表", "左侧图标栏", "icon rail"]) {
+      expect(searchSettingsSectionIds(query), query).toContain("appearance");
+    }
   });
 
   it("renders Diff word highlight toggle in General, persists preference, and routes search keywords", () => {
@@ -626,6 +647,8 @@ describe("Settings UX & accessibility regressions", () => {
   it("renders decoupled content translation toggles with shared Google defaults in experiments", () => {
     const defaultHtml = renderSection("experiments");
     expect(defaultHtml).toContain("内容翻译");
+    expect(defaultHtml).toContain('<div class="setting-label text-ink">思考过程</div>');
+    expect(defaultHtml).toContain('<div class="setting-label text-ink">执行计划</div>');
     expect(defaultHtml).toContain('aria-label="思考过程翻译"');
     expect(defaultHtml).toContain('aria-label="执行计划翻译"');
     expect(defaultHtml).toContain('aria-label="翻译服务"');

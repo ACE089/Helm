@@ -1,4 +1,5 @@
 import { MenuPresence } from "./MenuPresence";
+import { RailTooltip } from "./RailTooltip";
 import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
 import { AutomationEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 import {
@@ -66,7 +67,11 @@ import { startColumnDrag } from "./column-drag";
 import { startListReorderDrag } from "./list-drag";
 import { useReorderMotion } from "./use-reorder-motion";
 import { isImeComposing } from "./ime";
-import { maxSidebarWidth } from "./sidebar-width";
+import {
+  GROUPED_RAIL_WIDTH,
+  maxGroupedRailContentWidth,
+  maxSidebarWidth,
+} from "./sidebar-width";
 import { HarnessUpdateCard } from "./HarnessUpdateCard";
 import { AppUpdateCard } from "./AppUpdateCard";
 import { ParticleGlyph, SidebarStatus, StatusDot } from "./SidebarStatus";
@@ -682,6 +687,7 @@ export function Sidebar() {
   const cardsLayout = workspace.sidebarView === "cards";
   const cardsView = cardsLayout && workspace.sidebarTab === "active";
   const groupedView = workspace.sidebarView === "grouped";
+  const groupedRailLayout = groupedView && workspace.sidebarNavStyle === "rail";
   const {
     openSession,
     selectTab,
@@ -730,7 +736,13 @@ export function Sidebar() {
   const [deleting, setDeleting] = useState(false);
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
-  const sidebarWidth = Math.min(dragWidth ?? workspace.sidebarWidth, maxSidebarWidth(windowWidth));
+  const contentMaxWidth = groupedRailLayout
+    ? maxGroupedRailContentWidth(windowWidth)
+    : maxSidebarWidth(windowWidth);
+  const sidebarWidth = Math.min(dragWidth ?? workspace.sidebarWidth, contentMaxWidth);
+  const totalSidebarWidth = groupedRailLayout
+    ? Math.min(windowWidth, sidebarWidth + GROUPED_RAIL_WIDTH)
+    : sidebarWidth;
 
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
@@ -1585,24 +1597,11 @@ export function Sidebar() {
     );
   };
 
-  return (
-    <aside style={{ width: sidebarWidth }} data-view={workspace.sidebarView} className="workspace-sidebar relative flex h-full shrink-0 flex-col bg-transparent">
-      {/* Top drag header */}
-      <div data-tauri-drag-region className="flex h-10 shrink-0 items-center justify-end px-2.5">
-        <button
-          type="button"
-          onClick={toggleSidebarCollapsed}
-          title={msg("收起侧边栏 ({shortcut})", { shortcut: shortcutLabel("sidebar", shortcuts) })}
-          aria-label={msg("收起侧边栏")}
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
-        >
-          <IconSidebar size={15} />
-        </button>
-      </div>
-
-      <div className="sidebar-nav relative z-10 flex flex-col gap-0.5 px-2.5 pb-2">
-        <HoverHighlight />
-        {!cardsLayout && (
+  const sidebarMainColumn = (
+    <>
+      <div className={`sidebar-nav relative z-10 flex flex-col gap-0.5 ${groupedRailLayout ? "px-2 pb-1.5 pt-0.5" : "px-2.5 pb-2"}`}>
+        {!groupedRailLayout && <HoverHighlight />}
+        {!cardsLayout && !groupedRailLayout && (
         <div ref={newMenuRef} className="relative">
           <div className="nav-row group/new flex items-center" data-active={welcome || undefined}>
             <button
@@ -1702,7 +1701,7 @@ export function Sidebar() {
             <UsageEntry />
             <AutomationEntry />
           </div>
-        ) : (
+        ) : !groupedRailLayout ? (
           <>
             <TaskEntry />
             <ScheduleEntry />
@@ -1762,10 +1761,10 @@ export function Sidebar() {
               )}
             </div>
           </>
-        )}
+        ) : null}
 
         {!cardsLayout && (
-        <div className="seg-track mt-2 grid grid-cols-3">
+        <div className={`seg-track grid grid-cols-3 ${groupedRailLayout ? "" : "mt-2"}`}>
           <SelectionThumb value={workspace.sidebarTab} />
           {getSidebarTabs().map((tab) => {
             const active = workspace.sidebarTab === tab.id;
@@ -1922,7 +1921,7 @@ export function Sidebar() {
               </div>
           </div>
         </div>
-        {cardsLayout && searchVisible && (
+        {(cardsLayout || groupedRailLayout) && searchVisible && (
           <div
             onBlur={(event) => {
               const next = event.relatedTarget;
@@ -2880,10 +2879,11 @@ export function Sidebar() {
       )}
 
       {/* Bottom footer */}
-      <div className="sidebar-footer flex flex-col gap-0.5 px-2.5 py-2">
+      <div className={`sidebar-footer flex flex-col gap-0.5 py-2 ${groupedRailLayout ? "px-2" : "px-2.5"}`}>
         <AppUpdateCard />
         <HarnessUpdateCard />
         <SidebarQuota />
+        {!groupedRailLayout && (
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -2916,13 +2916,158 @@ export function Sidebar() {
             )}
           </button>
         </div>
+        )}
       </div>
+    </>
+  );
+
+  return (
+    <aside
+      style={{ width: totalSidebarWidth }}
+      data-view={workspace.sidebarView}
+      data-nav-style={groupedView ? workspace.sidebarNavStyle : undefined}
+      className="workspace-sidebar relative flex h-full shrink-0 flex-col bg-transparent"
+    >
+      {/* Top drag header */}
+      <div data-tauri-drag-region className="flex h-10 shrink-0 items-center justify-end px-2.5">
+        <button
+          type="button"
+          onClick={toggleSidebarCollapsed}
+          title={msg("收起侧边栏 ({shortcut})", { shortcut: shortcutLabel("sidebar", shortcuts) })}
+          aria-label={msg("收起侧边栏")}
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
+        >
+          <IconSidebar size={15} />
+        </button>
+      </div>
+
+      {groupedRailLayout ? (
+        <div className="flex min-h-0 flex-1">
+          <nav
+            aria-label={msg("侧边栏导航")}
+            className="sidebar-icon-rail relative flex w-[50px] shrink-0 flex-col items-center border-r border-line pb-2.5 pt-0.5"
+          >
+            <div className="relative isolate flex flex-col items-center gap-1">
+              <HoverHighlight />
+              <RailTooltip
+                label={msg("新建会话")}
+                shortcut={shortcutLabel("new-chat", shortcuts)}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setSearchOpen(false);
+                    void startPrimaryNewChat();
+                  }}
+                  aria-label={
+                    primaryNewChatCwd
+                      ? msg("在 {name} 新建会话 ({shortcut})", {
+                          name: projectLabel(primaryNewChatCwd),
+                          shortcut: shortcutLabel("new-chat", shortcuts),
+                        })
+                      : msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })
+                  }
+                  aria-current={welcome ? "page" : undefined}
+                  className="nav-row flex size-9 shrink-0 items-center justify-center"
+                >
+                  <IconCompose size={16} />
+                </button>
+              </RailTooltip>
+              <RailTooltip
+                label={msg("搜索")}
+                shortcut={shortcutLabel("search", shortcuts)}
+              >
+                <button
+                  type="button"
+                  ref={searchTriggerRef}
+                  data-session-search-trigger
+                  onClick={() => {
+                    if (searchVisible && !query) setSearchOpen(false);
+                    else openSearch();
+                  }}
+                  aria-label={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
+                  aria-expanded={searchVisible}
+                  aria-pressed={searchVisible}
+                  className="nav-row flex size-9 shrink-0 items-center justify-center"
+                >
+                  <IconSearch size={16} />
+                </button>
+              </RailTooltip>
+              <TaskEntry rail="compact" />
+              <ScheduleEntry rail="compact" />
+              <UsageEntry rail="compact" />
+              <AutomationEntry rail="compact" />
+            </div>
+
+            <div data-tauri-drag-region className="min-h-4 w-full flex-1" />
+
+            <div className="relative isolate flex shrink-0 flex-col items-center gap-1">
+              <HoverHighlight />
+              <RailTooltip
+                label={
+                  problems.length
+                    ? problems.some((p) => p.status === "incompatible")
+                      ? msg("插件需更新")
+                      : msg("插件异常")
+                    : msg("运行环境插件")
+                }
+                detail={problems.length ? problems.map((p) => p.name).join(" · ") : undefined}
+              >
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true, "harness-plugins")}
+                  aria-label={
+                    problems.length
+                      ? problems.some((p) => p.status === "incompatible")
+                        ? msg("插件需更新")
+                        : msg("插件异常")
+                      : msg("运行环境插件")
+                  }
+                  className={`nav-row relative flex size-9 shrink-0 items-center justify-center ${
+                    problems.length ? "text-warn hover:text-warn" : ""
+                  }`}
+                >
+                  <HarnessIcon id="plugin.settings" size={16} />
+                  {problems.length > 0 && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-1.5 top-1.5 size-2 rounded-full bg-warn ring-2 ring-desk"
+                    />
+                  )}
+                </button>
+              </RailTooltip>
+              <RailTooltip
+                label={msg("设置")}
+                shortcut={shortcutLabel("settings", shortcuts)}
+              >
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  aria-label={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
+                  className="nav-row flex size-9 shrink-0 items-center justify-center"
+                >
+                  <IconSettings size={16} />
+                </button>
+              </RailTooltip>
+            </div>
+          </nav>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {sidebarMainColumn}
+          </div>
+        </div>
+      ) : (
+        sidebarMainColumn
+      )}
+
       <div
         role="separator"
         aria-orientation="vertical"
         aria-label={msg("调整侧边栏宽度")}
         onMouseDown={(event) => {
-          const max = maxSidebarWidth(window.innerWidth);
+          const max = groupedRailLayout
+            ? maxGroupedRailContentWidth(window.innerWidth)
+            : maxSidebarWidth(window.innerWidth);
           startColumnDrag(event, {
             startWidth: sidebarWidth,
             direction: 1,

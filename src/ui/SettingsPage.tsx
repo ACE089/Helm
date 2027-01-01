@@ -331,17 +331,11 @@ function TranslationSettingsCard() {
     : custom ? msg("独立调用所选模型，不会切换聊天模型。")
     : msg("无需 API Key，匿名服务高频请求可能受限。");
   const destinationLabel = custom ? profile?.host ?? "" : services[provider];
-  const modeBadge = "rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-normal text-muted";
 
   return (
     <SettingCard>
       <SettingRow
-        title={
-          <span className="inline-flex items-center gap-2">
-            <span>{msg("思考过程")}</span>
-            <span className={modeBadge}>{msg("自动")}</span>
-          </span>
-        }
+        title={msg("思考过程")}
         description={msg("实时翻译展开的思考内容，可随时查看原文。")}
         control={
           <SettingSwitch
@@ -356,12 +350,7 @@ function TranslationSettingsCard() {
         }
       />
       <SettingRow
-        title={
-          <span className="inline-flex items-center gap-2">
-            <span>{msg("执行计划")}</span>
-            <span className={modeBadge}>{msg("手动")}</span>
-          </span>
-        }
+        title={msg("执行计划")}
         description={msg("在执行计划卡片右上角显示「翻译」，点击后按需翻译步骤与说明。")}
         control={
           <SettingSwitch
@@ -660,7 +649,7 @@ function buildSettingsSections(): {
       label: msg("外观"),
       subtitle: msg("设置主题、侧边栏布局、字体和输入框天气，更改立即生效"),
       keywords:
-        "侧边栏 布局 项目卡片 头像 平铺列表 按项目分组 sidebar layout cards avatar サイドバー 사이드바 界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " +
+        "侧边栏 布局 导航栏样式 顶部列表 左侧图标栏 图标栏 项目卡片 头像 平铺列表 按项目分组 sidebar layout navigation style top list left icon rail cards avatar サイドバー ナビゲーション 上部リスト 左アイコンバー 사이드바 내비게이션 상단 목록 왼쪽 아이콘 바 界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " +
         [...UI_FONTS, ...CODE_FONTS].map((f) => f.label).join(" "),
       icon: <IconAppearance size={15} />,
     },

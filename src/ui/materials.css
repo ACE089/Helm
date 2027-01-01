@@ -940,10 +940,13 @@
 }
 
 /* Rail notification badges float cleanly without opaque desk halo */
-[data-material="glass"] .workspace-sidebar-rail .bg-desk {
+[data-material="glass"] :is(.workspace-sidebar-rail, .sidebar-icon-rail) .bg-desk {
   background-color: var(--surface-elevated);
   --tw-ring-color: transparent;
   box-shadow: 0 0 0 0.5px var(--glass-edge), 0 2px 6px var(--glass-depth);
+}
+[data-material="glass"] .sidebar-icon-rail .ring-desk {
+  --tw-ring-color: transparent;
 }
 
 /* ============================================================================

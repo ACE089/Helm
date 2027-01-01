@@ -212,7 +212,11 @@ export function IconUsage(props: IconProps) {
 export function IconAutomation(props: IconProps) {
   return (
     <Svg {...props}>
-      <path d="M13.25 3.5 5.5 13.25h5.75l-.5 7.25 7.75-9.75h-5.75l.5-7.25Z" />
+      <path d="M11.5 19.25H6.5a3.25 3.25 0 0 1-3.25-3.25V7.5A3.25 3.25 0 0 1 6.5 4.25h11a3.25 3.25 0 0 1 3.25 3.25v3.25" />
+      <path d="m7 8.25 2.5 2.25L7 12.75" />
+      <path d="M11.5 10.5h4.75" />
+      <path d="M7 15.75h3.25" />
+      <path d="M14.75 14.35a.65.65 0 0 1 .98-.56l4.42 2.68a.65.65 0 0 1 0 1.12l-4.42 2.68a.65.65 0 0 1-.98-.56v-5.36Z" />
     </Svg>
   );
 }

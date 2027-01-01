@@ -295,6 +295,7 @@ export function saveAcpModelThoughts(thoughts: AcpModelThoughts): void {
 export type SidebarTab = "active" | "archived" | "projects";
 export type SettingsSection = "general" | "experiments" | "appearance" | "tasks" | "skills" | "harness-plugins" | BuiltinHarnessId;
 export type SidebarView = "grouped" | "flat" | "cards";
+export type SidebarNavStyle = "inline" | "rail";
 export type SidebarSort = "recent" | "manual";
 
 export interface WorktreeSpace {
@@ -321,6 +322,7 @@ export interface WorkspaceMeta {
   collapsedProjects: string[];
   sidebarTab: SidebarTab;
   sidebarView: SidebarView;
+  sidebarNavStyle: SidebarNavStyle;
   sidebarSort: SidebarSort;
   manualOrder: string[];
   manualProjectOrder: string[];
@@ -347,6 +349,7 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   collapsedProjects: [],
   sidebarTab: "active",
   sidebarView: "grouped",
+  sidebarNavStyle: "inline",
   sidebarSort: "manual",
   manualOrder: [],
   manualProjectOrder: [],
@@ -548,6 +551,7 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
       collapsedProjects: Array.isArray(parsed.collapsedProjects) ? parsed.collapsedProjects : [],
       sidebarTab: parsed.sidebarTab === "archived" || parsed.sidebarTab === "projects" ? parsed.sidebarTab : "active",
       sidebarView: parsed.sidebarView === "flat" || parsed.sidebarView === "cards" ? parsed.sidebarView : "grouped",
+      sidebarNavStyle: parsed.sidebarNavStyle === "rail" ? "rail" : "inline",
       sidebarSort: parsed.sidebarSort === "recent" ? "recent" : "manual",
       manualOrder: Array.isArray(parsed.manualOrder)
         ? parsed.manualOrder.filter((id): id is string => typeof id === "string" && id.length > 0)

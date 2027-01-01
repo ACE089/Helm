@@ -111,6 +111,7 @@
   outline: 2px solid color-mix(in srgb, var(--blue) 65%, transparent);
   outline-offset: -2px;
 }
+.sidebar-footer:empty { display: none; }
 .sidebar-footer::before {
   content: "";
   height: 1px;
@@ -518,4 +519,77 @@ body[data-helm-dragging="true"] .hover-highlight { opacity: 0; }
   border-radius: 99px;
   background: currentColor;
   opacity: 0.54;
+}
+
+/* Delayed floating tooltip for sidebar icon rails (grouped left rail & collapsed rail). */
+.rail-tooltip {
+  --rail-tip-bg: #1c1e23;
+  --rail-tip-ink: #f8f9fb;
+  --rail-tip-muted: rgb(248 249 251 / 0.62);
+  --rail-tip-border: rgb(255 255 255 / 0.08);
+  --rail-tip-shadow: 0 6px 20px -4px rgb(0 0 0 / 0.28), 0 2px 6px -1px rgb(0 0 0 / 0.16);
+  position: fixed;
+  z-index: 60;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(260px, calc(100vw - 80px));
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--rail-tip-bg);
+  color: var(--rail-tip-ink);
+  font-size: calc(var(--ui-size) - 1px);
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: inset 0 0 0 0.5px var(--rail-tip-border), var(--rail-tip-shadow);
+  transform: translate3d(0, -50%, 0);
+}
+[data-theme="dark"] .rail-tooltip {
+  --rail-tip-bg: #2c2e36;
+  --rail-tip-ink: #f5f6f8;
+  --rail-tip-muted: rgb(245 246 248 / 0.6);
+  --rail-tip-border: rgb(255 255 255 / 0.14);
+  --rail-tip-shadow: 0 8px 24px -4px rgb(0 0 0 / 0.52), 0 2px 8px -1px rgb(0 0 0 / 0.34);
+}
+.rail-tooltip-caret {
+  position: absolute;
+  left: -5.5px;
+  top: 50%;
+  width: 7px;
+  height: 10px;
+  transform: translateY(-50%);
+  color: var(--rail-tip-bg);
+  filter: drop-shadow(-0.6px 0 0 var(--rail-tip-border));
+}
+.rail-tooltip-detail {
+  color: var(--rail-tip-muted);
+  font-weight: 400;
+}
+.rail-tooltip-kbd {
+  margin-left: 2px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / 0.11);
+  color: var(--rail-tip-muted);
+  font-family: var(--font-sans);
+  font-size: calc(var(--ui-size) - 2px);
+  font-weight: 450;
+  line-height: 1.2;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rail-tooltip {
+    animation: rail-tooltip-in 125ms var(--ease-out);
+  }
+}
+@keyframes rail-tooltip-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-4px, -50%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, -50%, 0);
+  }
 }
