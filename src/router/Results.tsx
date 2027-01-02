@@ -1,6 +1,7 @@
 import { memo, useState } from "react";
 import { canRunWorker, useApp } from "../app-store";
-import { attachmentDisplayLabel } from "../chat/composer-model";
+import { attachmentDisplayLabel, attachmentsToUserImages } from "../chat/composer-model";
+import type { UserImage } from "../chat/types";
 import { harnessLabel, type HarnessId } from "../harness";
 import { msg, useUiLanguage } from "../locale";
 import { useReviewStore } from "../review/store";
@@ -12,10 +13,12 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconClock,
+  IconImage,
   IconRouter,
   IconSparkles,
   IconTarget,
 } from "../ui/Icons";
+import { UserImageLightbox } from "../ui/MediaPreview";
 import { ScheduleEditor, ruleLabel, scheduleDate, type ScheduleSeed } from "../ui/ScheduleEditor";
 import { scheduleRuntime } from "../ui/ScheduleRuntimePicker";
 import { findSummary, findTab, openReference, resolveWorkerSelection, sameTarget, workspaces } from "./catalog";
@@ -301,6 +304,12 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
             {projectName(job.cwd)} · {agent}
           </span>
         )}
+        {!!job.imageCount && !removed && (
+          <span className="inline-flex shrink-0 items-center gap-1 text-ui-xs text-muted"
+            title={imageLabel(job.imageCount)} aria-label={imageLabel(job.imageCount)}>
+            <IconImage size={13} />{job.imageCount}
+          </span>
+        )}
         <span className={"shrink-0 whitespace-nowrap text-ui-xs font-medium " + tone}>{jobStatusLabel(job.status)}</span>
         {detail && !removed && available && (
           <TargetButton
@@ -445,7 +454,7 @@ export function ReportHeader({ row }: { row: Exchange }) {
         className={action + " ml-auto"}
         disabled={!available || busy}
         title={msg("把这次派发的结果交给 Router 模型总结")}
-        onClick={() => void sendRouter("请帮我总结这次派发「" + row.prompt.slice(0, 64) + "」", row)}
+        onClick={() => void sendRouter("请帮我总结这次派发「" + (row.prompt.slice(0, 64) || (row.images?.length ? imageLabel(row.images.length) : "")) + "」", row)}
       >
         <IconSparkles size={13} />
         {msg("帮我总结")}
@@ -454,10 +463,61 @@ export function ReportHeader({ row }: { row: Exchange }) {
   );
 }
 
+function imageLabel(count: number) {
+  return count === 1 ? msg("已附带 1 张图片") : msg("已附带 {count} 张图片", { count });
+}
+
+const ImageStrip = memo(function ImageStrip({ images, align = "end" }: { images: UserImage[]; align?: "start" | "end" }) {
+  useUiLanguage();
+  const [preview, setPreview] = useState<number>();
+  if (!images.length) return null;
+  return (
+    <div className={`flex max-w-full flex-wrap ${align === "start" ? "justify-start" : "justify-end"} gap-2`}>
+      {images.map((image, index) => (
+        <button type="button" key={image.id} title={msg("点击查看大图")} onClick={() => setPreview(index)}
+          className="relative cursor-zoom-in rounded-xl focus-visible:outline-blue" aria-label={msg("图片 {index}", { index: index + 1 })}>
+          <img src={`data:${image.mediaType};base64,${image.data}`} alt={msg("图片 {index}", { index: index + 1 })}
+            className="continuous-media h-24 w-32 rounded-xl border border-line bg-user-bubble object-contain" />
+          {images.length > 1 && <span aria-hidden="true" className="absolute bottom-1 right-1 rounded-full bg-black/70 px-1.5 text-ui-xs text-white">{index + 1}</span>}
+        </button>
+      ))}
+      {preview !== undefined && <UserImageLightbox images={images} index={preview}
+        onChangeIndex={setPreview} onClose={() => setPreview(undefined)} />}
+    </div>
+  );
+});
+
+function imageDeliveryLabel(row: Exchange) {
+  if (row.imageDelivery === "sent") return msg("已发给 Router");
+  if (!row.finished) return msg("正在发给 Router");
+  return row.imageDelivery === "sending" ? msg("发送结果未确认") : msg("未发给 Router");
+}
+
+function RequestMessage({ row }: { row: Exchange }) {
+  return (
+    <div className="flex flex-col items-end gap-1.5">
+      {!!row.images?.length && (
+        <>
+          <ImageStrip images={row.images} />
+          <span role="status" className="text-ui-xs text-muted">
+            {imageLabel(row.images.length)} · {imageDeliveryLabel(row)}
+          </span>
+        </>
+      )}
+      {!!row.scheduledAttachmentCount && (
+        <span className="text-ui-xs text-muted">
+          {msg("{count} 个定时附件，未发给 Router", { count: row.scheduledAttachmentCount })}
+        </span>
+      )}
+      {row.prompt && <p className={bubble}>{row.prompt}</p>}
+    </div>
+  );
+}
+
 export function Report({ row }: { row: Exchange }) {
   return (
     <div className="mx-auto max-w-[780px] space-y-5">
-      <p className={bubble}>{row.prompt}</p>
+      <RequestMessage row={row} />
       <Batch row={row} detail />
     </div>
   );
@@ -498,6 +558,7 @@ function ScheduleProposal({ id, proposal }: { id: string; proposal: DispatchProp
         <span className="truncate">{[target.cwd, proposal.model, proposal.effort].filter(Boolean).join(" · ")}</span>
       </div>
       <p className={prose + " max-h-48 overflow-y-auto border-l-2 border-blue/50 pl-3 leading-relaxed"}>{message}</p>
+      {!!attachments?.length && <ImageStrip images={attachmentsToUserImages(attachments)} align="start" />}
       {!!attachments?.length && <p className="truncate text-ui-sm text-muted">{attachments.map(attachmentDisplayLabel).join(" · ")}</p>}
       <div className="flex items-center justify-end gap-1.5 pt-1">
         <button type="button" disabled={busy} className={action} onClick={() => dismiss()}>{msg("取消")}</button>
@@ -524,7 +585,7 @@ function ProposalItem({ proposal }: { proposal: DispatchProposal }) {
   );
 }
 
-function Proposal({ id, proposals }: { id: string; proposals: DispatchProposal[] }) {
+function Proposal({ id, proposals, images }: { id: string; proposals: DispatchProposal[]; images?: UserImage[] }) {
   useUiLanguage();
   const busy = useRouter((s) => !!s.busy);
   if (proposals.some(p => p.schedule)) {
@@ -532,6 +593,11 @@ function Proposal({ id, proposals }: { id: string; proposals: DispatchProposal[]
   }
   return (
     <div className="router-proposal-card rounded-xl p-3.5 text-ui">
+      {!!images?.length && (
+        <p className="mb-2 flex items-center gap-1 text-ui-xs text-muted">
+          <IconImage size={13} />{msg("每个目标将收到本轮的全部图片（{count} 张）", { count: images.length })}
+        </p>
+      )}
       <ul className="divide-y divide-line">
         {proposals.map(proposal => <ProposalItem key={proposal.target.id} proposal={proposal} />)}
       </ul>
@@ -569,7 +635,7 @@ export const ConversationRow = memo(function ConversationRow({ row }: { row: Exc
   const lang = useUiLanguage();
   return (
     <div className="space-y-3">
-      <p className={bubble}>{row.prompt}</p>
+      <RequestMessage row={row} />
       {(row.answer || row.error || row.jobs.length > 0 || !!row.proposals?.length || !!row.scheduledTitles?.length) && (
         <div data-answer className="flex items-center gap-2 pt-2 text-ui-sm text-muted">
           <AgentIcon id={row.harness} size={16} />
@@ -593,7 +659,7 @@ export const ConversationRow = memo(function ConversationRow({ row }: { row: Exc
           </button>
         </div>
       )}
-      {!!row.proposals?.length && <Proposal id={row.id} proposals={row.proposals} />}
+      {!!row.proposals?.length && <Proposal id={row.id} proposals={row.proposals} images={row.images} />}
       {!!row.scheduledTitles?.length && (
         <button type="button" className={action + " max-w-full"} onClick={() => useApp.getState().showSchedules()}>
           <IconClock size={13} />

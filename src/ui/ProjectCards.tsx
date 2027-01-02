@@ -140,7 +140,7 @@ function CardFaceContent({ card, name, avatar }: {
         {kind === "archived" ? <IconArchive size={13.5} /> : <IconLayers size={14} />}
       </span>}
     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-      <span className="truncate text-ui font-semibold leading-snug">{name}</span>
+      <span className="project-card-name truncate text-ui font-semibold leading-snug">{name}</span>
       <span className="sidebar-time project-card-stats flex min-w-0 items-center gap-1 text-muted">
         <span className="project-total truncate">{countLabel}</span>
         <span className="project-total-short items-center gap-0.5"><IconSideChat size={11} />{count}</span>
@@ -150,7 +150,7 @@ function CardFaceContent({ card, name, avatar }: {
             : status === "unread" || status === "error"
               ? <StatusDot tone={status} size={7} />
               : <span className="size-1.5 rounded-full bg-warn" />}
-          {summary.count}
+          <span className="project-status-count">{summary.count}</span>
         </span>}
       </span>
     </span>

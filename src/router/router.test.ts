@@ -494,4 +494,67 @@ describe("Router in Task Center",()=>{
     })),wait);
     await vi.waitFor(()=>expect(last().jobs[0].status).toBe("done"),wait);
   });
+
+  const screenshot = { id: "screen", name: "private.png", path: "/example/private.png", index: 1,
+    kind: "image" as const, mediaType: "image/png", data: "c2NyZWVu" };
+
+  it("sends ordered images to Router and waits for approval before forwarding to a named workspace", async () => {
+    setRouterModel("codex");
+    const items = [screenshot, { ...screenshot, id: "detail", index: 2, data: "ZGV0YWls" }];
+    const prompt = "请在 app 新建任务，检查两张截图";
+    useRouter.setState({ draftAttachments: items });
+    await sendRouter(prompt);
+    const payload = items.map(({ mediaType, data, index }) => ({ mediaType, data, label: "[图片 " + index + "]" }));
+    expect(workerCalls.mock.calls.at(-1)).toEqual([expect.stringMatching(/^router:/), expect.stringContaining(prompt), payload, "dispatch"]);
+    expect(last().imageDelivery).toBe("sent");
+    expect(JSON.stringify(last().images)).not.toContain(screenshot.name);
+    expect(useRouter.getState().draftAttachments).toEqual([]);
+    expect(last().jobs).toEqual([]);
+    expect(last().proposals).toHaveLength(1);
+    decideProposal(last().id, true);
+    const job = last().jobs[0];
+    expect(job.imageCount).toBe(2);
+    await vi.waitFor(() => expect(last().jobs[0].status).toBe("done"), wait);
+    expect(workerCalls).toHaveBeenCalledWith(job.tabId, prompt, payload);
+    await sendRouter("继续检查");
+    await vi.waitFor(() => expect(last().jobs[0].status).toBe("done"), wait);
+    expect(workerCalls).toHaveBeenCalledWith(job.tabId, "继续检查", []);
+  });
+
+  it("restores failed images without marking delivery and supports image-only Claude turns", async () => {
+    setRouterModel("claude");
+    useRouter.setState({ draftAttachments: [screenshot] });
+    const before = cli.mock.calls.length;
+    const pending = sendRouter("");
+    stopRouter();
+    await pending;
+    expect(last().imageDelivery).toBeUndefined();
+    expect(cli.mock.calls).toHaveLength(before);
+    expect(useRouter.getState().draftAttachments[0].data).toBe(screenshot.data);
+    cli.mockRejectedValueOnce(new Error("offline"));
+    await sendRouter("");
+    expect(last().error).toBe("offline");
+    expect(last().imageDelivery).toBe("sending");
+    expect(useRouter.getState().draftAttachments[0].data).toBe(screenshot.data);
+    await sendRouter("");
+    expect(last().imageDelivery).toBe("sent");
+    expect(last().answer).toContain("已收到 1 张图片");
+    expect(cli.mock.calls.at(-1)?.[2]).toEqual([{ mediaType: screenshot.mediaType, data: screenshot.data }]);
+    expect(useRouter.getState().draftAttachments).toEqual([]);
+  });
+
+  it("keeps image-only schedules local across clarification", async () => {
+    useRouter.setState({ draftAttachments: [screenshot] });
+    await sendRouter("帮我定时发送");
+    expect(last().scheduledAttachmentCount).toBe(1);
+    expect(last().images).toBeUndefined();
+    expect(cli.mock.calls.at(-1)?.[2]).toEqual([]);
+    await sendRouter("请在 app 新建任务检查这个问题");
+    expect(cli.mock.calls.at(-1)?.[2]).toEqual([]);
+    expect(last().jobs).toEqual([]);
+    await sendRouter("每天 09:00 让 Codex 在 app 发送「检查截图」");
+    expect(last().proposals?.[0].attachments).toEqual([screenshot]);
+    expect(cli.mock.calls.at(-1)?.[2]).toEqual([]);
+    decideProposal(last().id, false);
+  });
 });

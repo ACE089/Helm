@@ -86,6 +86,8 @@ function AgentIcon({ id }: { id: TabState["harness"] }) {
   return <HarnessIcon id={id} size={14} className="inline-block shrink-0 align-[-2px]" />;
 }
 
+// Balance the compact title against the taller action row.
+const compactTaskPadding = "px-3.5 pt-3 pb-2";
 const iconButton =
   "inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45";
 const action =
@@ -174,7 +176,9 @@ function AgentTile({
     <span
       aria-hidden="true"
       data-tone={tone}
-      className={`task-agent-tile relative mt-0.5 inline-flex shrink-0 items-center justify-center ${
+      className={`task-agent-tile relative inline-flex shrink-0 items-center justify-center ${
+        compact && !terminal ? "mt-1.5" : "mt-0.5"
+      } ${
         compact ? "size-8 rounded-[9px]" : "size-9 rounded-[10px]"
       }`}
     >
@@ -1102,7 +1106,7 @@ function TaskRow({
       data-bound={bound ? "true" : undefined}
       data-compact={compact ? "true" : undefined}
       className={`task-card group/task relative rounded-[14px] text-ui focus:outline-none ${
-        compact ? "px-3.5 py-2.5" : detailed ? "px-4 py-3.5" : "px-4 pb-2.5 pt-3"
+        compact ? compactTaskPadding : detailed ? "px-4 py-3.5" : "px-4 pb-2.5 pt-3"
       }`}
     >
       {compact ? (
@@ -2094,7 +2098,7 @@ function CompletedRow({
     <article
       data-compact={compact ? "true" : undefined}
       className={`task-card relative rounded-[14px] text-ui ${
-        compact ? "px-3.5 py-2.5" : density === "detailed" ? "px-4 py-3.5" : "px-4 pb-2.5 pt-3"
+        compact ? compactTaskPadding : density === "detailed" ? "px-4 py-3.5" : "px-4 pb-2.5 pt-3"
       }`}
     >
       {compact ? (

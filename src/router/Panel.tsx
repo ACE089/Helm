@@ -9,7 +9,7 @@ import { useScheduleAttachments } from "../ui/ScheduleAttachments";
 import { SettingSelect } from "../ui/SettingSelect";
 import { isImeComposing, useImeGuard } from "../ui/ime";
 import { modelsFor, openReference } from "./catalog";
-import { newRouterConversation, previewTitles, respondRouter, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
+import { newRouterConversation, previewTitles, respondRouter, scheduleAttachmentsOnly, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
 import { effortOptionsFor, resolveRouterEffort } from "./effort";
 import { configure, loadOlder, pagedEntries, updateDraftAttachments, useRouter, type Exchange } from "./ledger";
 import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader, useReferenceAvailable, useReferenceTitle } from "./Results";
@@ -409,11 +409,13 @@ function Transcript({ selected }: { selected?: Exchange }) {
 }
 
 export function RouterPanel() {
-  const { expanded, prefs, draft, draftAttachments, busy, loaded, issue, entries, report, titlePreview } = useRouter();
+  const { expanded, prefs, draft, draftAttachments, scheduleOnly, busy, loaded, issue, entries, report, titlePreview } = useRouter();
   const { onCompositionStart, onCompositionEnd, isImeEvent } = useImeGuard();
   const input = useRef<HTMLTextAreaElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
   const attachments = useScheduleAttachments(sectionRef, draftAttachments, updateDraftAttachments);
+  const timed = draftAttachments.length > 0 && scheduleAttachmentsOnly(draft, draftAttachments);
+  const hasContent = !!draft.trim() || (!!draftAttachments.length && !timed && !scheduleOnly);
   const ready = !!prefs.path;
   const bound = prefs.bound;
   const boundTitle = useReferenceTitle(bound);
@@ -440,7 +442,7 @@ export function RouterPanel() {
   const setup = () => useRouter.setState({ setup: true });
   const send = () => {
     if (!ready) return setup();
-    if (draft.trim() && !busy && !attachments.pending) void sendRouter(draft);
+    if (hasContent && !busy && !attachments.pending) void sendRouter(draft);
   };
   useLayoutEffect(() => {
     const el = input.current;
@@ -472,7 +474,7 @@ export function RouterPanel() {
   ) : (
     <button
       type="button"
-      disabled={!loaded || !draft.trim() || attachments.pending}
+      disabled={!loaded || !hasContent || attachments.pending}
       onClick={send}
       aria-label={msg("发送给 Router")}
       title={msg("发送 (Enter)")}
@@ -484,6 +486,7 @@ export function RouterPanel() {
   return (
     <section ref={sectionRef} aria-label={msg("Router 主会话")} data-expanded={expanded}
       data-queued-edit-drop={ready && !titlePreview ? "router-schedule" : undefined}
+      onDragOver={ready && !titlePreview ? attachments.onDragOver : undefined}
       onDrop={ready && !titlePreview ? attachments.onDrop : undefined}
       className="router-panel flex min-h-0 min-w-0 flex-col">
       {titlePreview ? <TitlePreview /> : (
@@ -546,7 +549,18 @@ export function RouterPanel() {
         <div className="router-composer composer-card shrink-0 px-3 py-2.5">
           {!!draftAttachments.length && (
             <>
-              <p className="text-ui-xs text-muted">{msg("定时消息附件仅发送给目标智能体，Router 不会读取。")}</p>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 px-1 text-ui-xs text-muted">
+                <span>{timed || scheduleOnly
+                  ? msg("定时消息附件仅发送给目标智能体，Router 不会读取。")
+                  : msg("图片将发给 Router，确认派发后也会发给目标智能体。")}</span>
+                {!timed && (
+                  <label className="flex cursor-pointer items-center gap-1">
+                    <input type="checkbox" checked={!!scheduleOnly}
+                      onChange={e => useRouter.setState({ scheduleOnly: e.target.checked })} />
+                    {msg("仅定时发送")}
+                  </label>
+                )}
+              </div>
               {attachments.strip}
             </>
           )}

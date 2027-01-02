@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type RefObject } from "react";
 import { bridge } from "../bridge";
-import { attachmentDisplayLabel, normalizeAttachments, reindexAttachments, type AttachmentItem } from "../chat/composer-model";
+import { attachmentDisplayLabel, attachmentsToUserImages, normalizeAttachments, reindexAttachments, type AttachmentItem } from "../chat/composer-model";
 import { hasCapability, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { readAttachments } from "../schedule-images";
 import { fileDropHandler, hasFileDragPayload } from "./file-drag";
 import { IconFile, IconPaperclip, IconX } from "./Icons";
+import { UserImageLightbox } from "./MediaPreview";
 import { extractClipboardAttachmentFiles } from "./image-files";
 import {
   attachQueuedFiles,
@@ -32,10 +33,11 @@ export function useScheduleAttachments(
 ) {
   const [pending, setPending] = useState(0);
   const [error, setError] = useState("");
+  const [preview, setPreview] = useState<number>();
   const [nativeDragging, setNativeDragging] = useState(false);
   const [webDragging, setWebDragging] = useState(false);
   const dragDepth = useRef(0);
-  // A Router draft has no recipient until the user reviews the proposal.
+  // The Router can stage files for a recipient chosen later.
   const supportsFiles = !harness || hasCapability(harness, "chat.files");
   const supportsImages = imagesSupported ?? (!harness || hasCapability(harness, "chat.images"));
   const acceptsDrop = supportsFiles || supportsImages;
@@ -96,7 +98,8 @@ export function useScheduleAttachments(
     }
   };
   const dropFiles = fileDropHandler(files => void attach(files));
-  const upload = harness ? msg("上传文件或图片") : msg("为定时消息添加附件");
+  const upload = msg("上传文件或图片");
+  const previewImages = attachmentsToUserImages(items);
   return {
     pending: pending > 0,
     error,
@@ -148,8 +151,19 @@ export function useScheduleAttachments(
         {items.map(item => (
           item.kind === "image" && item.data ? (
             <div key={item.id} title={item.path || item.name} className="group relative shrink-0">
-              <img src={`data:${item.mediaType};base64,${item.data}`} alt={attachmentDisplayLabel(item)}
-                className="size-12 rounded-lg object-cover ring-1 ring-line" />
+              {harness ? (
+                <img src={`data:${item.mediaType};base64,${item.data}`} alt={attachmentDisplayLabel(item)}
+                  className="size-12 rounded-lg object-cover ring-1 ring-line" />
+              ) : (
+                <button type="button" className="block cursor-zoom-in rounded-lg focus-visible:outline-blue"
+                  title={msg("点击查看大图")} onClick={() => {
+                    const idx = previewImages.findIndex(img => img.id === item.id);
+                    if (idx >= 0) setPreview(idx);
+                  }}>
+                  <img src={`data:${item.mediaType};base64,${item.data}`} alt={attachmentDisplayLabel(item)}
+                    className="h-14 w-20 rounded-lg bg-hover object-contain ring-1 ring-line" />
+                </button>
+              )}
               <button type="button" aria-label={msg("移除附件")}
                 className="absolute -right-1.5 -top-1.5 flex size-[18px] items-center justify-center rounded-full bg-surface text-muted shadow-sm ring-1 ring-line transition-colors hover:text-ink"
                 onClick={() => { setItems(prev => reindexAttachments(prev.filter(a => a.id !== item.id))); setError(""); }}>
@@ -169,6 +183,10 @@ export function useScheduleAttachments(
             </div>
           )
         ))}
+        {preview !== undefined && preview < previewImages.length && (
+          <UserImageLightbox images={previewImages} index={preview}
+            onChangeIndex={setPreview} onClose={() => setPreview(undefined)} />
+        )}
       </div>
     ),
   };

@@ -179,22 +179,11 @@
 .project-cards {
   container: project-cards / inline-size;
   --card-inset: 10px;
+  --card-action-size: 23px;
 }
 .project-card-slot {
   border-radius: 13px;
   --sq-r: 13px;
-}
-.project-card {
-  --card-surface: color-mix(in srgb, var(--ink) 5%, var(--desk));
-}
-.project-card:hover {
-  --card-surface: color-mix(in srgb, var(--ink) 8%, var(--desk));
-}
-.project-card:has(> .project-card-face[aria-pressed="true"]) {
-  --card-surface: color-mix(in srgb, var(--ink) 10%, var(--desk));
-}
-[data-theme="dark"] .project-card:has(> .project-card-face[aria-pressed="true"]) {
-  --card-surface: color-mix(in srgb, var(--ink) 14%, var(--desk));
 }
 .project-card-face {
   gap: 9px;
@@ -217,32 +206,30 @@
 .project-avatar-edit { left: var(--card-inset); }
 .project-card-actions {
   position: absolute;
-  top: 50%;
+  bottom: 50%;
   right: 5px;
-  transform: translateY(-50%);
   display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 4px 2px 4px 16px;
-  border-radius: 0 10px 10px 0;
-  background: linear-gradient(to right, transparent, var(--card-surface) 28%, var(--card-surface));
+  gap: 1px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 110ms var(--ease-out);
-}
-[data-material="glass"] .project-card-actions {
-  padding: 2px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--surface-2) 82%, transparent);
-  backdrop-filter: blur(8px);
 }
 .project-card-action {
-  width: 24px;
-  height: 24px;
+  width: var(--card-action-size);
+  height: var(--card-action-size);
   display: grid;
   place-items: center;
   border-radius: 7px;
   color: var(--muted);
+}
+/* Reserve the end of the title line only. Stats keep the full second line. */
+.project-card:has(> .project-card-actions):is(:hover, :has(:focus-visible, [aria-expanded="true"])) {
+  --card-title-inset: calc(2 * var(--card-action-size) + 8px - var(--card-inset));
+}
+.project-card-name { margin-right: var(--card-title-inset, 0px); }
+@media (prefers-reduced-motion: no-preference) {
+  .project-card:is(:hover, :has(:focus-visible, [aria-expanded="true"])) > .project-card-actions {
+    transition: opacity 110ms var(--ease-out);
+  }
 }
 .project-card:is(:hover, :has(:focus-visible, [aria-expanded="true"])) > .project-card-actions {
   opacity: 1;
@@ -269,11 +256,15 @@ body[data-helm-dragging="true"] .project-avatar-edit {
   background: var(--hover);
 }
 @container project-cards (max-width: 280px) {
-  .project-card { --card-inset: 7px; }
+  .project-card { --card-inset: 7px; --card-action-size: 21px; }
   .project-card-face { gap: 5px; border-radius: 11px; --sq-r: 11px; }
   .project-card-slot { border-radius: 11px; --sq-r: 11px; }
-  .project-card-actions { right: 3px; padding-left: 12px; gap: 1px; }
-  .project-card-action { width: 22px; height: 22px; }
+  .project-card-actions { right: 3px; }
+}
+@container project-cards (max-width: 232px) {
+  .project-card-actions { transform: translateY(50%); flex-direction: column; }
+  .project-card-stats { gap: 1px; }
+  .project-card-name, .project-card-stats { margin-right: min(20px, var(--card-title-inset, 0px)); }
 }
 .project-card-stats { container: card-stats / inline-size; }
 .project-total-short { display: none; }
@@ -289,6 +280,11 @@ body[data-helm-dragging="true"] .project-avatar-edit {
 @container card-stats (max-width: 5em) {
   .project-total { display: none; }
   .project-total-short { display: flex; }
+}
+@container card-stats (max-width: 4em) {
+  .project-total-short svg { display: none; }
+  .project-card-stats > [role="img"] { gap: 0; }
+  .project-status-count { display: none; }
 }
 .sidebar-row[data-active="true"] .sidebar-title-text[data-renameable="true"] {
   cursor: text;

@@ -193,6 +193,36 @@ describe("appearance preferences", () => {
     expect(bounded).toContain('panel.classList.add("overflow-y-auto")');
   });
 
+  it("gives dark primary actions a smoked accent fill with a crisp hairline edge and no metallic bevel", async () => {
+    const fsModule = "node:fs";
+    const fs = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync: (path: URL, encoding: "utf8") => string;
+    };
+    const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    const primary = css.split('[data-theme="dark"] :is(button.bg-accent,')[1]?.split("\n}")[0] ?? "";
+    for (const selector of ["a.bg-accent", ".u-solid", ".helm-alert-btn-primary", ".merge-primary"]) {
+      expect(primary).toContain(selector);
+    }
+    expect(primary).not.toMatch(/gradient\(|inset 0 1px 0/);
+    expect(primary).toContain("background-image: none;");
+    expect(primary).toContain("inset 0 0 0 1px color-mix(in srgb, var(--blue)");
+    expect(primary).toContain("opacity: 1;");
+    expect(primary).toMatch(/:focus-visible\s*\{\s*outline: 2px solid color-mix\(in srgb, var\(--blue\)/);
+    expect(primary).toMatch(/&:disabled\s*\{\s*--accent: var\(--hover\)/);
+
+    // Smoked blue fill mixed into the opaque desk token avoids glare while keeping hover/active steps clear.
+    const mixPercent = (rule: string) =>
+      Number(rule.match(/--accent: color-mix\(in srgb, var\(--blue\) (\d+)%, var\(--desk\)\)/)?.[1]);
+    const base = mixPercent(primary);
+    const hover = mixPercent(primary.split("&:hover:not(:disabled)")[1]?.split("}")[0] ?? "");
+    const pressed = mixPercent(primary.split("&:active:not(:disabled)")[1]?.split("}")[0] ?? "");
+    expect(pressed).toBeGreaterThan(10);
+    expect(pressed).toBeLessThan(base);
+    expect(base).toBeLessThan(hover);
+    expect(hover).toBeLessThan(45);
+    expect(primary).toMatch(/--accent-ink: color-mix\(in srgb, var\(--blue\) \d+%, #f4f7fb\)/);
+  });
+
   it("softens dark theme white text and accent highlights to avoid glare while keeping hierarchy", async () => {
     const fsModule = "node:fs";
     const fs = (await import(/* @vite-ignore */ fsModule)) as {

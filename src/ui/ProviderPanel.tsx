@@ -554,7 +554,7 @@ function ProfileForm({
                 type="button"
                 title={hint}
                 onClick={() => set({ route })}
-                className={`flex-1 px-3 py-1.5 text-[13px] ${fields.route === route ? "bg-accent text-accent-ink" : "bg-canvas text-ink hover:bg-hover"}`}
+                className={`flex-1 px-3 py-1.5 text-[13px] ${fields.route === route ? "provider-route-selected" : "bg-canvas text-ink hover:bg-hover"}`}
               >
                 {label}
               </button>

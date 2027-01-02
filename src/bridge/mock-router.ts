@@ -25,7 +25,7 @@ function previewSchedule(message: string) {
 export function createMockRouter(emit:(tab:string,event:SessionEvent)=>void) {
   let handler:((call:RouterCall)=>void)|undefined;
   const requests=new Map<string,(reply:unknown)=>void>();
-  async function prompt(tabId:string,text:string,acp:boolean,mode:RouterMode) {
+  async function prompt(tabId:string,text:string,acp:boolean,mode:RouterMode,imageCount:number) {
     const call = (tool:string,args:Record<string,unknown>)=>new Promise<unknown>(resolve=>{
       const requestId=crypto.randomUUID();
       requests.set(requestId,resolve);
@@ -55,6 +55,8 @@ export function createMockRouter(emit:(tab:string,event:SessionEvent)=>void) {
         ?call("send_message",{sessionId:bound,message})
         :call("create_worker",{workspaceId:project?.workspaceId,message,harness})) as {error?:string;sessionId?:string};
       result=response.error || (schedule ? "请核对定时消息并保存。" : response.sessionId?"已提交给 [[session:"+response.sessionId+"]]。":"请先确认本次派发的目标和内容。");
+    } else if (imageCount && !message.trim()) {
+      result = "已收到 " + imageCount + " 张图片。请说明要处理的任务。";
     } else {
       const {results=[]}=await call("search_sessions",{query:message.replace(/^查找|^搜索/,"").trim()}) as {results:{sessionId:string}[]};
       result=results.length?"找到以下会话\n"+results.map(r=>"[[session:"+r.sessionId+"]]").join("\n"):"未找到匹配的会话，请试试其他关键词。";

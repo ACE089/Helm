@@ -6649,7 +6649,7 @@ export const useApp = create<AppState>((set, get) => {
         formatQueuedAttachmentSummary(
           nextAttachments.length > 0 ? nextAttachments : imagesToAttachments(nextImages),
         );
-      updateJob(op, keep ? { message: jobSummary } : { status: "cancelled", endedAt: Date.now() });
+      updateJob(op, keep ? { message: jobSummary, imageCount: nextImages.length || undefined } : { status: "cancelled", endedAt: Date.now() });
       set((state) =>
         withTab(state, targetId, (tab) => {
           const resolvedIndex = resolveQueuedItemIndex(
@@ -12072,7 +12072,7 @@ async function sendQueuedPrompt(
     if (userItem?.kind === "user") preparation.provisionalItems.add(userItem);
     await triggerTurnStartCapture(tabId, displayPrompt, undefined, prefetchedCapture);
     if (preparation.cancelled) return true;
-    if (!await sendPreparedPrompt(tab, serialized.text, imgs, preparation, true, options?.scheduleRuntime) && !preparation.cancelled) {
+    if (!await sendPreparedPrompt(tab, serialized.text, operation ? serialized.images : imgs, preparation, true, options?.scheduleRuntime) && !preparation.cancelled) {
       if (restoreOnFailure) restorePrompt(userItem?.id);
       else dropUnsentUser(userItem?.id);
     }
@@ -13027,7 +13027,7 @@ async function drainWorkers() {
   } finally { draining = false; }
 }
 
-export function dispatchWorker(id:string, message:string, operation:string) {
+export function dispatchWorker(id:string, message:string, operation:string, images?: UserImage[]) {
   flushEvents();
   const state = useApp.getState();
   const tab = state.tabs[id];
@@ -13040,7 +13040,17 @@ export function dispatchWorker(id:string, message:string, operation:string) {
   useApp.setState(s=>withTab(s,id,t=>({
     ...t,
     queuedPrompts:[...t.queuedPrompts,message],
-    task:{...t.task,routerQueue:[...(t.task?.routerQueue ?? t.queuedPrompts.map(()=>null)),operation]},
+    task: {
+      ...t.task,
+      routerQueue: [...(t.task?.routerQueue ?? t.queuedPrompts.map(() => null)), operation],
+      ...(images?.length && {
+        queuedImages: [...(t.task?.queuedImages ?? t.queuedPrompts.map(() => [])), images],
+        queuedAttachments: [
+          ...(t.task?.queuedAttachments ?? t.queuedPrompts.map((_, i) => resolveQueuedItemAttachments(t.task, i))),
+          imagesToAttachments(images),
+        ],
+      }),
+    },
   }),tab.queuedPrompts.length));
   if (!inQueue && ready) {
     waitingWorkers.set(id,operation);

@@ -4,7 +4,7 @@ import type { AttachmentItem } from "../chat/composer-model";
 import type { HarnessId } from "../harness";
 import type { ScheduleRule } from "../schedule";
 import { msg } from "../locale";
-import type { ChatState } from "../chat/types";
+import type { ChatState, UserImage } from "../chat/types";
 import type { TitleSuggestion } from "./titles";
 import { recentSteps } from "../tasks";
 import { safeText } from "./catalog";
@@ -25,6 +25,7 @@ export const jobLabels = {
 export type Job = Reference & {
   operation: string;
   message: string;
+  imageCount?: number;
   status: keyof typeof jobLabels;
   result?: string;
   endedAt?: number;
@@ -43,6 +44,9 @@ export type Exchange = {
   at: number;
   harness: HarnessId;
   prompt: string;
+  images?: UserImage[];
+  imageDelivery?: "sending" | "sent";
+  scheduledAttachmentCount?: number;
   answer: string;
   error?: string;
   finished?: boolean;
@@ -98,6 +102,8 @@ export const useRouter = create<{
   expanded: boolean;
   draft: string;
   draftAttachments: AttachmentItem[];
+  scheduleOnly?: boolean;
+  // Only scheduled attachments stay local during the turn.
   turnAttachments?: AttachmentItem[];
   setup: boolean;
   busy?: string;
@@ -113,7 +119,10 @@ export const useRouter = create<{
 }>(() => ({ prefs: readPreferences(), entries: [], expanded: false, draft: "", draftAttachments: [], setup: false, loaded: false, hasMore: false }));
 
 export function updateDraftAttachments(change: (items: AttachmentItem[]) => AttachmentItem[]) {
-  useRouter.setState(s => ({ draftAttachments: change(s.draftAttachments) }));
+  useRouter.setState(s => {
+    const draftAttachments = change(s.draftAttachments);
+    return { draftAttachments, scheduleOnly: draftAttachments.length ? s.scheduleOnly : undefined };
+  });
 }
 
 // Unresolved jobs older than the paged stream stay in `entries` but are not part of the contiguous transcript.

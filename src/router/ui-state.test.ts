@@ -242,6 +242,43 @@ describe("isAllStoppedBatch", () => {
 });
 
 describe("Router Results rendering", () => {
+  it("shows a preview with delivery status in the transcript and report, including stopped turns", () => {
+    const row: Exchange = {
+      id: "example", at: 1, harness: "codex", prompt: "检查", answer: "", refs: [], jobs: [],
+      images: [{ id: "screen", mediaType: "image/png", data: "c2NyZWVu" }],
+    };
+    const render = () => renderToStaticMarkup(createElement(ConversationRow, { row }));
+    expect(render()).toContain("正在发给 Router");
+    row.finished = true;
+    row.error = "已停止";
+    expect(render()).toContain("未发给 Router");
+    row.imageDelivery = "sending";
+    expect(render()).toContain("发送结果未确认");
+    expect(render()).not.toContain("已发给 Router");
+    row.imageDelivery = "sent";
+    for (const html of [render(), renderToStaticMarkup(createElement(Report, { row }))]) {
+      expect(html).toContain("已发给 Router");
+      expect(html).toContain('src="data:image/png;base64,c2NyZWVu"');
+      expect(html).toContain('alt="图片 1"');
+    }
+    const scheduledHtml = renderToStaticMarkup(createElement(ConversationRow, {
+      row: {
+        ...row,
+        images: undefined,
+        scheduledAttachmentCount: 1,
+        proposals: [{
+          target: { id: "s1", harness: "codex", title: "app", cwd: "/path/to/app" },
+          message: "检查截图",
+          create: true,
+          schedule: { frequency: "daily", time: "09:00" },
+          attachments: [{ id: "screen", kind: "image", index: 1, name: "screen.png", mediaType: "image/png", data: "c2NyZWVu" }],
+        }],
+      },
+    }));
+    expect(scheduledHtml).toContain("1 个定时附件，未发给 Router");
+    expect(scheduledHtml).toContain("justify-start");
+  });
+
   it("renders distinct broken links and multi-status batch summaries with error callouts", () => {
     const row: Exchange = {
       id: "ex-1",

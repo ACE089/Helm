@@ -3399,7 +3399,7 @@ export function createMockBridge(scenario: string): Bridge {
       const state = acpRuns.get(tabId);
       if (!state) throw { code: "not_running", message: "session is not running" };
       await state.ready;
-      if (routerMode) return router.prompt(tabId,text,true,routerMode);
+      if (routerMode) return router.prompt(tabId,text,true,routerMode,images.length);
       if (acpRuns.get(tabId) !== state) throw { code: "not_running", message: "session is not running" };
       if (state.active) throw { code: "busy", message: "上一轮还在进行" };
       state.active = true;
@@ -4054,8 +4054,8 @@ export function createMockBridge(scenario: string): Bridge {
       else tabResumeSessionIds.delete(args.tabId);
       emit(args.tabId, { kind: "init", response: { ...initFromFixture(), current_permission_mode: args.mode } });
     },
-    sendUserMessage: async (tabId, text, _images, routerMode) => {
-      if (routerMode) return router.prompt(tabId,text,false,routerMode);
+    sendUserMessage: async (tabId, text, images, routerMode) => {
+      if (routerMode) return router.prompt(tabId,text,false,routerMode,images.length);
       if (tabId.startsWith("btw:commit-gen:")) {
         const state: MockRunState = {
           stopped: false,

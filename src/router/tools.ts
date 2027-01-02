@@ -1,6 +1,6 @@
-import { canRunWorker, dispatchWorker, prepareWorker, useApp } from "../app-store";
+import { canRunWorker, dispatchWorker, prepareWorker, rejectsImages, useApp } from "../app-store";
 import type { RouterCall } from "../bridge";
-import { HARNESSES, type HarnessId } from "../harness";
+import { HARNESSES, hasCapability, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { dateInput, localTime, nextOccurrence, timeInput, WEEKDAYS, type ScheduleRule } from "../schedule";
 import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
@@ -52,14 +52,17 @@ function deliver(id: string, proposal: DispatchProposal) {
   const row = findRequest(id);
   // A pending proposal can outlive the active model source.
   const selection = create ? resolveWorkerSelection(useApp.getState(), target.harness, proposal.model, proposal.effort) : undefined;
+  if (row.images?.length && !hasCapability(target.harness, "chat.images"))
+    throw new Error(msg("此运行环境不支持图片"));
   const tab = prepareWorker(target, selection?.model, selection?.effort);
+  if (row.images?.length && rejectsImages(tab)) throw new Error(msg("此运行环境不支持图片"));
   const operation = id + "/" + crypto.randomUUID();
   const ref: Reference = { ...target, tabId: tab.id, nativeId: tab.chat.sessionId, turnIndex: undefined };
   updateRequest(id, e => {
     const remaining = e.proposals?.filter(p => p.target.id !== target.id);
-    return { ...e, proposals: remaining?.length ? remaining : undefined, jobs: [...e.jobs, { ...ref, operation, status: "queued", message }] };
+    return { ...e, proposals: remaining?.length ? remaining : undefined, jobs: [...e.jobs, { ...ref, operation, status: "queued", message, imageCount: row.images?.length }] };
   });
-  const result = dispatchWorker(tab.id, message, operation);
+  const result = dispatchWorker(tab.id, message, operation, row.images);
   configure({ bound: row.jobs.length === 0 && (row.proposals?.length ?? 0) <= 1 ? ref : undefined });
   return { ...result, sessionId: ref.id, title: ref.title, harness: ref.harness };
 }
@@ -115,7 +118,7 @@ export const activity:Record<string,string> = {
 
 // A mistaken immediate tool call must not turn an obvious scheduling request
 // into an early send. Mentioning the feature in a development task is common.
-function requestsSchedule(prompt: string) {
+export function requestsSchedule(prompt: string) {
   return /(?:定时(?:发送|发给|让|派)|预约发送)(?!功能|按钮|界面|问题|失败)|(?:创建|新建|安排|设置|添加)(?:一[个条])?定时(?:消息|任务)(?!功能)/.test(prompt) ||
     /(?:每天|每日|每周|每月|每个?工作日|明天|后天|今晚|明早|今天|\d{4}-\d{2}-\d{2}).{0,16}\d{1,2}\s*(?:[:：]\d{2}|点|时)(?!的|发生)|\d+\s*(?:分钟|小时|天)后.{0,12}(?:发|派|让)/.test(prompt) ||
     /\b(?:schedule (?:a |an )?(?:message|task|send)|every (?:day|weekday|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday) at|tomorrow at)\b/i.test(prompt);
@@ -220,10 +223,13 @@ export async function runTool(id:string, call:RouterCall) {
     const conflict=named.some(c=>!sameTarget(c.ref,ref));
     clear=!!(bound && sameTarget(bound,ref) && !conflict) || (explicitlyNames(row.prompt,ref.title) && matches.length===1);
   }
+  if (row.images?.length && !hasCapability(target.harness, "chat.images"))
+    throw new Error(msg("此运行环境不支持图片"));
   const proposal={target,message,create,model:args.model,effort:args.effort};
   const existing = row.jobs.find(job => sameDispatch(proposal, job, job.message));
   if (existing) return { sessionId: existing.id, operation: existing.operation, status: existing.status };
-  if (!clear || pending.length) {
+  // Sharing images with another agent always requires reviewing the recipient.
+  if (row.images?.length || !clear || pending.length) {
     if (create) resolveWorkerSelection(state,target.harness,args.model,args.effort);
     const duplicate = pending.some(p => sameDispatch(proposal, p.target, p.message));
     const proposals = duplicate ? pending : [...pending, proposal];
@@ -232,7 +238,9 @@ export async function runTool(id:string, call:RouterCall) {
       sent: false,
       status: "awaiting_confirmation",
       count: proposals.length,
-      reason: create
+      reason: row.images?.length
+        ? "图片随本轮消息一并派发，等待用户确认接收方和内容。请勿重复派发。"
+        : create
         ? "已加入本轮确认卡片。若用户请求了多项新建任务，继续为其余任务逐项调用 create_worker，同一张卡片会一次确认。全部提交后再报告待确认状态。"
         : "目标未明确，已展示待发内容，等待用户在界面确认。请勿继续派发。",
     };

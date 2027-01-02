@@ -1,6 +1,6 @@
 import { useApp } from "../app-store";
 import { bridge, type RouterCall, type SessionEventPayload } from "../bridge";
-import { normalizeAttachments } from "../chat/composer-model";
+import { attachmentsToUserImages, imagesToAttachments, normalizeAttachments, serializeDraftForSend, type AttachmentItem } from "../chat/composer-model";
 import { createChatState, reduceChat } from "../chat/reducer";
 import type { ChatState } from "../chat/types";
 import { isAcp, type HarnessId } from "../harness";
@@ -10,7 +10,7 @@ import { acpRouterInitialConfig, resolveRouterEffort } from "./effort";
 import { addRequest, configure, jobLabels, loadLedger, updateRequest, useRouter, type Exchange } from "./ledger";
 import { memoryContext, memoryGuidance, relevantProjects } from "./memory";
 import { parseTitles, prepareTitles } from "./titles";
-import { currentBinding, describeError, runTool } from "./tools";
+import { currentBinding, describeError, requestsSchedule, runTool } from "./tools";
 
 export const IDLE_RELEASE = 5 * 60_000, IDLE_ROTATE = 30 * 60_000;
 const TURN_FALLBACK = 30;
@@ -95,7 +95,7 @@ export function newRouterConversation() {
   configure({...freshSession,bound:undefined,handoff:undefined,topic:undefined});
   for(const row of useRouter.getState().entries) if(row.proposals?.length) updateRequest(row.id,e=>({...e,proposals:undefined}));
   const latestAt=useRouter.getState().entries.at(-1)?.at??0;
-  useRouter.setState({draft:"",draftAttachments:[],report:undefined,titlePreview:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
+  useRouter.setState({draft:"",draftAttachments:[],scheduleOnly:undefined,report:undefined,titlePreview:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
 }
 
 export function setRouterModel(harness:HarnessId, model?:string) {
@@ -155,21 +155,25 @@ function finish(error?:string,exhausted=false,answer="") {
     useRouter.setState({ busy: undefined, activity: undefined, titlePreview: { suggestions, message: error } });
     return;
   }
-  // Keep local files out of the model context and attach them only to reviewable drafts.
+  // Scheduled attachments stay local until the user approves a draft.
   // If the Router needs clarification, leave them in the composer for the reply.
   let restore = turnAttachments;
   updateRequest(busy, e => {
     let proposals = error ? undefined : e.proposals;
-    if (turnAttachments && proposals?.some(p => p.schedule)) {
-      proposals = proposals.map(p => p.schedule ? { ...p, attachments: turnAttachments } : p);
+    if (proposals?.some(p => p.schedule)) {
+      const attachments = turnAttachments ?? (e.images && imagesToAttachments(e.images));
+      if (attachments) proposals = proposals.map(p => p.schedule ? { ...p, attachments } : p);
       restore = undefined;
     }
+    if (error && e.images?.length && e.imageDelivery !== "sent") restore = imagesToAttachments(e.images);
     return { ...e, finished: true, error, proposals };
   });
   const turns=(prefs.turns??0)+1;
   configure({lastActivity:Date.now(),turns});
   useRouter.setState(s => ({busy:undefined,activity:undefined,chat:undefined,turnAttachments:undefined,
-    draftAttachments: restore ? normalizeAttachments(restore, s.draftAttachments) : s.draftAttachments}));
+    scheduleOnly: restore && turnAttachments ? true : s.scheduleOnly,
+    draftAttachments: restore && (turnAttachments || (!s.draft && !s.draftAttachments.length))
+      ? normalizeAttachments(restore, s.draftAttachments) : s.draftAttachments}));
   if(exhausted||(!error&&needsRotation(chat,turns))) rotateNative();
   else if(error || live?.authStale) void close();
   else idleTimer=setTimeout(()=>void close(),IDLE_RELEASE);
@@ -330,9 +334,22 @@ export async function previewTitles() {
   }
 }
 
+export function scheduleAttachmentsOnly(prompt: string, items: AttachmentItem[]) {
+  return items.some(item => item.kind !== "image") || requestsSchedule(prompt);
+}
+
 export async function sendRouter(prompt:string,summary?:Exchange) {
-  const {busy,loaded,draftAttachments}=useRouter.getState();
-  if(busy||!loaded||!prompt.trim()||!useRouter.getState().prefs.path) return;
+  const {busy,loaded,draftAttachments,scheduleOnly}=useRouter.getState();
+  if(busy||!loaded||!useRouter.getState().prefs.path) return;
+  const items = summary ? [] : draftAttachments;
+  const scheduled = scheduleOnly || scheduleAttachmentsOnly(prompt, items);
+  const turnAttachments = scheduled && items.length ? items : undefined;
+  const images = !scheduled && items.length ? attachmentsToUserImages(items) : undefined;
+  if (images && images.length !== items.length) {
+    useRouter.setState({ issue: msg("附件不可用") });
+    return;
+  }
+  if (!prompt.trim() && !images?.length) return;
   const now=Date.now();
   const earlier=useRouter.getState().prefs;
   const staleTools = earlier.harness === "codex" && earlier.threads.codex && earlier.codexToolsVersion !== CODEX_TOOLS_VERSION;
@@ -344,12 +361,12 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
   const harness=prefs.harness;
   clearTimeout(idleTimer);
   const bound=currentBinding();
-  const entry:Exchange={id,at:now,prompt:prompt.trim(),harness,answer:"",refs:[],jobs:[],summaryOf:summary?.id};
+  const entry:Exchange={id,at:now,prompt:prompt.trim(),harness,answer:"",refs:[],jobs:[],summaryOf:summary?.id,
+    images, scheduledAttachmentCount: turnAttachments?.length};
   addRequest(entry);
   const stale=()=>useRouter.getState().busy!==id||gen!==generation;
-  const turnAttachments = !summary && draftAttachments.length ? draftAttachments : undefined;
   useRouter.setState({titlePreview:undefined,activity:msg("正在连接 {agent}", { agent: harness==="claude"?"Claude":harness==="codex"?"Codex":"Antigravity" }),
-    ...(summary?{}:{draft:"",draftAttachments:[],turnAttachments})});
+    ...(summary?{}:{draft:"",draftAttachments:[],scheduleOnly:undefined,turnAttachments})});
   try {
     const { path: cwd } = await bridge.routerWorkspaceValidate(prefs.path, protectedPaths(), true);
     await shuttingDown;
@@ -371,20 +388,27 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
     const message=summary ? summaryPrompt(summary) : entry.prompt+(bound ?
       "\n\n[Helm 当前唯一绑定，仅适用于指向它的后续请求] "+JSON.stringify({sessionId:bound.id,project:bound.cwd,title:bound.title,agent:bound.harness}):
       "\n\n[Helm 当前未绑定目标。使用工具查找，目标不明确时先询问。]")+
-      (turnAttachments ? "\n\n[Helm 本轮含定时消息附件，仅在用户确认后交给目标智能体。你无法读取附件。请用 schedule_message 生成草稿，缺少时间等信息先询问，禁止即时派发。]" : "")+memory;
+      (turnAttachments ? "\n\n[Helm 本轮含定时消息附件，仅在用户确认后交给目标智能体。你无法读取附件。请用 schedule_message 生成草稿，缺少时间等信息先询问，禁止即时派发。]" :
+        images ? "\n\n[Helm 本轮附有图片。派发时 Helm 会在用户确认后将本轮图片一并交给每个目标，请勿在消息中编造图片路径。]" : "")+memory;
     const mode=summary?"summary":"dispatch";
-    proc.chat=reduceChat({...proc.chat,items:[]},{kind:"local_user",text:entry.prompt,images:[]},Date.now());
+    proc.chat=reduceChat({...proc.chat,items:[]},{kind:"local_user",text:entry.prompt,images:images ?? []},Date.now());
     useRouter.setState({chat:proc.chat,activity:undefined});
     if(prefs.handoff && !summary) configure({handoff:undefined});
     injecting=!summary && prefs.memoryEnabled ? {harness,projects:sentProjects} : undefined;
+    // Strip local names and paths before generating numbered image labels.
+    const payload = images ? serializeDraftForSend([], imagesToAttachments(images), cwd).images : [];
     const dispatchPrompt = async (target: Process) => {
-      if(isAcp(harness)) await bridge.acpPrompt(target.tabId,message,[],mode);
-      else await bridge.sendUserMessage(target.tabId,message,[],mode);
+      if (images && target.chat.acp?.supportsImages === false) throw new Error(msg("此运行环境不支持图片"));
+      if (images) updateRequest(id, e => ({ ...e, imageDelivery: "sending" }));
+      if(isAcp(harness)) await bridge.acpPrompt(target.tabId,message,payload,mode);
+      else await bridge.sendUserMessage(target.tabId,message,payload,mode);
+      if (images) updateRequest(id, e => e.error ? e : { ...e, imageDelivery: "sent" });
     };
     try {
       await dispatchPrompt(proc);
     } catch (error) {
-      if ((error as { code?: string })?.code !== "auth_stale") throw error;
+      if ((error as { code?: string })?.code !== "auth_stale" || stale()) throw error;
+      if (images) updateRequest(id, e => ({ ...e, imageDelivery: undefined }));
       await close();
       if (stale()) return;
       const fresh = await connect(cwd, thread, stale);
