@@ -134,6 +134,19 @@ export function ScheduleRuntimePicker({ runtime, cwd, onChange, runtimeSource }:
   const allowedPermissionMeta = runtimeSource?.backgroundWorkflow
     ? PERMISSION_MODE_META.filter((item) => item.value !== "bypass")
     : PERMISSION_MODE_META;
+  const effectiveAcpMode =
+    mode && runtimeSource?.backgroundWorkflow
+      ? {
+          ...mode,
+          options: mode.options.filter(
+            (opt) =>
+              opt.value !== "bypass-permissions" &&
+              opt.value !== ACP_TURBO_MODE &&
+              !(harness === "codex" && opt.value === "full") &&
+              !(harness === "kimi" && opt.value === "auto"),
+          ),
+        }
+      : mode;
   const permission = allowedPermissionMeta.find(item => item.value === runtime.mode) ?? allowedPermissionMeta[0];
 
   const harnessOptions = runtimeSource
@@ -196,11 +209,11 @@ export function ScheduleRuntimePicker({ runtime, cwd, onChange, runtimeSource }:
           value={permission.value} warn={permission.warn}
           options={allowedPermissionMeta.map(item => ({ ...item, icon: <PermissionModeIcon mode={item.value} size={16} /> }))}
           onChange={value => onChange({ ...runtime, mode: value as UiMode })} />
-      ) : mode && (
-        <AcpOptionPill harness={harness} option={mode} value={acpConfig[mode.id] ?? mode.currentValue}
+      ) : effectiveAcpMode && (
+        <AcpOptionPill harness={harness} option={effectiveAcpMode} value={acpConfig[effectiveAcpMode.id] ?? effectiveAcpMode.currentValue}
           includeTurbo={harness === "antigravity" && !runtimeSource?.backgroundWorkflow}
-          allowFollowCli={harness === "kimi"} followingCli={harness === "kimi" && !acpConfig[mode.id]}
-          onChange={value => setOption(mode.id, value)} />
+          allowFollowCli={harness === "kimi"} followingCli={harness === "kimi" && !acpConfig[effectiveAcpMode.id]}
+          onChange={value => setOption(effectiveAcpMode.id, value)} />
       )}
       {harness === "codex" && (
         <AcpOptionPill harness={harness} option={codexCollaboration}

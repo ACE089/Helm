@@ -392,4 +392,72 @@ describe("WorkflowCanvasView & M2 freeform workflow canvas", () => {
     const noGitCheckHtml = renderToStaticMarkup(createElement(WorkflowCanvasView, { visible: true }));
     expect(noGitCheckHtml).toContain("无实际改动时跳过保存快照");
   });
+
+  it("maps Codex readOnly cleanly without raw value, bounds inspector popovers, and formats one-time trigger cards", async () => {
+    activeBridge = createMockBridge("cloud");
+    await useCloudStore.getState().refreshAll();
+    await useCloudStore.getState().loadAgentStatuses("host-dev-a");
+    await useWorkflowStore.getState().refreshWorkflows();
+
+    const draft = useWorkflowStore.getState().activeDraft()!;
+    const agentNode = draft.nodes.find((n) => n.kind === "agent")!;
+    if (agentNode.config.kind === "agent") {
+      useWorkflowStore.getState().updateNodeProps(agentNode.id, {
+        config: { ...agentNode.config, agent: "codex", permissionMode: "readOnly" },
+      });
+    }
+    const triggerNode = draft.nodes.find((n) => n.kind === "trigger")!;
+    if (triggerNode.config.kind === "trigger") {
+      useWorkflowStore.getState().updateNodeProps(triggerNode.id, {
+        config: {
+          kind: "trigger",
+          trigger: { ...triggerNode.config.trigger, mode: "once", atMs: null },
+        },
+      });
+    }
+
+    const updatedDraft = useWorkflowStore.getState().activeDraft()!;
+    const updatedAgent = updatedDraft.nodes.find((n) => n.id === agentNode.id)!;
+    const inspectorHtml = renderToStaticMarkup(
+      createElement(WorkflowInspector, {
+        draft: updatedDraft,
+        validation: useWorkflowStore.getState().activeValidation(),
+        hosts: useCloudStore.getState().hosts,
+        workspaces: useCloudStore.getState().workspaces,
+        agentStatuses: useCloudStore.getState().agentStatusesByHost["host-dev-a"] ?? [],
+        selectedNode: updatedAgent,
+        selectedEdge: null,
+        onSelectNode: () => {},
+        onFocusNode: () => {},
+        onUpdateDraftMeta: () => {},
+        onUpdateNode: () => {},
+        onSetPublishMode: () => {},
+        onConnectOutcome: () => {},
+        onDeleteEdge: () => {},
+        onRequestDeleteNode: () => {},
+        onAddParallelAfter: () => {},
+        onApplyQuickFix: () => {},
+      }),
+    );
+    expect(inspectorHtml).toContain("data-popover-bounds");
+    expect(inspectorHtml).not.toContain(">readOnly<");
+    expect(inspectorHtml).toContain("请求批准");
+
+    const canvasHtml = renderToStaticMarkup(createElement(WorkflowCanvasView, { visible: true }));
+    expect(canvasHtml).toContain("仅一次");
+
+    const tplHtml = renderToStaticMarkup(
+      createElement(WorkflowTemplateDialog, {
+        open: true,
+        hosts: [],
+        workspaces: [],
+        onClose: () => {},
+        onCreate: async () => {},
+      }),
+    );
+    expect(tplHtml).toContain("helm-modal-backdrop");
+    expect(tplHtml).toContain("data-popover-bounds");
+    expect(tplHtml).toContain("请先添加一台主机");
+    expect(tplHtml).not.toContain("sm:grid-cols-2");
+  });
 });

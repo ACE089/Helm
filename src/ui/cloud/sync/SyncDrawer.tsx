@@ -34,6 +34,7 @@ import { isImeComposing } from "../../ime";
 import { MergeEditor, type MergeConflictSource } from "../../MergeEditor";
 import { SelectionThumb } from "../../SelectionMotion";
 import { SettingSelect } from "../../SettingSelect";
+import { CloudModalPortal } from "../CloudModal";
 
 function diffKindMeta(kind: SyncDiffKind): { label: string; tone: string; isConflict: boolean } {
   switch (kind) {
@@ -195,7 +196,7 @@ export function SyncDrawer({
   useEffect(() => {
     if (mergeItem) return;
     const onKey = (e: KeyboardEvent) => {
-      if (isImeComposing(e)) return;
+      if (isImeComposing(e) || e.defaultPrevented) return;
       if (e.key === "Escape" && !applying) onClose();
     };
     document.addEventListener("keydown", onKey);
@@ -350,36 +351,38 @@ export function SyncDrawer({
   if (mergeItem && mergeConflictSource) {
     const syntheticRepo = buildSyntheticRepoSummary(workspace, mergeItem);
     return (
-      <div
-        className="helm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px]"
-        onMouseDown={(e) => {
-          if (e.target === e.currentTarget && !mergeBusy) setMergeItem(null);
-        }}
-      >
+      <CloudModalPortal>
         <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={msg("三方合并")}
-          className="helm-modal-panel flex h-[min(860px,94vh)] w-[min(1180px,96vw)] flex-col overflow-hidden rounded-[18px] border border-line-strong bg-canvas shadow-2xl"
+          className="helm-modal-backdrop fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-3 backdrop-blur-[2px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !mergeBusy) setMergeItem(null);
+          }}
         >
-          <MergeEditor
-            cwd={workspace.localRootPath ?? workspace.remoteTaskPath}
-            repo={syntheticRepo}
-            path={itemFullPath(mergeItem)}
-            open={(nextPath) => {
-              const found = items.find((i) => itemFullPath(i) === nextPath);
-              if (found) setMergeItem(found);
-            }}
-            close={() => setMergeItem(null)}
-            ask={() => {}}
-            // The merged text is a draft. Rescanning unchanged disks would discard it.
-            refresh={async () => {}}
-            busy={mergeBusy}
-            setBusy={setMergeBusy}
-            conflictSource={mergeConflictSource}
-          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={msg("三方合并")}
+            className="helm-modal-panel flex h-[min(860px,94vh)] w-[min(1180px,96vw)] flex-col overflow-hidden rounded-[18px] border border-line-strong bg-canvas shadow-2xl"
+          >
+            <MergeEditor
+              cwd={workspace.localRootPath ?? workspace.remoteTaskPath}
+              repo={syntheticRepo}
+              path={itemFullPath(mergeItem)}
+              open={(nextPath) => {
+                const found = items.find((i) => itemFullPath(i) === nextPath);
+                if (found) setMergeItem(found);
+              }}
+              close={() => setMergeItem(null)}
+              ask={() => {}}
+              // The merged text is a draft. Rescanning unchanged disks would discard it.
+              refresh={async () => {}}
+              busy={mergeBusy}
+              setBusy={setMergeBusy}
+              conflictSource={mergeConflictSource}
+            />
+          </div>
         </div>
-      </div>
+      </CloudModalPortal>
     );
   }
 
@@ -392,10 +395,11 @@ export function SyncDrawer({
         : comparison?.pushDiff;
 
   return (
-    <div
-      className="helm-modal-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-3 backdrop-blur-[2px]"
-      onMouseDown={applying ? undefined : onClose}
-    >
+    <CloudModalPortal>
+      <div
+        className="helm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-3 backdrop-blur-[2px]"
+        onMouseDown={applying ? undefined : onClose}
+      >
       <div
         role="dialog"
         aria-modal="true"
@@ -614,7 +618,7 @@ export function SyncDrawer({
               {msg("两端相对共同快照完全一致，没有需要传输的文件。")}
             </div>
           ) : (
-            <div className="divide-y divide-line overflow-hidden rounded-2xl border border-line bg-surface">
+            <div className="divide-y divide-line rounded-2xl border border-line bg-surface">
               {items.map((item) => {
                 const meta = diffKindMeta(item.kind);
                 const checked = selectedIds.has(item.itemId);
@@ -696,7 +700,7 @@ export function SyncDrawer({
                           }}
                         />
 
-                        {(item.baseContent || item.localContent || item.remoteContent || item.mergedPreview) && (
+                        {(item.baseContent || item.localContent || item.remoteContent || item.mergedPreview) ? (
                           <button
                             type="button"
                             aria-label={msg("展开差异预览")}
@@ -707,6 +711,8 @@ export function SyncDrawer({
                           >
                             <IconChevronDown size={13.5} className={expanded ? "rotate-180" : ""} />
                           </button>
+                        ) : (
+                          <span className="inline-block w-7 shrink-0" aria-hidden="true" />
                         )}
                       </div>
                     </div>
@@ -835,10 +841,13 @@ export function SyncDrawer({
                           disabled={applying}
                           onClick={async () => {
                             setApplying(true);
+                            setError("");
                             try {
                               const res = await restoreSyncPoint(workspace.workspaceCopyId, rp.restorePointId);
                               useApp.getState().showToast(res.receipt.detail || msg("已恢复至写入前状态"), "info");
                               await loadAll(direction);
+                            } catch (err) {
+                              setError(err && typeof err === "object" && "message" in err ? String((err as { message: unknown }).message) : String(err));
                             } finally {
                               setApplying(false);
                             }
@@ -920,5 +929,6 @@ export function SyncDrawer({
         </footer>
       </div>
     </div>
+    </CloudModalPortal>
   );
 }

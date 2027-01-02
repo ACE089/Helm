@@ -256,6 +256,10 @@
   .cloud-host-count { display: none; }
 }
 
+@media (max-width: 750px) {
+  .cloud-diff-preview { grid-template-columns: 1fr; }
+}
+
 @container cloud (max-width: 750px) {
   .cloud-split { flex-direction: column; }
   .cloud-list-pane.cloud-panel-card {

@@ -187,6 +187,7 @@ const INITIAL_STATE = {
 };
 
 const pendingComparisons = new Map<WorkspaceCopyId, symbol>();
+const pendingAgentLoads = new Map<HostId, symbol>();
 
 export const useCloudStore = create<CloudStoreState>((set, get) => ({
   ...INITIAL_STATE,
@@ -309,11 +310,19 @@ export const useCloudStore = create<CloudStoreState>((set, get) => ({
   },
 
   loadAgentStatuses: async (hostId, scope = "host", projectId = null) => {
-    const statuses = await bridge.cloudAgentConfigStatus(hostId, scope, projectId);
-    set((state) => ({
-      agentStatusesByHost: { ...state.agentStatusesByHost, [hostId]: statuses },
-    }));
-    return statuses;
+    const token = Symbol();
+    pendingAgentLoads.set(hostId, token);
+    try {
+      const statuses = await bridge.cloudAgentConfigStatus(hostId, scope, projectId);
+      if (pendingAgentLoads.get(hostId) === token) {
+        set((state) => ({
+          agentStatusesByHost: { ...state.agentStatusesByHost, [hostId]: statuses },
+        }));
+      }
+      return statuses;
+    } finally {
+      if (pendingAgentLoads.get(hostId) === token) pendingAgentLoads.delete(hostId);
+    }
   },
 
   previewAgentConfig: async (request) => {
@@ -670,7 +679,11 @@ export const useCloudStore = create<CloudStoreState>((set, get) => ({
     });
   },
 
-  resetForTest: () => set({ ...INITIAL_STATE }),
+  resetForTest: () => {
+    pendingComparisons.clear();
+    pendingAgentLoads.clear();
+    set({ ...INITIAL_STATE });
+  },
 }));
 
 export function countPendingCloudApprovals(approvals: readonly ApprovalRequest[]): number {

@@ -135,6 +135,8 @@ function ApprovalCard({
       } else if (res.receipt.detail) {
         useApp.getState().showToast(res.receipt.detail, res.receipt.status === "failed" ? "warn" : "info");
       }
+    } catch (err) {
+      useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String((err as { message: unknown }).message) : String(err), "error");
     } finally {
       setBusy(false);
     }
@@ -205,15 +207,15 @@ function ApprovalCard({
       )}
 
       {approval.status === "pending" && approval.category === "businessQuestion" && approval.paramSchema && approval.paramSchema.length > 0 && (
-        <div className="grid grid-cols-1 gap-2 @lg:grid-cols-2">
+        <div className="flex flex-col gap-3">
           {approval.paramSchema.map((field) => (
-            <label key={field.key} className="space-y-1">
-              <span className="block text-ui-xs text-muted">{field.label}</span>
+            <label key={field.key} className="flex flex-col gap-1.5">
+              <span className="text-ui-xs font-medium text-muted">{field.label}</span>
               <input
                 value={paramValues[field.key] ?? ""}
                 onChange={(e) => setParamValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
                 placeholder={field.placeholder}
-                className="drawer-field h-8 w-full px-2.5 text-ui-sm outline-none"
+                className="drawer-field h-9 w-full px-3 text-ui-sm outline-none"
               />
             </label>
           ))}
@@ -349,6 +351,8 @@ export function RunsApprovalsSection({
         failedRetryRepos.map((r) => r.repoId),
       );
       useApp.getState().showToast(res.receipt.detail || msg("补推完成"), "info");
+    } catch (err) {
+      useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String((err as { message: unknown }).message) : String(err), "error");
     } finally {
       setBusyAction(false);
     }
@@ -361,6 +365,8 @@ export function RunsApprovalsSection({
       const rec = await reconcileReceipt(activeReport.hostId, activeReport.receipt.requestId);
       useApp.getState().showToast(rec.detail || msg("状态已核实"), "info");
       await loadRunReport(activeReport.runId);
+    } catch (err) {
+      useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String((err as { message: unknown }).message) : String(err), "error");
     } finally {
       setBusyAction(false);
     }
@@ -479,6 +485,8 @@ export function RunsApprovalsSection({
                         try {
                           await cancelRun(activeReport.runId);
                           await loadRunReport(activeReport.runId);
+                        } catch (err) {
+                          useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String((err as { message: unknown }).message) : String(err), "error");
                         } finally {
                           setBusyAction(false);
                         }

@@ -11,6 +11,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
 import { pluginProblem } from "../plugins";
@@ -2838,69 +2839,72 @@ export function Sidebar() {
       )}
 
       {/* Delete confirmation modal */}
-      {deleteConfirm && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
-          onMouseDown={() => {
-            if (!deleting) setDeleteConfirm(null);
-          }}
-        >
+      {deleteConfirm && (() => {
+        const modal = (
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={
-              deleteConfirm.kind === "single"
-                ? deleteConfirm.localOnly ? msg("从 Helm 移除") : msg("永久删除会话")
-                : msg("清空已归档")
-            }
-            onMouseDown={(event) => event.stopPropagation()}
-            className="popover-panel flex w-[min(400px,92vw)] flex-col gap-3 rounded-[14px] p-5"
+            className="helm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+            onMouseDown={() => {
+              if (!deleting) setDeleteConfirm(null);
+            }}
           >
-            <h3 className="text-[15px] font-semibold text-ink">
-              {deleteConfirm.kind === "single"
-                ? deleteConfirm.localOnly ? msg("从 Helm 移除") : msg("永久删除会话？")
-                : msg("清空已归档？")}
-            </h3>
-            <p className="text-[13px] leading-[1.6] text-muted">
-              {deleteConfirm.kind === "single"
-                ? deleteConfirm.localOnly
-                  ? msg("原会话会保留在对应的 CLI 中。")
-                  : msg("确定永久删除「{title}」吗？将同时删除本地会话记录文件，此操作无法恢复。", { title: deleteConfirm.title })
-                : msg("确定清空 {count} 个已归档会话吗？Pi、OpenCode 和 Kimi Code 只会从 Helm 移除，Claude、Codex 和 Antigravity 的本地记录将永久删除。", { count: deleteConfirm.keys.length })}
-            </p>
-            <div className="mt-1 flex items-center justify-end gap-2">
-              <button
-                ref={deleteCancelRef}
-                type="button"
-                disabled={deleting}
-                onClick={() => setDeleteConfirm(null)}
-                className="rounded-[9px] border border-line bg-surface-2 px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
-              >
-                {msg("取消")}
-              </button>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => void handleConfirmDelete()}
-                className="inline-flex items-center gap-1.5 rounded-[9px] bg-danger px-3.5 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90"
-              >
-                {deleting ? (
-                  <>
-                    <span className="spinner !border-white !border-t-transparent" />
-                    <span>{msg("删除中…")}</span>
-                  </>
-                ) : (
-                  <span>
-                    {deleteConfirm.kind === "single"
-                      ? deleteConfirm.localOnly ? msg("移除") : msg("永久删除")
-                      : msg("全部删除")}
-                  </span>
-                )}
-              </button>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={
+                deleteConfirm.kind === "single"
+                  ? deleteConfirm.localOnly ? msg("从 Helm 移除") : msg("永久删除会话")
+                  : msg("清空已归档")
+              }
+              onMouseDown={(event) => event.stopPropagation()}
+              className="popover-panel flex w-[min(400px,92vw)] flex-col gap-3 rounded-[14px] p-5"
+            >
+              <h3 className="text-[15px] font-semibold text-ink">
+                {deleteConfirm.kind === "single"
+                  ? deleteConfirm.localOnly ? msg("从 Helm 移除") : msg("永久删除会话？")
+                  : msg("清空已归档？")}
+              </h3>
+              <p className="text-[13px] leading-[1.6] text-muted">
+                {deleteConfirm.kind === "single"
+                  ? deleteConfirm.localOnly
+                    ? msg("原会话会保留在对应的 CLI 中。")
+                    : msg("确定永久删除「{title}」吗？将同时删除本地会话记录文件，此操作无法恢复。", { title: deleteConfirm.title })
+                  : msg("确定清空 {count} 个已归档会话吗？Pi、OpenCode 和 Kimi Code 只会从 Helm 移除，Claude、Codex 和 Antigravity 的本地记录将永久删除。", { count: deleteConfirm.keys.length })}
+              </p>
+              <div className="mt-1 flex items-center justify-end gap-2">
+                <button
+                  ref={deleteCancelRef}
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => setDeleteConfirm(null)}
+                  className="rounded-[9px] border border-line bg-surface-2 px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+                >
+                  {msg("取消")}
+                </button>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => void handleConfirmDelete()}
+                  className="inline-flex items-center gap-1.5 rounded-[9px] bg-danger px-3.5 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90"
+                >
+                  {deleting ? (
+                    <>
+                      <span className="spinner !border-white !border-t-transparent" />
+                      <span>{msg("删除中…")}</span>
+                    </>
+                  ) : (
+                    <span>
+                      {deleteConfirm.kind === "single"
+                        ? deleteConfirm.localOnly ? msg("移除") : msg("永久删除")
+                        : msg("全部删除")}
+                    </span>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+        return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
+      })()}
 
       {/* Project archive confirmation modal */}
       {archiveConfirm && (

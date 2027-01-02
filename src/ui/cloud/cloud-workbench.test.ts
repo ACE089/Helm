@@ -420,4 +420,39 @@ describe("Cloud Workbench UI (Workspaces, Sync, Hosts, Runs/Approvals, Shell)", 
     );
     expect(html).toContain("对比两端");
   });
+
+  it("renders vertical single-column config forms, bounded popovers, empty-host CTA, and unclipped SyncDrawer list", async () => {
+    activeBridge = createMockBridge("cloud-conflict");
+    await useCloudStore.getState().refreshAll();
+    const ws = useCloudStore.getState().workspaces[0];
+    await useCloudStore.getState().compareSync(ws.workspaceCopyId, "toLocal");
+
+    // SyncDrawer diff list container must not clip dropdown menus with overflow-hidden
+    const syncHtml = renderToStaticMarkup(
+      React.createElement(SyncDrawer, {
+        workspace: ws,
+        initialDirection: "toLocal",
+        onClose: () => {},
+      }),
+    );
+    expect(syncHtml).toContain("helm-modal-backdrop");
+    expect(syncHtml).not.toContain('divide-y divide-line overflow-hidden rounded-2xl border border-line bg-surface');
+
+    // WorkspaceCreateDialog uses bounded popover container and disables empty host select cleanly
+    useCloudStore.setState({ hosts: [] });
+    const createEmptyHostHtml = renderToStaticMarkup(
+      React.createElement(WorkspaceCreateDialog, {
+        initialMode: "startFromGit",
+        onClose: () => {},
+      }),
+    );
+    expect(createEmptyHostHtml).toContain("data-popover-bounds");
+    expect(createEmptyHostHtml).toContain("请先添加一台主机");
+    expect(createEmptyHostHtml).not.toContain("sm:grid-cols-2");
+
+    // Empty HostsSection renders a direct Add Host CTA in the detail pane
+    const emptyHostsHtml = renderToStaticMarkup(React.createElement(HostsSection, { active: true }));
+    expect(emptyHostsHtml).toContain("选择或添加一台主机以管理常驻服务与智能体配置");
+    expect(emptyHostsHtml).toContain(">添加主机<");
+  });
 });

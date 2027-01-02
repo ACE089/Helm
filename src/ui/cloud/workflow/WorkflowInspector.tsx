@@ -190,7 +190,7 @@ function TriggerFields({
       </div>
 
       {activeMode === "once" && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col gap-1.5">
           <input
             type="datetime-local"
             aria-label={msg("单次执行时间")}
@@ -202,36 +202,38 @@ function TriggerFields({
                 atMs: Number.isFinite(parsed) ? parsed : null,
               });
             }}
-            className="drawer-field h-8 px-2.5 text-[12.5px] tabular-nums outline-none"
+            className="drawer-field h-9 w-full px-3 text-[12.5px] tabular-nums outline-none"
           />
           <span className="text-[11.5px] text-subtle">{trigger.timezone}</span>
         </div>
       )}
 
       {activeMode !== "manual" && activeMode !== "once" && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col gap-2">
           {activeMode === "monthly" && (
-            <select
-              aria-label={msg("每月日期")}
-              value={trigger.dayOfMonth ?? 1}
-              onChange={(e) => onChange({ ...trigger, dayOfMonth: Number(e.target.value) })}
-              className="drawer-field h-8 px-2 text-[12.5px] outline-none"
-            >
-              {Array.from({ length: 31 }, (_, i) => (
-                <option key={i + 1} value={i + 1}>
-                  {msg("每月 {day} 日", { day: i + 1 })}
-                </option>
-              ))}
-            </select>
+            <SettingSelect
+              fullWidth
+              size="md"
+              align="start"
+              ariaLabel={msg("每月日期")}
+              value={String(trigger.dayOfMonth ?? 1)}
+              options={Array.from({ length: 31 }, (_, i) => ({
+                value: String(i + 1),
+                label: msg("每月 {day} 日", { day: i + 1 }),
+              }))}
+              onChange={(v) => onChange({ ...trigger, dayOfMonth: Number(v) })}
+            />
           )}
-          <input
-            type="time"
-            aria-label={msg("触发时间")}
-            value={trigger.time ?? "01:00"}
-            onChange={(e) => onChange({ ...trigger, time: e.target.value })}
-            className="drawer-field h-8 px-2.5 text-[12.5px] tabular-nums outline-none"
-          />
-          <span className="text-[11.5px] text-subtle">{trigger.timezone}</span>
+          <div className="flex items-center gap-2">
+            <input
+              type="time"
+              aria-label={msg("触发时间")}
+              value={trigger.time ?? "01:00"}
+              onChange={(e) => onChange({ ...trigger, time: e.target.value })}
+              className="drawer-field h-9 min-w-0 flex-1 px-3 text-[12.5px] tabular-nums outline-none"
+            />
+            <span className="shrink-0 text-[11.5px] text-subtle">{trigger.timezone}</span>
+          </div>
         </div>
       )}
 
@@ -267,19 +269,22 @@ function TriggerFields({
 
       <Disclosure>
         {showAdvanced && (
-          <div className="drawer-group space-y-2.5 p-3 text-[12px]">
-            <label className="block space-y-1">
+          <div className="drawer-group space-y-3 p-3 text-[12px]">
+            <label className="flex flex-col gap-1.5">
               <span className="text-muted">{msg("时区")}</span>
               <input
                 type="text"
                 value={trigger.timezone}
                 onChange={(e) => onChange({ ...trigger, timezone: e.target.value })}
-                className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
               />
             </label>
-            <div className="space-y-1">
-              <span className="block text-muted">{msg("错过执行策略")}</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-muted">{msg("错过执行策略")}</span>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("错过执行策略")}
                 value={trigger.misfirePolicy}
                 options={[
@@ -291,9 +296,12 @@ function TriggerFields({
                 }
               />
             </div>
-            <div className="space-y-1">
-              <span className="block text-muted">{msg("运行重叠策略")}</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-muted">{msg("运行重叠策略")}</span>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("运行重叠策略")}
                 value={trigger.overlapPolicy}
                 options={[
@@ -533,10 +541,13 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
             </button>
           )}
         </header>
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-          <div className="space-y-1.5">
-            <span className="block text-[12px] font-medium text-muted">{msg("触发条件")}</span>
+        <div data-popover-bounds className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-muted">{msg("触发条件")}</span>
             <SettingSelect
+              fullWidth
+              size="md"
+              align="start"
               ariaLabel={msg("连线条件")}
               value={selectedEdge.condition}
               options={(["always", "onSuccess", "onFailure", "onApproved", "onRework", "onChanges", "onNoChanges"] as const).map(
@@ -553,8 +564,8 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
             />
           </div>
           {(rework || selectedEdge.condition === "onRework") && (
-            <label className="block space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("最多返工次数")}</span>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("最多返工次数")}</span>
               <input
                 type="number"
                 min={0}
@@ -568,7 +579,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                     Math.max(0, Number(e.target.value) || 0),
                   )
                 }
-                className="drawer-field h-8 w-28 px-2.5 text-[13px] tabular-nums outline-none"
+                className="drawer-field h-9 w-full px-3 text-[13px] tabular-nums outline-none"
               />
             </label>
           )}
@@ -606,14 +617,14 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
           )}
         </header>
 
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-          <label className="block space-y-1.5">
-            <span className="block text-[12px] font-medium text-muted">{msg("流程名称")}</span>
+        <div data-popover-bounds className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+          <label className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-muted">{msg("流程名称")}</span>
             <input
               type="text"
               value={draft.name}
               onChange={(e) => onUpdateDraftMeta({ name: e.target.value })}
-              className="drawer-field h-8 w-full px-2.5 text-[13px] outline-none"
+              className="drawer-field h-9 w-full px-3 text-[13px] outline-none"
             />
           </label>
 
@@ -621,7 +632,11 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
           <div className="space-y-2">
             <span className="block text-[12px] font-medium text-muted">{msg("主机与项目")}</span>
             <SettingSelect
+              fullWidth
+              size="md"
+              align="start"
               ariaLabel={msg("目标主机")}
+              placeholder={msg("请先添加一台主机")}
               value={draft.hostId}
               options={hosts.map((h) => ({
                 value: h.hostId,
@@ -631,6 +646,9 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
               onChange={(hostId) => onUpdateDraftMeta({ hostId })}
             />
             <SettingSelect
+              fullWidth
+              size="md"
+              align="start"
               ariaLabel={msg("关联工作副本")}
               value={draft.workspaceCopyId ?? ""}
               options={[
@@ -672,6 +690,9 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
               ) : (
                 <div className="space-y-2">
                   <SettingSelect
+                    fullWidth
+                    size="md"
+                    align="start"
                     ariaLabel={msg("代码起点模式")}
                     value={workspaceNode.config.sourceMode}
                     options={[
@@ -703,7 +724,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                           });
                         }
                       }}
-                      className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                      className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
                     />
                   )}
                   {workspaceNode.config.sourceMode === "gitBranch" && (
@@ -717,7 +738,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                           config: { ...workspaceNode.config, baseBranch: e.target.value },
                         });
                       }}
-                      className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                      className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
                     />
                   )}
                 </div>
@@ -787,47 +808,45 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
             />
             <Disclosure>
               {showFlowAdvanced && (
-                <div className="drawer-group mt-1.5 space-y-2.5 p-3 text-[12px]">
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="space-y-1">
-                      <span className="text-muted">{msg("总时长上限（分钟）")}</span>
-                      <input
-                        type="number"
-                        min={5}
-                        max={720}
-                        value={draft.publishScope.maxDurationMinutes}
-                        onChange={(e) =>
-                          onUpdateDraftMeta({
-                            publishScope: {
-                              ...draft.publishScope,
-                              maxDurationMinutes: Math.max(5, Number(e.target.value) || 60),
-                            },
-                          })
-                        }
-                        className="drawer-field h-8 w-full px-2 tabular-nums outline-none"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-muted">{msg("智能体轮次上限")}</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={200}
-                        value={draft.publishScope.maxAgentTurns}
-                        onChange={(e) =>
-                          onUpdateDraftMeta({
-                            publishScope: {
-                              ...draft.publishScope,
-                              maxAgentTurns: Math.max(1, Number(e.target.value) || 20),
-                            },
-                          })
-                        }
-                        className="drawer-field h-8 w-full px-2 tabular-nums outline-none"
-                      />
-                    </label>
-                  </div>
+                <div className="drawer-group mt-1.5 space-y-3 p-3 text-[12px]">
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-muted">{msg("总时长上限（分钟）")}</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={720}
+                      value={draft.publishScope.maxDurationMinutes}
+                      onChange={(e) =>
+                        onUpdateDraftMeta({
+                          publishScope: {
+                            ...draft.publishScope,
+                            maxDurationMinutes: Math.max(5, Number(e.target.value) || 60),
+                          },
+                        })
+                      }
+                      className="drawer-field h-9 w-full px-3 tabular-nums outline-none"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5">
+                    <span className="text-muted">{msg("智能体轮次上限")}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={200}
+                      value={draft.publishScope.maxAgentTurns}
+                      onChange={(e) =>
+                        onUpdateDraftMeta({
+                          publishScope: {
+                            ...draft.publishScope,
+                            maxAgentTurns: Math.max(1, Number(e.target.value) || 20),
+                          },
+                        })
+                      }
+                      className="drawer-field h-9 w-full px-3 tabular-nums outline-none"
+                    />
+                  </label>
                   {!draft.noGitMode && (
-                    <label className="block space-y-1">
+                    <label className="flex flex-col gap-1.5">
                       <span className="text-muted">{msg("任务分支前缀")}</span>
                       <input
                         type="text"
@@ -837,7 +856,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                             publishScope: { ...draft.publishScope, branchPrefix: e.target.value },
                           })
                         }
-                        className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                        className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
                       />
                     </label>
                   )}
@@ -878,9 +897,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
       case "workspace":
         return (
           <div className="space-y-3">
-            <div className="space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("代码起点")}</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("代码起点")}</span>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("任务空间起点")}
                 value={cfg.sourceMode}
                 options={
@@ -924,41 +946,41 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
               </div>
             )}
             {!draft.noGitMode && cfg.sourceMode === "gitCommit" && (
-              <label className="block space-y-1.5">
-                <span className="block text-[12px] font-medium text-muted">{msg("指定 Git 提交")}</span>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[12px] font-medium text-muted">{msg("指定 Git 提交")}</span>
                 <input
                   type="text"
                   value={cfg.pinnedCommit ?? ""}
                   onChange={(e) =>
                     onUpdateNode(selectedNode.id, { config: { ...cfg, pinnedCommit: e.target.value } })
                   }
-                  className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                  className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
                 />
               </label>
             )}
             {!draft.noGitMode && cfg.sourceMode === "gitBranch" && (
-              <label className="block space-y-1.5">
-                <span className="block text-[12px] font-medium text-muted">{msg("基线分支")}</span>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[12px] font-medium text-muted">{msg("基线分支")}</span>
                 <input
                   type="text"
                   value={cfg.baseBranch ?? "origin/main"}
                   onChange={(e) =>
                     onUpdateNode(selectedNode.id, { config: { ...cfg, baseBranch: e.target.value } })
                   }
-                  className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                  className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
                 />
               </label>
             )}
             {!draft.noGitMode && (
-              <label className="block space-y-1.5">
-                <span className="block text-[12px] font-medium text-muted">{msg("任务分支前缀")}</span>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[12px] font-medium text-muted">{msg("任务分支前缀")}</span>
                 <input
                   type="text"
                   value={cfg.branchPrefix}
                   onChange={(e) =>
                     onUpdateNode(selectedNode.id, { config: { ...cfg, branchPrefix: e.target.value } })
                   }
-                  className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                  className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
                 />
               </label>
             )}
@@ -968,7 +990,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
       case "agent": {
         const pickerRuntime: ScheduleRuntime = {
           harness: cfg.agent,
-          mode: cfg.permissionMode === "acceptEdits" ? "acceptEdits" : "default",
+          mode:
+            cfg.permissionMode === "readOnly"
+              ? "plan"
+              : cfg.permissionMode === "acceptEdits"
+                ? "acceptEdits"
+                : "default",
           model: cfg.agent === "claude" ? (cfg.model ?? null) : null,
           effort: cfg.agent === "claude" ? (cfg.effort ?? null) : null,
           acpConfig:
@@ -977,7 +1004,14 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                   ...(cfg.model ? { model: cfg.model } : {}),
                   ...(cfg.effort ? { thought_level: cfg.effort } : {}),
                   ...(cfg.agent === "codex"
-                    ? { mode: cfg.permissionMode === "readOnly" ? "readOnly" : "review" }
+                    ? {
+                        mode:
+                          cfg.permissionMode === "acceptEdits"
+                            ? "review"
+                            : cfg.permissionMode === "default"
+                              ? "custom"
+                              : "ask",
+                      }
                     : {}),
                 }
               : {},
@@ -999,8 +1033,16 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                     const nextModel = next.harness === "claude" ? next.model : next.acpConfig.model ?? null;
                     const nextEffort =
                       next.harness === "claude" ? next.effort : next.acpConfig.thought_level ?? null;
-                    const nextPerm: RemotePermissionMode =
-                      next.mode === "acceptEdits" ? "acceptEdits" : cfg.permissionMode;
+                    let nextPerm: RemotePermissionMode = cfg.permissionMode;
+                    if (next.harness === "claude") {
+                      if (next.mode === "plan") nextPerm = "readOnly";
+                      else if (next.mode === "acceptEdits" || next.mode === "auto") nextPerm = "acceptEdits";
+                      else nextPerm = cfg.permissionMode === "default" ? "default" : "review";
+                    } else if (next.harness === "codex" && next.acpConfig.mode) {
+                      if (next.acpConfig.mode === "review") nextPerm = "acceptEdits";
+                      else if (next.acpConfig.mode === "custom") nextPerm = "default";
+                      else nextPerm = cfg.permissionMode === "readOnly" ? "readOnly" : "review";
+                    }
                     onUpdateNode(selectedNode.id, {
                       config: {
                         ...cfg,
@@ -1018,8 +1060,8 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
               </p>
             </div>
 
-            <label className="block space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("要它做什么（任务提示词）")}</span>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("要它做什么（任务提示词）")}</span>
               <textarea
                 rows={4}
                 value={cfg.prompt}
@@ -1027,16 +1069,19 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                   onUpdateNode(selectedNode.id, { config: { ...cfg, prompt: e.target.value } })
                 }
                 placeholder={msg("描述目标改动、约束条件和验收标准…")}
-                className="drawer-field w-full resize-y px-2.5 py-2 text-[12.5px] leading-relaxed outline-none placeholder:text-subtle"
+                className="drawer-field w-full resize-y px-3 py-2 text-[12.5px] leading-relaxed outline-none placeholder:text-subtle"
               />
             </label>
 
             <Disclosure>
               {showStepAdvanced && (
-                <div className="drawer-group space-y-2.5 p-3 text-[12px]">
-                  <div className="space-y-1">
-                    <span className="block text-muted">{msg("可用权限")}</span>
+                <div className="drawer-group space-y-3 p-3 text-[12px]">
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-muted">{msg("可用权限")}</span>
                     <SettingSelect
+                      fullWidth
+                      size="md"
+                      align="start"
                       ariaLabel={msg("智能体权限")}
                       value={cfg.permissionMode}
                       options={[
@@ -1051,7 +1096,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                       }
                     />
                   </div>
-                  <label className="block space-y-1">
+                  <label className="flex flex-col gap-1.5">
                     <span className="text-muted">{msg("超时上限（分钟）")}</span>
                     <input
                       type="number"
@@ -1063,10 +1108,10 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                           config: { ...cfg, timeoutMinutes: Math.max(1, Number(e.target.value) || 30) },
                         })
                       }
-                      className="drawer-field h-8 w-28 px-2 tabular-nums outline-none"
+                      className="drawer-field h-9 w-full px-3 tabular-nums outline-none"
                     />
                   </label>
-                  <label className="block space-y-1">
+                  <label className="flex flex-col gap-1.5">
                     <span className="text-muted">{msg("独立副本标识（并行写入隔离）")}</span>
                     <input
                       type="text"
@@ -1077,7 +1122,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                           config: { ...cfg, isolatedCopyKey: e.target.value.trim() || null },
                         })
                       }
-                      className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none placeholder:text-subtle"
+                      className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none placeholder:text-subtle"
                     />
                   </label>
                 </div>
@@ -1090,19 +1135,19 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
       case "test":
         return (
           <div className="space-y-3">
-            <label className="block space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("测试脚本名称")}</span>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("测试脚本名称")}</span>
               <input
                 type="text"
                 value={cfg.scriptName}
                 onChange={(e) =>
                   onUpdateNode(selectedNode.id, { config: { ...cfg, scriptName: e.target.value } })
                 }
-                className="drawer-field h-8 w-full px-2.5 text-[12.5px] outline-none"
+                className="drawer-field h-9 w-full px-3 text-[12.5px] outline-none"
               />
             </label>
-            <label className="block space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("执行命令")}</span>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("执行命令")}</span>
               <textarea
                 rows={2}
                 value={cfg.command}
@@ -1112,7 +1157,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                   })
                 }
                 placeholder="pnpm typecheck && pnpm test"
-                className="drawer-field w-full resize-y px-2.5 py-2 font-mono text-[12px] outline-none"
+                className="drawer-field w-full resize-y px-3 py-2 font-mono text-[12px] outline-none"
               />
             </label>
             <div className="drawer-group flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
@@ -1139,8 +1184,8 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
             </div>
             <Disclosure>
               {showStepAdvanced && (
-                <div className="drawer-group grid grid-cols-2 gap-2 p-3 text-[12px]">
-                  <label className="space-y-1">
+                <div className="drawer-group space-y-3 p-3 text-[12px]">
+                  <label className="flex flex-col gap-1.5">
                     <span className="text-muted">{msg("超时（分钟）")}</span>
                     <input
                       type="number"
@@ -1152,10 +1197,10 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                           config: { ...cfg, timeoutMinutes: Math.max(1, Number(e.target.value) || 20) },
                         })
                       }
-                      className="drawer-field h-8 w-full px-2 tabular-nums outline-none"
+                      className="drawer-field h-9 w-full px-3 tabular-nums outline-none"
                     />
                   </label>
-                  <label className="space-y-1">
+                  <label className="flex flex-col gap-1.5">
                     <span className="text-muted">{msg("命令级重试")}</span>
                     <input
                       type="number"
@@ -1167,7 +1212,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                           config: { ...cfg, retries: Math.max(0, Number(e.target.value) || 0) },
                         })
                       }
-                      className="drawer-field h-8 w-full px-2 tabular-nums outline-none"
+                      className="drawer-field h-9 w-full px-3 tabular-nums outline-none"
                     />
                   </label>
                 </div>
@@ -1179,9 +1224,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
       case "review":
         return (
           <div className="space-y-3">
-            <div className="space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("谁来审阅")}</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("谁来审阅")}</span>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("审阅方式")}
                 value={cfg.reviewer}
                 options={[
@@ -1199,20 +1247,20 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                 }
               />
             </div>
-            <label className="block space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("审阅要求")}</span>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("审阅要求")}</span>
               <textarea
                 rows={3}
                 value={cfg.instructions}
                 onChange={(e) =>
                   onUpdateNode(selectedNode.id, { config: { ...cfg, instructions: e.target.value } })
                 }
-                className="drawer-field w-full resize-y px-2.5 py-2 text-[12.5px] outline-none"
+                className="drawer-field w-full resize-y px-3 py-2 text-[12.5px] outline-none"
               />
             </label>
             <Disclosure>
               {showStepAdvanced && (
-                <div className="drawer-group space-y-2.5 p-3 text-[12px]">
+                <div className="drawer-group space-y-3 p-3 text-[12px]">
                   <label className="flex items-center justify-between gap-2">
                     <span className="text-muted">{msg("退回返工时附带审阅意见")}</span>
                     <button
@@ -1229,9 +1277,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                       <span aria-hidden="true" />
                     </button>
                   </label>
-                  <div className="space-y-1">
-                    <span className="block text-muted">{msg("返工次数耗尽后")}</span>
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-muted">{msg("返工次数耗尽后")}</span>
                     <SettingSelect
+                      fullWidth
+                      size="md"
+                      align="start"
                       ariaLabel={msg("返工耗尽后处理")}
                       value={cfg.onReworkExhausted}
                       options={[
@@ -1267,9 +1318,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
             </div>
             <Disclosure>
               {showStepAdvanced && (
-                <div className="drawer-group space-y-1.5 p-3 text-[12px]">
-                  <span className="block text-muted">{msg("某一路失败时其他并行步骤")}</span>
+                <div className="drawer-group flex flex-col gap-1.5 p-3 text-[12px]">
+                  <span className="text-muted">{msg("某一路失败时其他并行步骤")}</span>
                   <SettingSelect
+                    fullWidth
+                    size="md"
+                    align="start"
                     ariaLabel={msg("并行失败策略")}
                     value={cfg.onSiblingFailure}
                     options={[
@@ -1290,9 +1344,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
 
       case "join":
         return (
-          <div className="space-y-2 text-[12px]">
-            <span className="block font-medium text-muted">{msg("汇合策略")}</span>
+          <div className="flex flex-col gap-1.5 text-[12px]">
+            <span className="font-medium text-muted">{msg("汇合策略")}</span>
             <SettingSelect
+              fullWidth
+              size="md"
+              align="start"
               ariaLabel={msg("汇合策略")}
               value={cfg.mergeStrategy}
               options={[
@@ -1354,9 +1411,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
       case "commit":
         return (
           <div className="space-y-3 text-[12px]">
-            <div className="space-y-1.5">
-              <span className="block font-medium text-muted">{msg("提交说明生成环境")}</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="font-medium text-muted">{msg("提交说明生成环境")}</span>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("提交说明生成环境")}
                 value={cfg.commitAgent}
                 options={[
@@ -1370,9 +1430,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                 }
               />
             </div>
-            <div className="space-y-1.5">
-              <span className="block font-medium text-muted">{msg("提交说明语言")}</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="font-medium text-muted">{msg("提交说明语言")}</span>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("提交说明语言")}
                 value={cfg.commitLanguage}
                 options={[
@@ -1393,9 +1456,12 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
       case "push":
         return (
           <div className="space-y-3">
-            <div className="space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("发布策略")}</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("发布策略")}</span>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("发布策略")}
                 value={cfg.publishMode}
                 options={[
@@ -1406,8 +1472,8 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                 onChange={(v) => onSetPublishMode(v as PublishMode)}
               />
             </div>
-            <label className="block space-y-1.5">
-              <span className="block text-[12px] font-medium text-muted">{msg("将创建的分支前缀")}</span>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-[12px] font-medium text-muted">{msg("将创建的分支前缀")}</span>
               <input
                 type="text"
                 value={cfg.branchPrefix}
@@ -1416,7 +1482,7 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                     config: { ...cfg, branchPrefix: e.target.value },
                   })
                 }
-                className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+                className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
               />
               <span className="block font-mono text-[11px] text-subtle">
                 {msg("分支示例：{example}", { example: `${cfg.branchPrefix}042` })}
@@ -1430,15 +1496,15 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
 
       case "saveSnapshot":
         return (
-          <label className="block space-y-1.5">
-            <span className="block text-[12px] font-medium text-muted">{msg("结果快照命名模板")}</span>
+          <label className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-muted">{msg("结果快照命名模板")}</span>
             <input
               type="text"
               value={cfg.labelTemplate}
               onChange={(e) =>
                 onUpdateNode(selectedNode.id, { config: { ...cfg, labelTemplate: e.target.value } })
               }
-              className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none"
+              className="drawer-field h-9 w-full px-3 font-mono text-[12px] outline-none"
             />
           </label>
         );
@@ -1491,14 +1557,14 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-        <label className="block space-y-1.5">
-          <span className="block text-[12px] font-medium text-muted">{msg("步骤名称")}</span>
+      <div data-popover-bounds className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+        <label className="flex flex-col gap-1.5">
+          <span className="text-[12px] font-medium text-muted">{msg("步骤名称")}</span>
           <input
             type="text"
             value={selectedNode.title}
             onChange={(e) => onUpdateNode(selectedNode.id, { title: e.target.value })}
-            className="drawer-field h-8 w-full px-2.5 text-[13px] outline-none"
+            className="drawer-field h-9 w-full px-3 text-[13px] outline-none"
           />
         </label>
 
@@ -1538,6 +1604,9 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
                         </button>
                       </div>
                       <SettingSelect
+                        fullWidth
+                        size="md"
+                        align="start"
                         ariaLabel={conditionLabel(edge.condition)}
                         value={edge.to}
                         options={rework ? reworkTargetOptions : targetNodeOptions}
@@ -1573,15 +1642,21 @@ export function WorkflowInspector(props: WorkflowInspectorProps) {
             )}
 
             {/* Add new outcome or rework edge from form without dragging */}
-            <div className="drawer-group space-y-2 p-2.5 text-[12px]">
+            <div className="drawer-group space-y-2.5 p-2.5 text-[12px]">
               <div className="text-[11.5px] font-medium text-muted">{msg("新增去向或返工")}</div>
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("选择出口结果")}
                 value={effectiveOutcomeCond}
                 options={meta.supportedOutcomes.map((c) => ({ value: c, label: conditionLabel(c) }))}
                 onChange={(v) => setNewOutcomeCond(v as WorkflowEdgeCondition)}
               />
               <SettingSelect
+                fullWidth
+                size="md"
+                align="start"
                 ariaLabel={msg("选择目标步骤")}
                 value={newOutcomeTarget}
                 options={[

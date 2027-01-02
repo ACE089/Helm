@@ -11,6 +11,7 @@ export function SettingSelect({
   filterLabel,
   ariaLabel,
   title,
+  placeholder,
   up,
   disabled,
   menuWidth,
@@ -23,6 +24,7 @@ export function SettingSelect({
   filterLabel?: string;
   ariaLabel?: string;
   title?: string;
+  placeholder?: string;
   menuWidth?: string;
   align?: "start" | "end";
   fullWidth?: boolean;
@@ -81,7 +83,9 @@ export function SettingSelect({
     setPanelPlacement(resolvedPlacement);
   }, [open, up, options.length]);
 
-  const label = options[selected]?.label ?? value;
+  const isDisabled = Boolean(disabled) || options.length === 0;
+  const label = options[selected]?.label ?? (value || placeholder || "");
+  const isPlaceholder = selected < 0 && !value && Boolean(placeholder);
   const width = filterLabel || fullWidth ? "w-full" : "w-[220px] max-w-full";
   const resolvedMenuWidth =
     menuWidth ??
@@ -104,25 +108,26 @@ export function SettingSelect({
     <div ref={root} className={rootClass}>
       <button
         type="button"
-        disabled={disabled}
+        disabled={isDisabled}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel ?? (filterLabel ? `${filterLabel}，${label}` : undefined)}
         title={title ?? label}
         onKeyDown={(event) => {
-          if (isImeComposing(event) || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+          if (isImeComposing(event) || !["ArrowDown", "ArrowUp"].includes(event.key) || !options.length) return;
           event.preventDefault();
           setIndex(Math.max(0, selected));
           setOpen(true);
         }}
         onClick={() => {
+          if (isDisabled) return;
           setIndex(Math.max(0, selected));
           setOpen((current) => !current);
         }}
         className={triggerClass}
       >
         {options[selected]?.icon}
-        <span className="min-w-0 flex-1 truncate text-left" style={{ fontFamily: options[selected]?.fontFamily }}>{label}</span>
+        <span className={`min-w-0 flex-1 truncate text-left ${isPlaceholder ? "text-subtle" : ""}`} style={{ fontFamily: options[selected]?.fontFamily }}>{label}</span>
         <IconChevronDown size={13} className="menu-chevron shrink-0 text-muted" />
       </button>
       <MenuPresence>{open && (
@@ -141,9 +146,11 @@ export function SettingSelect({
             } else if (event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();
+              event.nativeEvent.stopImmediatePropagation();
               setOpen(false);
               root.current?.querySelector("button")?.focus();
             } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              if (!options.length) return;
               event.preventDefault();
               const delta = event.key === "ArrowDown" ? 1 : -1;
               for (let step = 1; step <= options.length; step++) {

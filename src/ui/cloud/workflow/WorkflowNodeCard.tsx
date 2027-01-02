@@ -74,16 +74,26 @@ export function summarizeNodeCard(
   switch (cfg.kind) {
     case "trigger": {
       const t = cfg.trigger;
+      const onceText =
+        t.mode === "once" && t.atMs && Number.isFinite(t.atMs)
+          ? (() => {
+              const d = new Date(t.atMs);
+              const pad = (n: number) => String(n).padStart(2, "0");
+              return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+            })()
+          : null;
       const modeLabel =
         t.mode === "manual"
           ? msg("手动")
-          : t.mode === "daily"
-            ? `${msg("每天")} ${t.time ?? "01:00"}`
-            : t.mode === "weekly"
-              ? `${msg("每周")} ${t.time ?? "01:00"}`
-              : t.mode === "monthly"
-                ? msg("每月 {day} 日", { day: t.dayOfMonth ?? 1 })
-                : msg("定时");
+          : t.mode === "once"
+            ? onceText ?? msg("仅一次")
+            : t.mode === "daily"
+              ? `${msg("每天")} ${t.time ?? "01:00"}`
+              : t.mode === "weekly"
+                ? `${msg("每周")} ${t.time ?? "01:00"}`
+                : t.mode === "monthly"
+                  ? msg("每月 {day} 日", { day: t.dayOfMonth ?? 1 })
+                  : msg("定时");
       return { badge: modeLabel, detail: t.timezone, badgeTone: "blue" };
     }
     case "workspace": {

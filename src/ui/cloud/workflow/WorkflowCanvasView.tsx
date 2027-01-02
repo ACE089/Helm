@@ -57,6 +57,7 @@ import { isImeComposing } from "../../ime";
 import { MenuPresence } from "../../MenuPresence";
 import { HoverHighlight } from "../../SelectionMotion";
 import { SettingSelect } from "../../SettingSelect";
+import { CloudModalPortal } from "../CloudModal";
 import {
   buildEdgeGeometry,
   buildPreviewWirePath,
@@ -298,8 +299,23 @@ export function WorkflowCanvasView({
       setDragSession(null);
       setLiveNodeOffsets(null);
       setSpacePressed(false);
+      useWorkflowStore.getState().cancelDeleteNode();
     }
   }, [visible]);
+
+  useEffect(() => {
+    if (!pendingDeleteImpact) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e) || e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        useWorkflowStore.getState().cancelDeleteNode();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [pendingDeleteImpact]);
 
   // Dismiss toolbar "+ step" menu on outside click / Escape
   useEffect(() => {
@@ -668,6 +684,7 @@ export function WorkflowCanvasView({
       return;
     }
     if (event.key === "Escape") {
+      if (event.defaultPrevented || pendingDeleteImpact) return;
       if (dragSession) {
         setDragSession(null);
         setLiveNodeOffsets(null);
@@ -1370,44 +1387,46 @@ export function WorkflowCanvasView({
 
       {/* Delete Branch Impact Confirmation Dialog (§4.1 #3) */}
       {pendingDeleteImpact && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
-          onMouseDown={() => useWorkflowStore.getState().cancelDeleteNode()}
-        >
+        <CloudModalPortal>
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={msg("确认移除步骤")}
-            onMouseDown={(e) => e.stopPropagation()}
-            className="helm-modal-panel w-[min(420px,92vw)] rounded-[16px] border border-line-strong bg-canvas p-5 text-ink shadow-2xl"
+            className="helm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+            onMouseDown={() => useWorkflowStore.getState().cancelDeleteNode()}
           >
-            <h3 className="text-[15px] font-semibold text-ink-strong">{msg("删除该步骤将影响分支流向")}</h3>
-            <ul className="mt-2.5 list-disc space-y-1 pl-5 text-[12.5px] leading-relaxed text-muted">
-              {pendingDeleteImpact.impact.warnings.map((w, i) => (
-                <li key={i}>{w}</li>
-              ))}
-            </ul>
-            <p className="mt-2.5 text-[12px] text-subtle">
-              {msg("移除后可通过「撤销」随时恢复。")}
-            </p>
-            <div className="mt-4 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => useWorkflowStore.getState().cancelDeleteNode()}
-                className="h-8 rounded-lg border border-line px-3 text-[12.5px] text-ink hover:bg-hover"
-              >
-                {msg("取消")}
-              </button>
-              <button
-                type="button"
-                onClick={() => useWorkflowStore.getState().confirmDeleteNode()}
-                className="h-8 rounded-lg bg-danger px-3.5 text-[12.5px] font-medium text-white hover:opacity-90"
-              >
-                {msg("确认移除")}
-              </button>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={msg("确认移除步骤")}
+              onMouseDown={(e) => e.stopPropagation()}
+              className="helm-modal-panel w-[min(420px,92vw)] rounded-[16px] border border-line-strong bg-canvas p-5 text-ink shadow-2xl"
+            >
+              <h3 className="text-[15px] font-semibold text-ink-strong">{msg("删除该步骤将影响分支流向")}</h3>
+              <ul className="mt-2.5 list-disc space-y-1 pl-5 text-[12.5px] leading-relaxed text-muted">
+                {pendingDeleteImpact.impact.warnings.map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+              <p className="mt-2.5 text-[12px] text-subtle">
+                {msg("移除后可通过「撤销」随时恢复。")}
+              </p>
+              <div className="mt-4 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => useWorkflowStore.getState().cancelDeleteNode()}
+                  className="h-8 rounded-lg border border-line px-3 text-[12.5px] text-ink hover:bg-hover"
+                >
+                  {msg("取消")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => useWorkflowStore.getState().confirmDeleteNode()}
+                  className="h-8 rounded-lg bg-danger px-3.5 text-[12.5px] font-medium text-white hover:opacity-90"
+                >
+                  {msg("确认移除")}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        </CloudModalPortal>
       )}
     </div>
   );

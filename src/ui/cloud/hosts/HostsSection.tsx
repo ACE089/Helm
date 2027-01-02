@@ -36,6 +36,7 @@ import {
 import { isImeComposing } from "../../ime";
 import { Alert } from "../../Alert";
 import { CloudList } from "../CloudList";
+import { CloudModalPortal } from "../CloudModal";
 import { SelectionThumb } from "../../SelectionMotion";
 import { SettingSelect } from "../../SettingSelect";
 
@@ -96,7 +97,7 @@ function AddHostDialog({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isImeComposing(e)) return;
+      if (isImeComposing(e) || e.defaultPrevented) return;
       if (e.key === "Escape" && !busy) onClose();
     };
     document.addEventListener("keydown", onKey);
@@ -110,8 +111,9 @@ function AddHostDialog({
     setBusy(true);
     setError("");
     const trimmedPort = port.trim();
-    const parsedPort = trimmedPort ? Number.parseInt(trimmedPort, 10) : NaN;
-    if (trimmedPort && (!Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535)) {
+    const isValidPortString = /^\d+$/.test(trimmedPort);
+    const parsedPort = isValidPortString ? Number.parseInt(trimmedPort, 10) : NaN;
+    if (trimmedPort && (!isValidPortString || !Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535)) {
       setError(msg("请输入 1–65535 之间的有效端口号，或留空跟随 SSH 配置"));
       setBusy(false);
       return;
@@ -142,62 +144,67 @@ function AddHostDialog({
   };
 
   return (
-    <div
-      className="helm-modal-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
-      onMouseDown={busy ? undefined : onClose}
-    >
+    <CloudModalPortal>
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={editing ? msg("编辑主机") : msg("添加主机")}
-        onMouseDown={(e) => e.stopPropagation()}
-        className="helm-modal-panel flex max-h-[min(680px,92vh)] w-[min(540px,94vw)] flex-col overflow-hidden rounded-[18px] border border-line-strong bg-canvas shadow-2xl"
+        className="helm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+        onMouseDown={busy ? undefined : onClose}
       >
-        <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <IconCloud size={16} className="text-muted" />
-            <h3 className="text-[15px] font-semibold text-ink-strong">
-              {editing ? msg("编辑主机") : msg("添加主机")}
-            </h3>
+        <form
+          role="dialog"
+          aria-modal="true"
+          aria-label={editing ? msg("编辑主机") : msg("添加主机")}
+          onMouseDown={(e) => e.stopPropagation()}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit();
+          }}
+          className="helm-modal-panel flex max-h-[min(740px,92vh)] w-[min(480px,94vw)] flex-col overflow-hidden rounded-[18px] border border-line-strong bg-canvas shadow-2xl"
+        >
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+            <div className="flex items-center gap-2">
+              <IconCloud size={16} className="text-muted" />
+              <h3 className="text-[15px] font-semibold text-ink-strong">
+                {editing ? msg("编辑主机") : msg("添加主机")}
+              </h3>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onClose}
+              aria-label={msg("关闭")}
+              className="cloud-icon-btn"
+            >
+              <IconX size={15} />
+            </button>
           </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onClose}
-            aria-label={msg("关闭")}
-            className="cloud-icon-btn"
-          >
-            <IconX size={15} />
-          </button>
-        </div>
 
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-ui">
-          <p className="text-ui-sm leading-relaxed text-muted">
-            {msg("优先使用系统 OpenSSH（支持 ~/.ssh/config、局域网、VPN 或 Tailscale）。连接后以远端主机 UUID 作为唯一身份，别名可随时修改。")}
-          </p>
+          <div data-popover-bounds className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-ui">
+            <p className="text-ui-sm leading-relaxed text-muted">
+              {msg("优先使用系统 OpenSSH（支持 ~/.ssh/config、局域网、VPN 或 Tailscale）。连接后以远端主机 UUID 作为唯一身份，别名可随时修改。")}
+            </p>
 
-          <div className="grid grid-cols-1 gap-x-3.5 gap-y-3.5 sm:grid-cols-2">
-            <label className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-ui-xs font-medium text-muted">{msg("主机名称")}</span>
-              <input
-                autoFocus
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder={msg("例如：开发机 A")}
-                className="drawer-field h-9 w-full px-3 text-ui outline-none placeholder:text-subtle"
-              />
-            </label>
-            <label className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-ui-xs font-medium text-muted">{msg("SSH 主机或别名")}</span>
-              <input
-                value={sshTarget}
-                onChange={(e) => setSshTarget(e.target.value)}
-                placeholder="dev-a.example.com"
-                className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:text-subtle"
-              />
-            </label>
+            <div className="flex flex-col gap-3.5">
+              <label className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-ui-xs font-medium text-muted">{msg("主机名称")}</span>
+                <input
+                  autoFocus
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                  placeholder={msg("例如：开发机 A")}
+                  className="drawer-field h-9 w-full px-3 text-ui outline-none placeholder:text-subtle"
+                />
+              </label>
 
-            <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_84px] gap-2.5">
+              <label className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-ui-xs font-medium text-muted">{msg("SSH 主机或别名")}</span>
+                <input
+                  value={sshTarget}
+                  onChange={(e) => setSshTarget(e.target.value)}
+                  placeholder="dev-a.example.com"
+                  className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:text-subtle"
+                />
+              </label>
+
               <label className="flex min-w-0 flex-col gap-1.5">
                 <span className="text-ui-xs font-medium text-muted">{msg("登录用户")}</span>
                 <input
@@ -207,6 +214,7 @@ function AddHostDialog({
                   className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:font-sans placeholder:text-subtle"
                 />
               </label>
+
               <label className="flex min-w-0 flex-col gap-1.5">
                 <span className="text-ui-xs font-medium text-muted">{msg("端口")}</span>
                 <input
@@ -218,70 +226,71 @@ function AddHostDialog({
                   className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] tabular-nums outline-none placeholder:text-subtle"
                 />
               </label>
-            </div>
-            <label className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-ui-xs font-medium text-muted">{msg("跳板机（可选）")}</span>
-              <input
-                value={jumpHost}
-                onChange={(e) => setJumpHost(e.target.value)}
-                placeholder="bastion.example.com"
-                className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:text-subtle"
-              />
-            </label>
 
-            <label className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-ui-xs font-medium text-muted">{msg("远端 helm-host 路径")}</span>
-              <input
-                value={remoteBinPath}
-                onChange={(e) => setRemoteBinPath(e.target.value)}
-                className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:text-subtle"
-              />
-            </label>
-            <div className="flex min-w-0 flex-col gap-1.5">
-              <span className="text-ui-xs font-medium text-muted">{msg("主机权限上限")}</span>
-              <SettingSelect
-                fullWidth
-                size="md"
-                align="start"
-                ariaLabel={msg("主机权限上限")}
-                value={ceiling}
-                options={[
-                  { value: "readOnly", label: msg("只读（禁止写入）") },
-                  { value: "review", label: msg("按需审批") },
-                  { value: "acceptEdits", label: msg("允许编辑任务副本") },
-                ]}
-                onChange={(v) => setCeiling(v as RemotePermissionMode)}
-              />
+              <label className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-ui-xs font-medium text-muted">{msg("跳板机（可选）")}</span>
+                <input
+                  value={jumpHost}
+                  onChange={(e) => setJumpHost(e.target.value)}
+                  placeholder="bastion.example.com"
+                  className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:text-subtle"
+                />
+              </label>
+
+              <label className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-ui-xs font-medium text-muted">{msg("远端 helm-host 路径")}</span>
+                <input
+                  value={remoteBinPath}
+                  onChange={(e) => setRemoteBinPath(e.target.value)}
+                  className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:text-subtle"
+                />
+              </label>
+
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <span className="text-ui-xs font-medium text-muted">{msg("主机权限上限")}</span>
+                <SettingSelect
+                  fullWidth
+                  size="md"
+                  align="start"
+                  ariaLabel={msg("主机权限上限")}
+                  value={ceiling}
+                  options={[
+                    { value: "readOnly", label: msg("只读（禁止写入）") },
+                    { value: "review", label: msg("按需审批") },
+                    { value: "acceptEdits", label: msg("允许编辑任务副本") },
+                  ]}
+                  onChange={(v) => setCeiling(v as RemotePermissionMode)}
+                />
+              </div>
             </div>
+
+            {error && (
+              <Alert variant="inline" tone="danger" compact role="alert">
+                {error}
+              </Alert>
+            )}
           </div>
 
-          {error && (
-            <Alert variant="inline" tone="danger" compact role="alert">
-              {error}
-            </Alert>
-          )}
-        </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onClose}
-            className="h-8 rounded-lg px-3 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
-          >
-            {msg("取消")}
-          </button>
-          <button
-            type="button"
-            disabled={!canSave}
-            onClick={() => void submit()}
-            className="h-8 rounded-lg bg-accent px-4 text-ui-sm font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-45"
-          >
-            {busy ? msg("保存中…") : editing ? msg("保存") : msg("添加主机")}
-          </button>
-        </div>
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-line px-5 py-3">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onClose}
+              className="h-8 rounded-lg px-3 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              {msg("取消")}
+            </button>
+            <button
+              type="submit"
+              disabled={!canSave}
+              className="h-8 rounded-lg bg-accent px-4 text-ui-sm font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-45"
+            >
+              {busy ? msg("保存中…") : editing ? msg("保存") : msg("添加主机")}
+            </button>
+          </div>
+        </form>
       </div>
-    </div>
+    </CloudModalPortal>
   );
 }
 
@@ -337,6 +346,15 @@ function AgentConfigEditor({
     const levels = selectedModelMeta?.thoughtLevels ?? ["low", "medium", "high"];
     return [{ value: "", label: msg("跟随默认") }, ...levels.map((l) => ({ value: l, label: l }))];
   }, [selectedModelMeta]);
+
+  const commitModelMeta = useMemo(
+    () => status.availableModels.find((m) => m.id === (commitModel || model)),
+    [status.availableModels, commitModel, model],
+  );
+  const commitEffortOptions = useMemo(() => {
+    const levels = commitModelMeta?.thoughtLevels ?? ["low", "medium", "high"];
+    return [{ value: "", label: msg("跟随默认") }, ...levels.map((l) => ({ value: l, label: l }))];
+  }, [commitModelMeta]);
 
   const buildRequest = (): AgentConfigApplyRequest => ({
     hostId: host.hostId,
@@ -446,21 +464,22 @@ function AgentConfigEditor({
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-3 @lg:grid-cols-2">
-        <label className="flex min-w-0 flex-col gap-1">
+      <div className="flex flex-col gap-3.5">
+        <label className="flex min-w-0 flex-col gap-1.5">
           <span className="text-ui-xs font-medium text-muted">{msg("可执行文件路径")}</span>
           <input
             value={binPath}
             onChange={(e) => setBinPath(e.target.value)}
             placeholder="/usr/local/bin/codex"
-            className="drawer-field h-8 w-full px-2.5 font-mono text-[12px] outline-none placeholder:text-subtle"
+            className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none placeholder:text-subtle"
           />
         </label>
 
-        <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-ui-xs font-medium text-muted">{msg("权限模式")}</span>
           <SettingSelect
             fullWidth
+            size="md"
             align="start"
             ariaLabel={msg("权限模式")}
             value={permMode}
@@ -482,10 +501,11 @@ function AgentConfigEditor({
           />
         </div>
 
-        <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-ui-xs font-medium text-muted">{msg("默认模型")}</span>
           <SettingSelect
             fullWidth
+            size="md"
             align="start"
             ariaLabel={msg("默认模型")}
             value={model}
@@ -493,14 +513,23 @@ function AgentConfigEditor({
               { value: "", label: msg("跟随远端 CLI 默认") },
               ...status.availableModels.map((m) => ({ value: m.id, label: m.name })),
             ]}
-            onChange={setModel}
+            onChange={(nextModel) => {
+              setModel(nextModel);
+              const nextMeta = status.availableModels.find((m) => m.id === nextModel);
+              const nextLevels = nextMeta?.thoughtLevels ?? ["low", "medium", "high"];
+              if (effort && !nextLevels.includes(effort)) setEffort("");
+              if (!commitModel) {
+                if (commitEffort && !nextLevels.includes(commitEffort)) setCommitEffort("");
+              }
+            }}
           />
         </div>
 
-        <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex min-w-0 flex-col gap-1.5">
           <span className="text-ui-xs font-medium text-muted">{msg("思考强度")}</span>
           <SettingSelect
             fullWidth
+            size="md"
             align="start"
             ariaLabel={msg("思考强度")}
             value={effort}
@@ -511,10 +540,11 @@ function AgentConfigEditor({
 
         {status.commitGenAllowed && (
           <>
-            <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex min-w-0 flex-col gap-1.5">
               <span className="text-ui-xs font-medium text-muted">{msg("提交说明生成模型")}</span>
               <SettingSelect
                 fullWidth
+                size="md"
                 align="start"
                 ariaLabel={msg("提交说明生成模型")}
                 value={commitModel}
@@ -522,17 +552,23 @@ function AgentConfigEditor({
                   { value: "", label: msg("跟随默认") },
                   ...status.availableModels.map((m) => ({ value: m.id, label: m.name })),
                 ]}
-                onChange={setCommitModel}
+                onChange={(nextCommitModel) => {
+                  setCommitModel(nextCommitModel);
+                  const nextMeta = status.availableModels.find((m) => m.id === (nextCommitModel || model));
+                  const nextLevels = nextMeta?.thoughtLevels ?? ["low", "medium", "high"];
+                  if (commitEffort && !nextLevels.includes(commitEffort)) setCommitEffort("");
+                }}
               />
             </div>
-            <div className="flex min-w-0 flex-col gap-1">
+            <div className="flex min-w-0 flex-col gap-1.5">
               <span className="text-ui-xs font-medium text-muted">{msg("提交说明思考强度")}</span>
               <SettingSelect
                 fullWidth
+                size="md"
                 align="start"
                 ariaLabel={msg("提交说明思考强度")}
                 value={commitEffort}
-                options={effortOptions}
+                options={commitEffortOptions}
                 onChange={setCommitEffort}
               />
             </div>
@@ -564,7 +600,7 @@ function AgentConfigEditor({
           onChange={(e) => setApiKeyDraft(e.target.value)}
           placeholder={msg("留空保持不变；输入新密钥将仅写入目标主机")}
           aria-label={msg("远端密钥")}
-          className="drawer-field mt-2 h-8 w-full px-2.5 font-mono text-code outline-none disabled:opacity-50"
+          className="drawer-field mt-2 h-9 w-full px-3 font-mono text-code outline-none disabled:opacity-50"
         />
         <p className="mt-1.5 text-ui-xs text-subtle">
           {msg("不会复制 Mac 本地凭据，也不会把密钥写入工作流、草稿、事件或日志。")}
@@ -684,6 +720,7 @@ export function HostsSection({ active }: { active: boolean }) {
   const [scope, setScope] = useState<AgentConfigScope>("host");
   const [selectedAgent, setSelectedAgent] = useState<RemoteAgentId | null>(null);
   const [busyHostAction, setBusyHostAction] = useState(false);
+  const [busyRedetect, setBusyRedetect] = useState(false);
   const [showSystemd, setShowSystemd] = useState(false);
   const [riskAckOpen, setRiskAckOpen] = useState(false);
   const [riskChecked, setRiskChecked] = useState(false);
@@ -717,6 +754,8 @@ export function HostsSection({ active }: { active: boolean }) {
         await updateHost({ hostId: host.hostId, allowSingleUserAutoPush: false });
         setRiskAckOpen(false);
         setRiskChecked(false);
+      } catch (err) {
+        useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String(err.message) : String(err), "error");
       } finally {
         setBusyHostAction(false);
       }
@@ -734,6 +773,8 @@ export function HostsSection({ active }: { active: boolean }) {
       setRiskAckOpen(false);
       setRiskChecked(false);
       useApp.getState().showToast(msg("已为 {host} 开启单用户自动推送许可", { host: host.label }), "info");
+    } catch (err) {
+      useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String(err.message) : String(err), "error");
     } finally {
       setBusyHostAction(false);
     }
@@ -800,6 +841,14 @@ export function HostsSection({ active }: { active: boolean }) {
           <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-muted">
             <IconCloud size={28} />
             <p className="text-ui">{msg("选择或添加一台主机以管理常驻服务与智能体配置")}</p>
+            <button
+              type="button"
+              onClick={() => setHostModal({ open: true, editing: null })}
+              className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-ui-sm font-medium text-accent-ink transition-opacity hover:opacity-90"
+            >
+              <IconPlus size={14} />
+              {msg("添加主机")}
+            </button>
           </div>
         ) : (
           <div className="cloud-content">
@@ -850,11 +899,13 @@ export function HostsSection({ active }: { active: boolean }) {
                       setBusyHostAction(true);
                       try {
                         await disconnectHost(selectedHost.hostId);
+                      } catch (err) {
+                        useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String(err.message) : String(err), "error");
                       } finally {
                         setBusyHostAction(false);
                       }
                     }}
-                    className="h-8 rounded-lg border border-line bg-canvas px-3 text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
+                    className="h-8 rounded-lg border border-line bg-canvas px-3 text-ui-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
                   >
                     {msg("断开连接")}
                   </button>
@@ -874,7 +925,7 @@ export function HostsSection({ active }: { active: boolean }) {
                         setBusyHostAction(false);
                       }
                     }}
-                    className="h-8 rounded-lg bg-accent px-3 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-90"
+                    className="h-8 rounded-lg bg-accent px-3 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
                   >
                     {msg("重连并补读事件")}
                   </button>
@@ -887,11 +938,13 @@ export function HostsSection({ active }: { active: boolean }) {
                     setBusyHostAction(true);
                     try {
                       await doctorHost(selectedHost.hostId);
+                    } catch (err) {
+                      useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String(err.message) : String(err), "error");
                     } finally {
                       setBusyHostAction(false);
                     }
                   }}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-canvas px-3 text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-canvas px-3 text-ui-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
                 >
                   <IconRefresh size={13} />
                   {msg("主机检测")}
@@ -899,6 +952,7 @@ export function HostsSection({ active }: { active: boolean }) {
 
                 <button
                   type="button"
+                  disabled={busyHostAction}
                   title={msg("编辑主机")}
                   aria-label={msg("编辑主机")}
                   onClick={() => setHostModal({ open: true, editing: selectedHost })}
@@ -908,9 +962,19 @@ export function HostsSection({ active }: { active: boolean }) {
                 </button>
                 <button
                   type="button"
+                  disabled={busyHostAction}
                   title={msg("移除主机")}
                   aria-label={msg("移除主机")}
-                  onClick={() => void removeHost(selectedHost.hostId)}
+                  onClick={async () => {
+                    setBusyHostAction(true);
+                    try {
+                      await removeHost(selectedHost.hostId);
+                    } catch (err) {
+                      useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String(err.message) : String(err), "warn");
+                    } finally {
+                      setBusyHostAction(false);
+                    }
+                  }}
                   className="cloud-icon-btn hover:!text-danger"
                 >
                   <IconTrash size={14} />
@@ -1148,7 +1212,20 @@ export function HostsSection({ active }: { active: boolean }) {
                   </div>
                   <button
                     type="button"
-                    onClick={() => void redetectAgents(selectedHost.hostId)}
+                    disabled={busyRedetect}
+                    onClick={async () => {
+                      setBusyRedetect(true);
+                      try {
+                        await redetectAgents(selectedHost.hostId);
+                        if (scope !== "host") {
+                          await loadAgentStatuses(selectedHost.hostId, scope);
+                        }
+                      } catch (err) {
+                        useApp.getState().showToast(err && typeof err === "object" && "message" in err ? String(err.message) : String(err), "error");
+                      } finally {
+                        setBusyRedetect(false);
+                      }
+                    }}
                     title={msg("重新检测")}
                     aria-label={msg("重新检测")}
                     className="cloud-icon-btn"
@@ -1163,11 +1240,15 @@ export function HostsSection({ active }: { active: boolean }) {
                   {agents.map((item) => {
                     const badge = readinessBadge(item.readiness);
                     return (
-                      <details key={item.agent} name="cloud-agent" className="cloud-disclosure">
-                        <summary
-                          className="flex items-center gap-3 px-4 py-3.5"
-                          onClick={() => setSelectedAgent(item.agent)}
-                        >
+                      <details
+                        key={item.agent}
+                        name="cloud-agent"
+                        className="cloud-disclosure"
+                        onToggle={(e) => {
+                          if (e.currentTarget.open) setSelectedAgent(item.agent);
+                        }}
+                      >
+                        <summary className="flex items-center gap-3 px-4 py-3.5">
                           <HarnessIcon id={item.agent} size={16} />
                           <span className="text-ui font-medium text-ink-strong">{item.agent}</span>
                           <span className="min-w-0 flex-1 truncate font-mono text-ui-xs text-muted">

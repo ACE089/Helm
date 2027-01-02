@@ -320,4 +320,34 @@ describe("cloud & workflow stores across mock scenarios", () => {
       }),
     ).rejects.toBeTruthy();
   });
+
+  it("ignores stale out-of-order loadAgentStatuses responses", async () => {
+    const baseBridge = createMockBridge("cloud");
+    const first = await baseBridge.cloudAgentConfigStatus("host-dev-a", "host");
+    const second = first.map((item) => ({ ...item, scope: "project" as const, configRevision: "rev-project-latest" }));
+    let resolveSlow!: (value: typeof first) => void;
+    let calls = 0;
+    activeBridge = {
+      ...baseBridge,
+      cloudAgentConfigStatus: () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            resolveSlow = resolve;
+          });
+        }
+        return Promise.resolve(second);
+      },
+    };
+
+    const slowReq = useCloudStore.getState().loadAgentStatuses("host-dev-a", "host");
+    const fastReq = useCloudStore.getState().loadAgentStatuses("host-dev-a", "project");
+    await fastReq;
+    resolveSlow(first);
+    await slowReq;
+
+    const current = useCloudStore.getState().agentStatusesByHost["host-dev-a"] ?? [];
+    expect(current[0]?.scope).toBe("project");
+    expect(current[0]?.configRevision).toBe("rev-project-latest");
+  });
 });

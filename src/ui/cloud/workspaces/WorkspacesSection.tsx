@@ -29,6 +29,7 @@ import {
 } from "../../Icons";
 import { isImeComposing } from "../../ime";
 import { CloudList } from "../CloudList";
+import { CloudModalPortal } from "../CloudModal";
 import { SyncDrawer } from "../sync/SyncDrawer";
 import { WorkspaceCreateDialog } from "./WorkspaceEntryDialogs";
 
@@ -83,14 +84,17 @@ function RepoMappingModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isImeComposing(e)) return;
+      if (isImeComposing(e) || e.defaultPrevented) return;
       if (e.key === "Escape" && !busy) onClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [busy, onClose]);
 
+  const canSave = !busy && rows.every((r) => r.remoteAbsPath.trim().length > 0);
+
   const save = async () => {
+    if (!canSave) return;
     setBusy(true);
     setError("");
     try {
@@ -111,76 +115,85 @@ function RepoMappingModal({
   };
 
   return (
-    <div
-      className="helm-modal-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
-      onMouseDown={busy ? undefined : onClose}
-    >
+    <CloudModalPortal>
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={msg("编辑仓库路径映射")}
-        onMouseDown={(e) => e.stopPropagation()}
-        className="helm-modal-panel flex max-h-[min(640px,90vh)] w-[min(680px,94vw)] flex-col overflow-hidden rounded-[18px] border border-line-strong bg-canvas shadow-2xl"
+        className="helm-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+        onMouseDown={busy ? undefined : onClose}
       >
-        <div className="flex items-center justify-between gap-2 border-b border-line px-5 py-3.5">
-          <h3 className="text-[15px] font-semibold text-ink-strong">{msg("编辑仓库路径映射")}</h3>
-          <button type="button" disabled={busy} onClick={onClose} aria-label={msg("关闭")} className="cloud-icon-btn">
-            <IconX size={15} />
-          </button>
-        </div>
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4 text-ui-xs">
-          <p className="text-muted">
-            {msg("仓库默认沿用相对路径，可逐仓调整映射。禁止两个仓库映射到同一服务器真实目录。")}
-          </p>
-          {rows.map((row, idx) => (
-            <div key={row.repoId} className="cloud-panel-card space-y-2 p-3">
-              <div className="font-mono text-ui-sm font-semibold text-ink-strong">{row.name}</div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <label className="space-y-1">
-                  <span className="block text-muted">{msg("本机路径（可选）")}</span>
-                  <input
-                    value={row.localAbsPath}
-                    onChange={(e) =>
-                      setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, localAbsPath: e.target.value } : r)))
-                    }
-                    className="drawer-field h-8 w-full px-2 font-mono text-code-sm outline-none"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="block text-muted">{msg("服务器目录")}</span>
-                  <input
-                    value={row.remoteAbsPath}
-                    onChange={(e) =>
-                      setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, remoteAbsPath: e.target.value } : r)))
-                    }
-                    className="drawer-field h-8 w-full px-2 font-mono text-code-sm outline-none"
-                  />
-                </label>
+        <form
+          role="dialog"
+          aria-modal="true"
+          aria-label={msg("编辑仓库路径映射")}
+          onMouseDown={(e) => e.stopPropagation()}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+          className="helm-modal-panel flex max-h-[min(720px,90vh)] w-[min(540px,94vw)] flex-col overflow-hidden rounded-[18px] border border-line-strong bg-canvas shadow-2xl"
+        >
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-5 py-3.5">
+            <h3 className="text-[15px] font-semibold text-ink-strong">{msg("编辑仓库路径映射")}</h3>
+            <button type="button" disabled={busy} onClick={onClose} aria-label={msg("关闭")} className="cloud-icon-btn">
+              <IconX size={15} />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4 text-ui-xs">
+            <p className="text-ui-sm leading-relaxed text-muted">
+              {msg("仓库默认沿用相对路径，可逐仓调整映射。禁止两个仓库映射到同一服务器真实目录。")}
+            </p>
+            {rows.map((row, idx) => (
+              <div key={row.repoId} className="cloud-panel-card space-y-3 p-3.5">
+                <div className="font-mono text-ui-sm font-semibold text-ink-strong">{row.name}</div>
+                <div className="flex flex-col gap-3">
+                  <label className="flex min-w-0 flex-col gap-1.5">
+                    <span className="font-medium text-muted">{msg("本机路径（可选）")}</span>
+                    <input
+                      value={row.localAbsPath}
+                      onChange={(e) =>
+                        setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, localAbsPath: e.target.value } : r)))
+                      }
+                      className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none"
+                    />
+                  </label>
+                  <label className="flex min-w-0 flex-col gap-1.5">
+                    <span className="font-medium text-muted">{msg("服务器目录")}</span>
+                    <input
+                      value={row.remoteAbsPath}
+                      onChange={(e) =>
+                        setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, remoteAbsPath: e.target.value } : r)))
+                      }
+                      className="drawer-field h-9 w-full px-3 font-mono text-[12.5px] outline-none"
+                    />
+                  </label>
+                </div>
               </div>
-            </div>
-          ))}
-          {error && <p role="alert" className="text-ui-sm text-danger">{error}</p>}
-        </div>
-        <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onClose}
-            className="h-8 rounded-lg px-3 text-ui-sm text-muted hover:bg-hover hover:text-ink"
-          >
-            {msg("取消")}
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void save()}
-            className="h-8 rounded-lg bg-accent px-4 text-ui-sm font-medium text-accent-ink hover:opacity-90 disabled:opacity-45"
-          >
-            {busy ? msg("保存中…") : msg("保存映射")}
-          </button>
-        </div>
+            ))}
+            {error && (
+              <Alert variant="inline" tone="danger" compact role="alert">
+                {error}
+              </Alert>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-line px-5 py-3">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onClose}
+              className="h-8 rounded-lg px-3 text-ui-sm text-muted hover:bg-hover hover:text-ink"
+            >
+              {msg("取消")}
+            </button>
+            <button
+              type="submit"
+              disabled={!canSave}
+              className="h-8 rounded-lg bg-accent px-4 text-ui-sm font-medium text-accent-ink hover:opacity-90 disabled:opacity-45"
+            >
+              {busy ? msg("保存中…") : msg("保存映射")}
+            </button>
+          </div>
+        </form>
       </div>
-    </div>
+    </CloudModalPortal>
   );
 }
 
