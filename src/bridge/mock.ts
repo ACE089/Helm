@@ -2035,11 +2035,89 @@ export function createMockBridge(scenario: string): Bridge {
   ];
   let acpForkSeq = 0;
   let acpStepSeq = 1;
-  const initialAcpHistory = [
-    { sessionUpdate: "user_message_chunk", content: { type: "text", text: "请概述这个项目" } },
-    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "先查看项目结构。" }, messageId: "step-1" },
-    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "这是一个示例项目，可以继续提问。" }, messageId: "step-1" },
-  ];
+  const initialAcpHistory =
+    scenario === "subagents"
+      ? [
+          { sessionUpdate: "user_message_chunk", content: { type: "text", text: "并行检查子代理状态流、图标组件与发布脚本" }, messageId: "u-1" },
+          { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "先分派三个子智能体并行核对不同模块。" }, messageId: "step-1" },
+          {
+            sessionUpdate: "subagent_update",
+            eventId: "demo-ev-1",
+            subagentId: "demo-sub-arch",
+            sessionId: "agy-demo-1-sub-backend",
+            name: "状态同步审查",
+            role: "developer",
+            model: "gpt-6.2-sol",
+            effort: "high",
+            action: "started",
+            status: "running",
+          },
+          {
+            sessionUpdate: "subagent_update",
+            eventId: "demo-ev-1b",
+            subagentId: "demo-sub-arch",
+            sessionId: "agy-demo-1-sub-backend",
+            name: "状态同步审查",
+            action: "interacted",
+            detail: "重点检查生命周期事件去重与列表分组",
+          },
+          {
+            sessionUpdate: "subagent_update",
+            eventId: "demo-ev-1c",
+            subagentId: "demo-sub-arch",
+            sessionId: "agy-demo-1-sub-backend",
+            name: "状态同步审查",
+            action: "completed",
+            status: "completed",
+            detail: "已确认只读会话加载不会触发额外提示，生命周期事件按 eventId 稳定去重。",
+          },
+          {
+            sessionUpdate: "subagent_update",
+            eventId: "demo-ev-2",
+            subagentId: "demo-sub-ui",
+            sessionId: "agy-demo-1-sub-docs",
+            name: "界面图标走查",
+            role: "reviewer",
+            model: "claude-sonnet-4-6",
+            action: "started",
+            status: "running",
+            prompt: "检查 src/ui/Icons.tsx 与动效过渡配置",
+          },
+          {
+            sessionUpdate: "subagent_update",
+            eventId: "demo-ev-3",
+            subagentId: "demo-sub-quota",
+            name: "构建校验执行",
+            role: "worker",
+            model: "gpt-6.2-sol",
+            action: "failed",
+            status: "failed",
+            detail: "测试环境额度已达上限，请切换模型或稍后重试。",
+          },
+          {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "状态同步审查已率先完成，界面走查仍在后台运行；我先单独派发文档核对任务。" },
+            messageId: "step-2",
+          },
+          {
+            sessionUpdate: "subagent_update",
+            eventId: "demo-ev-4",
+            subagentId: "demo-sub-docs-solo",
+            sessionId: "agy-demo-1-sub-docs",
+            name: "文档说明核对",
+            role: "reviewer",
+            model: "claude-haiku-4-5",
+            effort: "medium",
+            action: "completed",
+            status: "completed",
+            detail: "已核对插件 chat.subagents 能力描述。",
+          },
+        ]
+      : [
+          { sessionUpdate: "user_message_chunk", content: { type: "text", text: "请概述这个项目" } },
+          { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "先查看项目结构。" }, messageId: "step-1" },
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "这是一个示例项目，可以继续提问。" }, messageId: "step-1" },
+        ];
   const acpHistories = new Map<string, Record<string, unknown>[]>([
     ["agy-demo-1", structuredClone(initialAcpHistory)],
     ["agy-demo-2", structuredClone(initialAcpHistory)],

@@ -57,7 +57,12 @@ import {
 } from "./message-list-scroll";
 import { MediaLightbox, UserImageLightbox, type MediaPreviewItem } from "./MediaPreview";
 export { UserImageLightbox };
-import { SubagentActivityCard } from "./SubagentActivityCard";
+import {
+  coalesceTimelineParts,
+  groupCollapsedSubagentIds,
+  SubagentActivityCard,
+  SubagentParallelCluster,
+} from "./SubagentActivityCard";
 import { ThinkingContent, TranslationVisible } from "./ThinkingContent";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
@@ -2403,17 +2408,28 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
         )
       ) : (
         group.subagentIds.length > 0 && (
-          <div className="mb-2 mt-1.5 flex min-w-0 flex-col gap-1">
-            {group.subagentIds.map((subId) => (
-              <SubagentActivityCard
-                key={subId}
-                subagentId={subId}
-                record={subagents?.[subId]}
-                tabId={tabId}
-                compact
-                defaultOpen={false}
-              />
-            ))}
+          <div className="mb-2 mt-1.5 flex min-w-0 flex-col gap-1.5">
+            {groupCollapsedSubagentIds(group.subagentIds, subagents).map((item) =>
+              item.kind === "external" || item.subagentIds.length === 1 ? (
+                <SubagentActivityCard
+                  key={item.kind === "external" ? item.subagentId : item.subagentIds[0]}
+                  subagentId={item.kind === "external" ? item.subagentId : item.subagentIds[0]}
+                  record={subagents?.[item.kind === "external" ? item.subagentId : item.subagentIds[0]]}
+                  tabId={tabId}
+                  compact
+                  defaultOpen={false}
+                />
+              ) : (
+                <SubagentParallelCluster
+                  key={`cluster-${item.subagentIds.join("-")}`}
+                  items={item.subagentIds.map((subagentId) => ({ subagentId, steps: [] }))}
+                  subagents={subagents}
+                  tabId={tabId}
+                  compact
+                  defaultOpen={false}
+                />
+              ),
+            )}
           </div>
         )
       )}
@@ -2854,10 +2870,14 @@ export function ProcessTimeline({
   onInspectSubagent?: (subagentId: string) => void;
 }) {
   const parts = useMemo(() => processParts(steps), [steps]);
+  const renderParts = useMemo(
+    () => coalesceTimelineParts(parts, subagents),
+    [parts, subagents],
+  );
   const resolvedSessionKey = sessionKey ?? tabId;
   return (
     <div className="mb-3 mt-1.5 flex min-w-0 flex-col gap-2.5">
-      {parts.map((part, idx) => {
+      {renderParts.map((part, idx) => {
         if (part.kind === "text") {
           return (
             <div
@@ -2871,7 +2891,7 @@ export function ProcessTimeline({
             </div>
           );
         }
-        if (part.kind === "subagent_group") {
+        if (part.kind === "external_subagent") {
           return (
             <SubagentActivityCard
               key={`${part.subagentId}-${part.start}`}
@@ -2879,7 +2899,30 @@ export function ProcessTimeline({
               steps={part.steps}
               record={subagents?.[part.subagentId]}
               tabId={tabId}
-              defaultOpen={live || part.steps.length <= 8}
+              onInspect={onInspectSubagent}
+            />
+          );
+        }
+        if (part.kind === "internal_subagent_cluster") {
+          if (part.items.length === 1) {
+            const single = part.items[0];
+            return (
+              <SubagentActivityCard
+                key={`${single.subagentId}-${part.start}`}
+                subagentId={single.subagentId}
+                steps={single.steps}
+                record={subagents?.[single.subagentId]}
+                tabId={tabId}
+                onInspect={onInspectSubagent}
+              />
+            );
+          }
+          return (
+            <SubagentParallelCluster
+              key={`cluster-${part.start}-${part.items.map((i) => i.subagentId).join("-")}`}
+              items={part.items}
+              subagents={subagents}
+              tabId={tabId}
               onInspect={onInspectSubagent}
             />
           );
@@ -2892,7 +2935,7 @@ export function ProcessTimeline({
             tabId={tabId}
             sessionKey={resolvedSessionKey}
             processKey={processKey}
-            defaultOpen={live && idx === parts.length - 1}
+            defaultOpen={live && idx === renderParts.length - 1}
             live={live}
           />
         );

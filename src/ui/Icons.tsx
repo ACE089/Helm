@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from "react";
+import { useId, type CSSProperties, type ReactNode } from "react";
 
 import type { BuiltinHarnessId, HarnessId } from "../harness";
 
@@ -1027,80 +1027,31 @@ export function IconFolderTree(props: IconProps) {
   );
 }
 
-/** Monochrome cute robot icon for tabs, launchers, and monochrome actions. */
+/** Monochrome block-matrix glyph for subagent tabs, launchers, and monochrome actions. */
 export function IconSubagent(props: IconProps) {
   return (
     <Svg {...props}>
-      <path d="M12 4.8V7" />
-      <circle cx="12" cy="3.4" r="1.35" />
-      <rect x="4.5" y="7" width="15" height="12.5" rx="4.8" />
-      <path d="M2.5 11.75v3" />
-      <path d="M21.5 11.75v3" />
-      <circle cx="9.25" cy="12.6" r="1.25" fill="currentColor" stroke="none" />
-      <circle cx="14.75" cy="12.6" r="1.25" fill="currentColor" stroke="none" />
-      <path d="M9.6 15.9c.7.7 1.5 1.05 2.4 1.05s1.7-.35 2.4-1.05" />
+      <rect x="3.5" y="3.5" width="7.25" height="7.25" rx="2" />
+      <rect x="13.5" y="3.5" width="7" height="17" rx="2.2" />
+      <rect x="3.5" y="13.75" width="7.25" height="6.75" rx="2" fill="currentColor" stroke="none" />
     </Svg>
   );
 }
 
-interface SubagentBotPalette {
-  top: string;
-  bottom: string;
-  visor: string;
-  eye: string;
-  cheek: string;
-  accent: string;
+interface SubagentBlockPalette {
+  main: string;
+  highlight: string;
 }
 
-const SUBAGENT_BOT_PALETTES: readonly SubagentBotPalette[] = [
-  {
-    top: "#74C0FC",
-    bottom: "#3B82F6",
-    visor: "#13223B",
-    eye: "#BAE6FD",
-    cheek: "#FDA4AF",
-    accent: "#60A5FA",
-  },
-  {
-    top: "#FDA4AF",
-    bottom: "#F472B6",
-    visor: "#2E1626",
-    eye: "#FEF08A",
-    cheek: "#FBCFE8",
-    accent: "#FB7185",
-  },
-  {
-    top: "#C4B5FD",
-    bottom: "#8B5CF6",
-    visor: "#1D1736",
-    eye: "#E9D5FF",
-    cheek: "#F9A8D4",
-    accent: "#A78BFA",
-  },
-  {
-    top: "#6EE7B7",
-    bottom: "#10B981",
-    visor: "#102A23",
-    eye: "#A7F3D0",
-    cheek: "#FDA4AF",
-    accent: "#34D399",
-  },
-  {
-    top: "#FDE047",
-    bottom: "#F59E0B",
-    visor: "#2D1E0D",
-    eye: "#FEF9C3",
-    cheek: "#FCA5A5",
-    accent: "#FBBF24",
-  },
-  {
-    top: "#F9A8D4",
-    bottom: "#EC4899",
-    visor: "#301424",
-    eye: "#FCE7F3",
-    cheek: "#FDE68A",
-    accent: "#F472B6",
-  },
+const SUBAGENT_BLOCK_PALETTES: readonly SubagentBlockPalette[] = [
+  { main: "#4D8DFF", highlight: "#B3D1FF" },
+  { main: "#F59E0B", highlight: "#FDE68A" },
+  { main: "#F0529C", highlight: "#FFB8D9" },
+  { main: "#9B6BFF", highlight: "#DFC9FF" },
+  { main: "#18B981", highlight: "#8EF5CF" },
+  { main: "#14B8D4", highlight: "#9CF0FC" },
+  { main: "#FB6A55", highlight: "#FFC3B8" },
+  { main: "#7C83FF", highlight: "#C9CEFF" },
 ];
 
 function hashBotSeed(seed: string): number {
@@ -1112,147 +1063,289 @@ function hashBotSeed(seed: string): number {
   return hash >>> 0;
 }
 
-/** Colorful deterministic cute robot avatar per subagent. */
+/** Deterministic accent color matching `SubagentAvatar` for parallel rail lanes. */
+export function subagentAccentColor(seed: string): string {
+  const hash = hashBotSeed(seed || "subagent");
+  return SUBAGENT_BLOCK_PALETTES[hash % SUBAGENT_BLOCK_PALETTES.length].main;
+}
+
+const GRID4_CLAMP_ORDER: readonly (readonly [number, number])[] = [
+  [1, 1], [1, 2], [2, 1], [2, 2],
+  [0, 1], [0, 2], [1, 0], [2, 3],
+  [3, 1], [3, 2], [2, 0], [1, 3],
+  [0, 0], [0, 3], [3, 0], [3, 3],
+];
+
+function generateSubagentGrid4(hash: number): number[][] {
+  const archetype = (hash >>> 3) % 4;
+  const grid = [
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+  ];
+  let bits = (hash >>> 7) || 0x5a3c;
+
+  if (archetype === 0) {
+    // Bilateral mirror totem
+    for (let r = 0; r < 4; r += 1) {
+      for (let c = 0; c < 2; c += 1) {
+        const on = bits & 1;
+        bits = (bits >>> 1) | ((bits & 1) << 15);
+        grid[r][c] = on;
+        grid[r][3 - c] = on;
+      }
+    }
+    if (!grid[1][1] && !grid[2][1]) {
+      grid[1][1] = 1;
+      grid[1][2] = 1;
+    }
+  } else if (archetype === 1) {
+    // 90-degree rotational pinwheel
+    const coords: readonly (readonly [number, number])[] = [[0, 1], [1, 0], [1, 1], [0, 2]];
+    coords.forEach(([r, c], idx) => {
+      const on = idx === 2 ? 1 : ((bits >>> idx) & 1);
+      if (on) {
+        grid[r][c] = 1;
+        grid[c][3 - r] = 1;
+        grid[3 - r][3 - c] = 1;
+        grid[3 - c][r] = 1;
+      }
+    });
+    if (((bits >>> 5) & 1) === 0) {
+      grid[1][1] = 1;
+      grid[2][2] = 1;
+      grid[1][2] = 0;
+      grid[2][1] = 0;
+    }
+  } else if (archetype === 2) {
+    // Diagonal chevron streamline
+    const flip = (bits & 1) === 1;
+    for (let r = 0; r < 4; r += 1) {
+      for (let c = 0; c < 4; c += 1) {
+        const dc = flip ? 3 - c : c;
+        if (r === dc || (Math.abs(r - dc) === 1 && ((bits >>> (r + c)) & 1) === 1)) {
+          grid[r][c] = 1;
+        }
+      }
+    }
+  } else {
+    // Central core + orbiting corner satellites
+    grid[1][1] = 1;
+    grid[1][2] = 1;
+    grid[2][1] = 1;
+    if (bits & 1) grid[2][2] = 1;
+    const corners: readonly (readonly [number, number])[] = [
+      [0, 0], [0, 3], [3, 0], [3, 3], [0, 2], [3, 1],
+    ];
+    corners.forEach(([r, c], idx) => {
+      if ((bits >>> (idx + 1)) & 1) grid[r][c] = 1;
+    });
+  }
+
+  if (grid[1][1] + grid[1][2] + grid[2][1] + grid[2][2] === 0) {
+    grid[1][1] = 1;
+    grid[2][2] = 1;
+  }
+
+  let count = 0;
+  for (let r = 0; r < 4; r += 1) {
+    for (let c = 0; c < 4; c += 1) count += grid[r][c];
+  }
+  for (const [r, c] of GRID4_CLAMP_ORDER) {
+    if (count >= 7) break;
+    if (!grid[r][c]) {
+      grid[r][c] = 1;
+      count += 1;
+    }
+  }
+  for (let i = GRID4_CLAMP_ORDER.length - 1; i >= 0; i -= 1) {
+    if (count <= 10) break;
+    const [r, c] = GRID4_CLAMP_ORDER[i];
+    if (grid[r][c]) {
+      grid[r][c] = 0;
+      count -= 1;
+    }
+  }
+  return grid;
+}
+
+interface SubagentBlockRect {
+  r: number;
+  c: number;
+  w: number;
+  h: number;
+}
+
+function extractSubagentBlocks(grid: readonly (readonly number[])[], hash: number, allowMerge: boolean): SubagentBlockRect[] {
+  const used = [
+    [false, false, false, false],
+    [false, false, false, false],
+    [false, false, false, false],
+    [false, false, false, false],
+  ];
+  const blocks: SubagentBlockRect[] = [];
+  const preferHoriz = ((hash >>> 11) & 1) === 0;
+  const allow2x2 = (hash >>> 12) % 3 === 0;
+
+  for (let r = 0; r < 4; r += 1) {
+    for (let c = 0; c < 4; c += 1) {
+      if (!grid[r][c] || used[r][c]) continue;
+      if (!allowMerge) {
+        used[r][c] = true;
+        blocks.push({ r, c, w: 1, h: 1 });
+        continue;
+      }
+      if (
+        allow2x2 &&
+        blocks.length <= 1 &&
+        r + 1 < 4 &&
+        c + 1 < 4 &&
+        grid[r][c + 1] &&
+        grid[r + 1][c] &&
+        grid[r + 1][c + 1] &&
+        !used[r][c + 1] &&
+        !used[r + 1][c] &&
+        !used[r + 1][c + 1]
+      ) {
+        used[r][c] = true;
+        used[r][c + 1] = true;
+        used[r + 1][c] = true;
+        used[r + 1][c + 1] = true;
+        blocks.push({ r, c, w: 2, h: 2 });
+        continue;
+      }
+      const canH = c + 1 < 4 && Boolean(grid[r][c + 1]) && !used[r][c + 1];
+      const canV = r + 1 < 4 && Boolean(grid[r + 1][c]) && !used[r + 1][c];
+      const keepDot = ((hash >>> (r * 4 + c)) & 3) === 0 && blocks.length > 0;
+      if (!keepDot && preferHoriz && canH) {
+        let w = 2;
+        if (c + 2 < 4 && grid[r][c + 2] && !used[r][c + 2] && ((hash >>> 14) & 1)) {
+          w = 3;
+          used[r][c + 2] = true;
+        }
+        used[r][c] = true;
+        used[r][c + 1] = true;
+        blocks.push({ r, c, w, h: 1 });
+      } else if (!keepDot && canV) {
+        let h = 2;
+        if (r + 2 < 4 && grid[r + 2][c] && !used[r + 2][c] && ((hash >>> 15) & 1)) {
+          h = 3;
+          used[r + 2][c] = true;
+        }
+        used[r][c] = true;
+        used[r + 1][c] = true;
+        blocks.push({ r, c, w: 1, h });
+      } else if (!keepDot && canH) {
+        used[r][c] = true;
+        used[r][c + 1] = true;
+        blocks.push({ r, c, w: 2, h: 1 });
+      } else {
+        used[r][c] = true;
+        blocks.push({ r, c, w: 1, h: 1 });
+      }
+    }
+  }
+  return blocks;
+}
+
+function blockTwinkleDelayMs(block: SubagentBlockRect, mode: number): number {
+  const cx = block.c + block.w / 2 - 2;
+  const cy = block.r + block.h / 2 - 2;
+  if (mode === 0) {
+    // Radial outward pulse from center
+    return Math.round(Math.hypot(cx, cy) * 180);
+  }
+  if (mode === 1) {
+    // Diagonal sweep
+    return Math.round((block.r + block.c) * 105);
+  }
+  // Clockwise sweep around center
+  const angle = (Math.atan2(cy, cx) + Math.PI) / (2 * Math.PI);
+  return Math.round(angle * 560);
+}
+
+/** Deterministic 4x4 geometric block avatar (randomly mixing fused blocks and dot matrices). */
 export function SubagentAvatar({
   seed,
   size = 20,
   active = false,
   className,
 }: IconProps & { seed: string; active?: boolean }) {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "bot";
   const hash = hashBotSeed(seed || "subagent");
-  const palette = SUBAGENT_BOT_PALETTES[hash % SUBAGENT_BOT_PALETTES.length];
-  const variant = Math.floor(hash / 7) % 3;
-  const gradId = `sub-bot-${uid}`;
-  const bobbleCx = variant === 1 ? 14.5 : 12;
+  const palette = SUBAGENT_BLOCK_PALETTES[hash % SUBAGENT_BLOCK_PALETTES.length];
+  const allowMerge = ((hash >>> 5) & 1) === 1;
+  const grid = generateSubagentGrid4(hash);
+  const blocks = extractSubagentBlocks(grid, hash, allowMerge);
+
+  const pad = 2.2;
+  const gap = 1.5;
+  const cell = (24 - pad * 2 - gap * 3) / 4;
+  const roundGene = (hash >>> 9) % 3;
+  const rx = cell * (roundGene === 0 ? 0.25 : roundGene === 1 ? 0.36 : 0.46);
+  const showGhostGrid = ((hash >>> 16) & 1) === 1;
+  const twinkleMode = (hash >>> 17) % 3;
+
+  let highlightIdx = 0;
+  let bestDist = 99;
+  blocks.forEach((b, idx) => {
+    const cx = b.c + b.w / 2 - 2;
+    const cy = b.r + b.h / 2 - 2;
+    const dist = cx * cx + cy * cy;
+    if (dist < bestDist) {
+      bestDist = dist;
+      highlightIdx = idx;
+    }
+  });
+
+  const ghostRects: ReactNode[] = [];
+  if (showGhostGrid) {
+    for (let r = 0; r < 4; r += 1) {
+      for (let c = 0; c < 4; c += 1) {
+        if (!grid[r][c]) {
+          const x = Number((pad + c * (cell + gap)).toFixed(2));
+          const y = Number((pad + r * (cell + gap)).toFixed(2));
+          ghostRects.push(
+            <rect
+              key={`g-${r}-${c}`}
+              x={x}
+              y={y}
+              width={Number(cell.toFixed(2))}
+              height={Number(cell.toFixed(2))}
+              rx={Number((rx * 0.85).toFixed(2))}
+              fill={palette.main}
+              opacity={0.13}
+            />,
+          );
+        }
+      }
+    }
+  }
 
   return (
     <BrandSvg size={size} className={className}>
-      <defs>
-        <linearGradient id={gradId} x1="12" y1="5.5" x2="12" y2="21.5" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor={palette.top} />
-          <stop offset="100%" stopColor={palette.bottom} />
-        </linearGradient>
-      </defs>
-
-      {/* Cute antenna */}
-      {variant === 2 ? (
-        <>
-          <path
-            d="M12 6.8 C12 4.8 10.1 3.6 8.5 3.6"
-            stroke={palette.bottom}
-            strokeWidth={1.6}
-            strokeLinecap="round"
-            fill="none"
+      {ghostRects}
+      {blocks.map((b, idx) => {
+        const x = Number((pad + b.c * (cell + gap)).toFixed(2));
+        const y = Number((pad + b.r * (cell + gap)).toFixed(2));
+        const w = Number((b.w * cell + (b.w - 1) * gap).toFixed(2));
+        const h = Number((b.h * cell + (b.h - 1) * gap).toFixed(2));
+        const isCoreHighlight = idx === highlightIdx && blocks.length > 2;
+        const delayMs = active ? blockTwinkleDelayMs(b, twinkleMode) : 0;
+        return (
+          <rect
+            key={`b-${b.r}-${b.c}`}
+            x={x}
+            y={y}
+            width={w}
+            height={h}
+            rx={Number(rx.toFixed(2))}
+            fill={isCoreHighlight ? palette.highlight : palette.main}
+            className={active ? "subagent-block-active" : undefined}
+            style={active ? ({ "--sub-delay": `${delayMs}ms` } as CSSProperties) : undefined}
           />
-          <path
-            d="M12 6.8 C12 4.8 13.9 3.6 15.5 3.6"
-            stroke={palette.bottom}
-            strokeWidth={1.6}
-            strokeLinecap="round"
-            fill="none"
-          />
-          {active && (
-            <>
-              <circle cx={8.5} cy={3.6} r={2.3} fill={palette.top} opacity={0.4} />
-              <circle cx={15.5} cy={3.6} r={2.3} fill={palette.top} opacity={0.4} />
-            </>
-          )}
-          <circle cx={8.5} cy={3.6} r={1.3} fill={palette.top} />
-          <circle cx={15.5} cy={3.6} r={1.3} fill={palette.top} />
-        </>
-      ) : (
-        <>
-          <path
-            d={variant === 1 ? "M12.2 6.8 Q13.2 4.8 14.5 3.3" : "M12 6.8 V3.3"}
-            stroke={palette.bottom}
-            strokeWidth={1.7}
-            strokeLinecap="round"
-            fill="none"
-          />
-          {active && <circle cx={bobbleCx} cy={3.1} r={2.7} fill={palette.top} opacity={0.42} />}
-          <circle cx={bobbleCx} cy={3.1} r={1.6} fill={palette.top} />
-          <circle cx={bobbleCx - 0.45} cy={2.65} r={0.5} fill="#FFFFFF" opacity={0.85} />
-        </>
-      )}
-
-      {/* Side ear-nubs */}
-      <rect x={1.7} y={11.1} width={2.3} height={5.2} rx={1.15} fill={palette.bottom} />
-      <rect x={20} y={11.1} width={2.3} height={5.2} rx={1.15} fill={palette.bottom} />
-
-      {/* Pill-rounded robot head */}
-      <rect x={3.5} y={6.5} width={17} height={14.5} rx={5.6} fill={`url(#${gradId})`} />
-
-      {/* Top subtle highlight sheen */}
-      <path
-        d="M7.5 8.1 H16.5"
-        stroke="#FFFFFF"
-        strokeOpacity={0.38}
-        strokeWidth={1.15}
-        strokeLinecap="round"
-      />
-
-      {/* Dark visor faceplate */}
-      <rect x={5.4} y={9.6} width={13.2} height={8.8} rx={3.8} fill={palette.visor} />
-
-      {/* Rosy cheeks */}
-      <ellipse cx={7.2} cy={15.4} rx={1.05} ry={0.62} fill={palette.cheek} opacity={0.75} />
-      <ellipse cx={16.8} cy={15.4} rx={1.05} ry={0.62} fill={palette.cheek} opacity={0.75} />
-
-      {/* Expressive eyes & mouth */}
-      {variant === 1 ? (
-        <>
-          <path
-            d="M7.7 13.7 C8.25 12.4 9.55 12.4 10.1 13.7"
-            stroke={palette.eye}
-            strokeWidth={1.5}
-            strokeLinecap="round"
-            fill="none"
-          />
-          <path
-            d="M13.9 13.7 C14.45 12.4 15.75 12.4 16.3 13.7"
-            stroke={palette.eye}
-            strokeWidth={1.5}
-            strokeLinecap="round"
-            fill="none"
-          />
-          <path
-            d="M10.1 15.8 Q12 17.5 13.9 15.8"
-            stroke={palette.eye}
-            strokeWidth={1.35}
-            strokeLinecap="round"
-            fill="none"
-          />
-        </>
-      ) : variant === 2 ? (
-        <>
-          <ellipse cx={9.1} cy={13.4} rx={1.3} ry={1.65} fill={palette.eye} />
-          <ellipse cx={14.9} cy={13.4} rx={1.3} ry={1.65} fill={palette.eye} />
-          <circle cx={9.5} cy={12.8} r={0.55} fill="#FFFFFF" />
-          <circle cx={15.3} cy={12.8} r={0.55} fill="#FFFFFF" />
-          <path
-            d="M10.2 16 Q11.1 16.9 12 16 Q12.9 16.9 13.8 16"
-            stroke={palette.eye}
-            strokeWidth={1.2}
-            strokeLinecap="round"
-            fill="none"
-          />
-        </>
-      ) : (
-        <>
-          <circle cx={9.1} cy={13.5} r={1.5} fill={palette.eye} />
-          <circle cx={14.9} cy={13.5} r={1.5} fill={palette.eye} />
-          <circle cx={9.55} cy={12.95} r={0.55} fill="#FFFFFF" />
-          <circle cx={15.35} cy={12.95} r={0.55} fill="#FFFFFF" />
-          <path
-            d="M10.2 15.9 Q12 17.2 13.8 15.9"
-            stroke={palette.eye}
-            strokeWidth={1.25}
-            strokeLinecap="round"
-            fill="none"
-          />
-        </>
-      )}
+        );
+      })}
     </BrandSvg>
   );
 }

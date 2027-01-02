@@ -1,7 +1,13 @@
 import { createElement, Fragment } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { IconHarnessAntigravity, IconHarnessClaude, IconSubagent, SubagentAvatar } from "./Icons";
+import {
+  IconHarnessAntigravity,
+  IconHarnessClaude,
+  IconSubagent,
+  SubagentAvatar,
+  subagentAccentColor,
+} from "./Icons";
 
 describe("IconHarnessClaude", () => {
   it("renders the terracotta coral brand starburst without inheriting currentColor", () => {
@@ -84,7 +90,7 @@ describe("IconHarnessAntigravity", () => {
 });
 
 describe("IconSubagent & SubagentAvatar", () => {
-  it("renders monochrome cute robot icon with currentColor", () => {
+  it("renders monochrome block-matrix icon with currentColor", () => {
     const html = renderToStaticMarkup(createElement(IconSubagent, { size: 15, className: "text-muted" }));
     expect(html).toContain('width="15"');
     expect(html).toContain('height="15"');
@@ -92,20 +98,34 @@ describe("IconSubagent & SubagentAvatar", () => {
     expect(html).toContain('class="shrink-0 text-muted"');
   });
 
-  it("renders colorful deterministic robot avatars with unique gradient IDs", () => {
-    const html = renderToStaticMarkup(
-      createElement(
-        Fragment,
-        null,
-        createElement(SubagentAvatar, { seed: "agent-a", size: 20, active: true }),
-        createElement(SubagentAvatar, { seed: "agent-b", size: 22 }),
-        createElement(SubagentAvatar, { seed: "agent-c", size: 18 }),
-      ),
+  it("renders deterministic 4x4 geometric avatars randomly mixing merged blocks and dot matrices", () => {
+    const activeHtml = renderToStaticMarkup(
+      createElement(SubagentAvatar, { seed: "agent-a", size: 20, active: true }),
     );
-    const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), (match) => match[1]);
-    expect(ids).toHaveLength(3);
-    expect(new Set(ids).size).toBe(3);
-    expect(html).toContain("<linearGradient");
-    expect(html).not.toContain("currentColor");
+    const sameSeedIdle = renderToStaticMarkup(
+      createElement(SubagentAvatar, { seed: "agent-a", size: 20, active: false }),
+    );
+    expect(activeHtml).toContain("subagent-block-active");
+    expect(activeHtml).toContain("--sub-delay:");
+    expect(sameSeedIdle).not.toContain("subagent-block-active");
+    expect(activeHtml).not.toContain("currentColor");
+    expect(subagentAccentColor("agent-a")).toMatch(/^#[0-9A-Fa-f]{6}$/);
+
+    // Verify deterministic variety across seeds: includes both fused multi-cell blocks and pure 1x1 dots.
+    let sawMerged = false;
+    let sawPureDots = false;
+    for (let i = 0; i < 24; i += 1) {
+      const seed = `subagent-seed-${i}`;
+      const markup = renderToStaticMarkup(createElement(SubagentAvatar, { seed, size: 18 }));
+      const repeat = renderToStaticMarkup(createElement(SubagentAvatar, { seed, size: 18 }));
+      expect(markup).toBe(repeat);
+      const widths = Array.from(markup.matchAll(/\swidth="([0-9.]+)"/g), (m) => Number(m[1])).slice(1);
+      const heights = Array.from(markup.matchAll(/\sheight="([0-9.]+)"/g), (m) => Number(m[1])).slice(1);
+      const hasMultiCell = widths.some((w) => w > 4.5) || heights.some((h) => h > 4.5);
+      if (hasMultiCell) sawMerged = true;
+      else sawPureDots = true;
+    }
+    expect(sawMerged).toBe(true);
+    expect(sawPureDots).toBe(true);
   });
 });

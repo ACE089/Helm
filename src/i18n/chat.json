@@ -247,5 +247,7 @@
   "原文": ["Original","原文","원문"],
   "翻译 · {service}": ["Translate · {service}","翻訳 · {service}","번역 · {service}"],
   "请先在设置中选择翻译模型": ["Select a translation model in Settings first","設定で翻訳モデルを先に選択してください","설정에서 먼저 번역 모델을 선택하세요"],
-  "未配置翻译模型": ["No model set","モデル未設定","모델 미설정"]
+  "未配置翻译模型": ["No model set","モデル未設定","모델 미설정"],
+  "追问 {count} 次": ["{count} follow-ups","追加指示 {count} 回","추가 요청 {count}회"],
+  "最近动作": ["Recent steps","最近の動作","최근 동작"]
 }

@@ -16,7 +16,11 @@ import {
 } from "./subagents";
 import { groupChatItems, processParts, type ProcessStep } from "./turn-groups";
 import type { Block } from "./types";
-import { SubagentActivityCard } from "../ui/SubagentActivityCard";
+import {
+  coalesceTimelineParts,
+  SubagentActivityCard,
+  SubagentParallelCluster,
+} from "../ui/SubagentActivityCard";
 import { SubagentsPane } from "../ui/SubagentsPane";
 import { ProcessTimeline } from "../ui/MessageList";
 import type { TabState } from "../app-store";
@@ -773,10 +777,10 @@ describe("turn-groups and UI SSR rendering", () => {
       subagents,
     }));
     expect(html).toContain("向 reviewer 发送消息");
-    expect(html.match(/Helper 开始工作/g)).toHaveLength(1);
-    expect(html.match(/已向 Helper 发送消息/g)).toHaveLength(1);
-    expect(html.match(/Helper 已完成/g)).toHaveLength(1);
-    expect(html.indexOf("Helper 已完成")).toBeGreaterThan(html.indexOf("check the result"));
+    expect(html).not.toContain("Helper 开始工作");
+    expect(html).not.toContain("Helper 已完成");
+    expect(html).toContain("追问 1 次");
+    expect(html.match(/check the result/g)).toHaveLength(1);
   });
 
   it("renders SubagentActivityCard and SubagentsPane cleanly in SSR", () => {
@@ -789,6 +793,7 @@ describe("turn-groups and UI SSR rendering", () => {
           sessionId: "sub-1",
           name: "Backend",
           status: "completed",
+          summary: "Registry state synchronization verified.",
           inspectable: true,
           events: [
             { id: "e1", kind: "started" },
@@ -799,9 +804,11 @@ describe("turn-groups and UI SSR rendering", () => {
       }),
     );
     expect(cardHtml).toContain("Backend");
-    expect(cardHtml).toContain("Backend 开始工作");
-    expect(cardHtml).toContain("已向 Backend 发送消息");
-    expect(cardHtml).toContain("Backend 已完成");
+    expect(cardHtml).not.toContain("Backend 开始工作");
+    expect(cardHtml).not.toContain("Backend 已完成");
+    expect(cardHtml).toContain("追问 1 次");
+    expect(cardHtml).toContain("check registry");
+    expect(cardHtml).toContain("Registry state synchronization verified.");
     expect(cardHtml).toContain("查看会话");
 
     const waitingHtml = renderToStaticMarkup(
@@ -1317,7 +1324,123 @@ describe("turn-groups and UI SSR rendering", () => {
       }),
     );
     expect(cardHtml).toContain("工作中…");
-    expect(cardHtml).toContain("↳ 重试中…");
+    expect(cardHtml).toContain("重试中…");
     expect(cardHtml).not.toContain("执行失败");
+  });
+
+  it("clusters parallel internal subagents with fork/merge rail, stops before prose, and leaves external subagents untouched", () => {
+    const { items, subagents } = replayAcpUpdates("codex", [
+      { sessionUpdate: "subagent_update", eventId: "s1", subagentId: "sched", name: "scheduler", action: "started", status: "running" },
+      { sessionUpdate: "subagent_update", eventId: "s2", subagentId: "exec", name: "executor", action: "started", status: "running" },
+      { sessionUpdate: "subagent_update", eventId: "i1", subagentId: "exec", name: "executor", action: "interacted", detail: "retry quota" },
+      { sessionUpdate: "subagent_update", eventId: "i2", subagentId: "sched", name: "scheduler", action: "interacted", detail: "check queue" },
+      { sessionUpdate: "subagent_update", eventId: "f2", subagentId: "exec", name: "executor", action: "failed", status: "failed", detail: "Usage limit hit" },
+      { sessionUpdate: "subagent_update", eventId: "c1", subagentId: "sched", name: "scheduler", action: "completed", status: "completed", detail: "Queue verified" },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "阶段性汇报：调度器已验证完成。" } },
+      { sessionUpdate: "subagent_update", eventId: "s3", subagentId: "menus", name: "gitmenus", action: "started", status: "running" },
+    ]);
+
+    const [entry] = groupChatItems(items, true);
+    if (entry?.kind !== "assistant_turn") throw new Error("Expected assistant_turn");
+    const coalesced = coalesceTimelineParts(processParts(entry.processSteps), subagents);
+    expect(coalesced.map((p) => p.kind)).toEqual([
+      "internal_subagent_cluster",
+      "text",
+      "internal_subagent_cluster",
+    ]);
+    if (coalesced[0].kind === "internal_subagent_cluster") {
+      // Interleaved interactions for sched & exec stay folded into 2 ordered lanes rather than 6 cards.
+      expect(coalesced[0].items.map((i) => i.subagentId)).toEqual(["sched", "exec"]);
+    }
+    if (coalesced[2].kind === "internal_subagent_cluster") {
+      expect(coalesced[2].items.map((i) => i.subagentId)).toEqual(["menus"]);
+    }
+
+    // Verify external subagents are never absorbed into an internal parallel cluster.
+    const mixedParts = coalesceTimelineParts(
+      [
+        { kind: "subagent_group", subagentId: "sched", start: 0, steps: [] },
+        { kind: "subagent_group", subagentId: "external:agy:run-1", start: 1, steps: [] },
+        { kind: "subagent_group", subagentId: "exec", start: 2, steps: [] },
+      ],
+      {
+        ...subagents,
+        "external:agy:run-1": {
+          id: "external:agy:run-1",
+          source: "runner",
+          harness: "antigravity",
+          name: "External AGY",
+          status: "running",
+          inspectable: true,
+          events: [],
+        },
+      },
+    );
+    expect(mixedParts.map((p) => p.kind)).toEqual([
+      "internal_subagent_cluster",
+      "external_subagent",
+      "internal_subagent_cluster",
+    ]);
+
+    const timelineHtml = renderToStaticMarkup(
+      createElement(ProcessTimeline, {
+        steps: entry.processSteps,
+        live: true,
+        tabId: "tab-1",
+        subagents,
+      }),
+    );
+    expect(timelineHtml.match(/subagent-cluster-rail/g)).toHaveLength(1);
+    expect(timelineHtml).toContain("Usage limit hit");
+    expect(timelineHtml).toContain("Queue verified");
+    expect(timelineHtml).toContain("阶段性汇报：调度器已验证完成。");
+  });
+
+  it("renders Claude subagentLog file chips and recent steps cleanly", () => {
+    const toolBlock: Extract<Block, { kind: "tool" }> = {
+      kind: "tool",
+      id: "task-1",
+      name: "Task",
+      input: { description: "检查样式与面板", subagent_type: "Explore" },
+      inputJson: "",
+      status: "running",
+      childCount: 2,
+      subagentLog: [
+        { kind: "tool", toolName: "Grep", text: "Grep · AnimatedHeight" },
+        { kind: "tool", toolName: "Read", text: "Read · src/ui/controls.css" },
+      ],
+    };
+    const toolStep: ProcessStep = {
+      itemId: "a1",
+      isStreamLive: true,
+      block: toolBlock,
+    };
+    const runningHtml = renderToStaticMarkup(
+      createElement(SubagentParallelCluster, {
+        tabId: "tab-claude",
+        items: [
+          { subagentId: "task-1", steps: [toolStep] },
+          {
+            subagentId: "task-2",
+            steps: [
+              {
+                ...toolStep,
+                block: {
+                  ...toolBlock,
+                  id: "task-2",
+                  status: "done",
+                  result: { text: "面板状态流检查完毕。", isError: false },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(runningHtml).toContain("subagent-cluster-rail");
+    expect(runningHtml).toContain("正在读取");
+    expect(runningHtml).toContain("src/ui/controls.css");
+    expect(runningHtml).toContain("最近动作");
+    expect(runningHtml).toContain("面板状态流检查完毕。");
   });
 });
