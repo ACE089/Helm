@@ -966,52 +966,54 @@ export const SubagentParallelCluster = memo(function SubagentParallelCluster({
   defaultOpen?: boolean;
   onInspect?: (subagentId: string) => void;
 }) {
-  const clusterRef = useRef<HTMLDivElement>(null);
-  const maxLanes = Math.min(Math.max(items.length, 2), 4);
+  const cardsRef = useRef<HTMLDivElement>(null);
+  const itemCount = items.length;
+  const itemIdsKey = items.map((item) => item.subagentId).join("\0");
+  const maxLanes = Math.min(Math.max(itemCount, 2), 4);
   const railWidth = maxLanes === 2 ? 32 : maxLanes === 3 ? 38 : 42;
 
   const fallbackMetrics = useMemo<{ height: number; lanes: MeasuredLaneMetric[] }>(() => {
     const rowStride = compact ? 38 : 44;
     return {
-      height: Math.max(48, items.length * rowStride),
-      lanes: items.map((_, idx) => ({
+      height: Math.max(48, itemCount * rowStride),
+      lanes: Array.from({ length: itemCount }, (_, idx) => ({
         yDot: idx * rowStride + 18,
         yEnd: idx * rowStride + rowStride - 4,
       })),
     };
-  }, [items, compact]);
+  }, [itemCount, compact]);
 
   const [measured, setMeasured] = useState<{ height: number; lanes: MeasuredLaneMetric[] } | null>(null);
 
   useLayoutEffect(() => {
-    const container = clusterRef.current;
-    if (!container) return;
+    const cardsEl = cardsRef.current;
+    if (!cardsEl) return;
 
     const measure = () => {
-      const boxRect = container.getBoundingClientRect();
-      if (boxRect.height <= 0) return;
-      const cards = container.querySelectorAll<HTMLElement>("[data-subagent-card]");
+      const cardsRect = cardsEl.getBoundingClientRect();
+      if (cardsRect.height <= 0) return;
+      const cards = cardsEl.querySelectorAll<HTMLElement>("[data-subagent-card]");
       const nextLanes: MeasuredLaneMetric[] = [];
       cards.forEach((cardEl) => {
         const headEl = cardEl.querySelector<HTMLElement>("[data-subagent-head]") ?? cardEl;
         const headRect = headEl.getBoundingClientRect();
         const cardRect = cardEl.getBoundingClientRect();
         nextLanes.push({
-          yDot: Math.max(12, headRect.top + headRect.height / 2 - boxRect.top),
-          yEnd: Math.max(18, cardRect.bottom - boxRect.top - 1),
+          yDot: Math.max(12, headRect.top + headRect.height / 2 - cardsRect.top),
+          yEnd: Math.max(18, cardRect.bottom - cardsRect.top - 1),
         });
       });
-      if (nextLanes.length !== items.length) return;
-      const nextHeight = Math.max(36, Math.round(boxRect.height));
+      if (nextLanes.length !== itemCount) return;
+      const nextHeight = Math.max(24, Number(cardsRect.height.toFixed(1)));
       setMeasured((prev) => {
         if (
           prev &&
-          Math.abs(prev.height - nextHeight) <= 1 &&
+          Math.abs(prev.height - nextHeight) <= 0.5 &&
           prev.lanes.length === nextLanes.length &&
           prev.lanes.every(
             (ln, i) =>
-              Math.abs(ln.yDot - nextLanes[i].yDot) <= 0.6 &&
-              Math.abs(ln.yEnd - nextLanes[i].yEnd) <= 0.6,
+              Math.abs(ln.yDot - nextLanes[i].yDot) <= 0.5 &&
+              Math.abs(ln.yEnd - nextLanes[i].yEnd) <= 0.5,
           )
         ) {
           return prev;
@@ -1023,12 +1025,12 @@ export const SubagentParallelCluster = memo(function SubagentParallelCluster({
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(container);
-    container.querySelectorAll<HTMLElement>("[data-subagent-card]").forEach((el) => observer.observe(el));
+    observer.observe(cardsEl);
+    cardsEl.querySelectorAll<HTMLElement>("[data-subagent-card]").forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, [items]);
+  }, [itemIdsKey, itemCount]);
 
-  const geometry = measured && measured.lanes.length === items.length ? measured : fallbackMetrics;
+  const geometry = measured && measured.lanes.length === itemCount ? measured : fallbackMetrics;
   const laneXFor = (idx: number) => {
     const slot = idx % maxLanes;
     if (maxLanes === 2) return slot === 0 ? 14 : 24;
@@ -1038,89 +1040,89 @@ export const SubagentParallelCluster = memo(function SubagentParallelCluster({
 
   return (
     <div
-      ref={clusterRef}
       data-subagent-cluster="true"
       className="grid min-w-0 items-stretch gap-1.5 py-0.5"
       style={{ gridTemplateColumns: `${railWidth}px minmax(0, 1fr)` }}
     >
-      <svg
-        aria-hidden="true"
-        width={railWidth}
-        height="100%"
-        viewBox={`0 0 ${railWidth} ${geometry.height}`}
-        className="subagent-cluster-rail overflow-visible"
-      >
-        <circle cx={5} cy={6} r={2.7} fill="var(--color-subtle)" opacity={0.8} />
-        {items.map((item, idx) => {
-          const record = subagents?.[item.subagentId];
-          const status = resolveItemStatus(item.steps, record);
-          const seed = item.subagentId || record?.name || `sub-${idx}`;
-          const color =
-            status === "failed"
-              ? "var(--color-danger)"
-              : status === "interrupted"
-                ? "var(--color-warn)"
-                : subagentAccentColor(seed);
-          const metric = geometry.lanes[idx] ?? fallbackMetrics.lanes[idx];
-          const x = laneXFor(idx);
-          const yDot = Number(metric.yDot.toFixed(1));
-          const yEnd = Number(metric.yEnd.toFixed(1));
-          const bendEndY = Number(Math.min(yDot, 26).toFixed(1));
-          const ctrl1Y = Number(Math.min(18, Math.max(11, bendEndY - 7)).toFixed(1));
-          const ctrl2Y = Number(Math.min(18, Math.max(11, bendEndY - 8)).toFixed(1));
-          const forkStem =
-            yDot > bendEndY + 0.5
-              ? `M5 8.5 C5 ${ctrl1Y} ${x} ${ctrl2Y} ${x} ${bendEndY} V${yDot}`
-              : `M5 8.5 C5 ${ctrl1Y} ${x} ${ctrl2Y} ${x} ${yDot}`;
+      <div aria-hidden="true" className="relative min-h-0">
+        <svg
+          aria-hidden="true"
+          viewBox={`0 0 ${railWidth} ${geometry.height}`}
+          preserveAspectRatio="xMinYMin meet"
+          className="subagent-cluster-rail pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+        >
+          <circle cx={5} cy={6} r={2.7} fill="var(--color-subtle)" opacity={0.8} />
+          {items.map((item, idx) => {
+            const record = subagents?.[item.subagentId];
+            const status = resolveItemStatus(item.steps, record);
+            const seed = item.subagentId || record?.name || `sub-${idx}`;
+            const color =
+              status === "failed"
+                ? "var(--color-danger)"
+                : status === "interrupted"
+                  ? "var(--color-warn)"
+                  : subagentAccentColor(seed);
+            const metric = geometry.lanes[idx] ?? fallbackMetrics.lanes[idx];
+            const x = laneXFor(idx);
+            const yDot = Number(metric.yDot.toFixed(1));
+            const yEnd = Number(metric.yEnd.toFixed(1));
+            const bendEndY = Number(Math.min(yDot, 26).toFixed(1));
+            const ctrl1Y = Number(Math.min(18, Math.max(11, bendEndY - 7)).toFixed(1));
+            const ctrl2Y = Number(Math.min(18, Math.max(11, bendEndY - 8)).toFixed(1));
+            const forkStem =
+              yDot > bendEndY + 0.5
+                ? `M5 8.5 C5 ${ctrl1Y} ${x} ${ctrl2Y} ${x} ${bendEndY} V${yDot}`
+                : `M5 8.5 C5 ${ctrl1Y} ${x} ${ctrl2Y} ${x} ${yDot}`;
 
-          if (status === "completed") {
-            const stemTailY = Number(Math.max(yDot + 3, yEnd - 8).toFixed(1));
-            const mergeY = Number(Math.min(geometry.height - 2, yEnd + 2.5).toFixed(1));
-            const mergeCtrlY = Number((yEnd - 1.5).toFixed(1));
+            if (status === "completed") {
+              const stemTailY = Number(Math.max(yDot + 3, yEnd - 8).toFixed(1));
+              const mergeY = Number(Math.min(geometry.height + 1.5, yEnd + 2.5).toFixed(1));
+              const mergeCtrlY = Number((yEnd - 1.5).toFixed(1));
+              return (
+                <g key={`lane-${item.subagentId}`}>
+                  <path
+                    d={`${forkStem} V${stemTailY} C${x} ${mergeCtrlY} 5 ${mergeCtrlY} 5 ${mergeY}`}
+                    fill="none"
+                    stroke={color}
+                    strokeOpacity={0.58}
+                    strokeWidth={1.55}
+                    strokeLinecap="round"
+                  />
+                  <circle cx={x} cy={yDot} r={3.2} fill={color} />
+                  <circle cx={5} cy={mergeY} r={2.3} fill={color} opacity={0.75} />
+                </g>
+              );
+            }
+
+            const isRunning = status === "running";
             return (
               <g key={`lane-${item.subagentId}`}>
                 <path
-                  d={`${forkStem} V${stemTailY} C${x} ${mergeCtrlY} 5 ${mergeCtrlY} 5 ${mergeY}`}
+                  d={forkStem}
                   fill="none"
                   stroke={color}
-                  strokeOpacity={0.58}
-                  strokeWidth={1.55}
+                  strokeOpacity={isRunning ? 0.82 : 0.7}
+                  strokeWidth={1.6}
                   strokeLinecap="round"
                 />
-                <circle cx={x} cy={yDot} r={3.2} fill={color} />
-                <circle cx={5} cy={mergeY} r={2.3} fill={color} opacity={0.75} />
+                {(isRunning || status === "waiting") && (
+                  <circle
+                    cx={x}
+                    cy={yDot}
+                    r={6.2}
+                    fill={color}
+                    opacity={0.22}
+                    className={isRunning ? "subagent-rail-pulse" : undefined}
+                  />
+                )}
+                <circle cx={x} cy={yDot} r={3.5} fill={color} />
               </g>
             );
-          }
+          })}
+        </svg>
+      </div>
 
-          const isRunning = status === "running";
-          return (
-            <g key={`lane-${item.subagentId}`}>
-              <path
-                d={forkStem}
-                fill="none"
-                stroke={color}
-                strokeOpacity={isRunning ? 0.82 : 0.7}
-                strokeWidth={1.6}
-                strokeLinecap="round"
-              />
-              {(isRunning || status === "waiting") && (
-                <circle
-                  cx={x}
-                  cy={yDot}
-                  r={6.2}
-                  fill={color}
-                  opacity={0.22}
-                  className={isRunning ? "subagent-rail-pulse" : undefined}
-                />
-              )}
-              <circle cx={x} cy={yDot} r={3.5} fill={color} />
-            </g>
-          );
-        })}
-      </svg>
-
-      <div className="flex min-w-0 flex-col gap-1.5">
+      <div ref={cardsRef} className="flex min-w-0 flex-col gap-1.5">
         {items.map((item) => (
           <SubagentActivityCard
             key={item.subagentId}

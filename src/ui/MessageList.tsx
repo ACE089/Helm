@@ -576,6 +576,7 @@ function nextVisibilityPriority(): number {
   return visibilityBatchPriority;
 }
 const EMPTY_REVIEW_TURNS: TurnRecord[] = [];
+const EMPTY_PROCESS_STEPS: readonly ProcessStep[] = [];
 
 // Absolute offsets alone become stale when unmounted rows use estimated heights.
 function chatSnapshot(el: HTMLElement, atBottom: boolean): ChatScrollSnapshot {
@@ -2336,6 +2337,24 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   const canToggleLive = hasSteps && (!singleThinkingStep || singleThinkingHasBody);
   const showingProcessBody =
     processOpen && hasSteps && (!singleThinkingStep || singleThinkingHasBody);
+  const collapsedSubagentParts = useMemo(() => {
+    if (group.subagentIds.length === 0) return [];
+    return groupCollapsedSubagentIds(group.subagentIds, subagents).map((item) =>
+      item.kind === "external" || item.subagentIds.length === 1
+        ? {
+            kind: "single" as const,
+            subagentId: item.kind === "external" ? item.subagentId : item.subagentIds[0],
+          }
+        : {
+            kind: "cluster" as const,
+            key: `cluster-${item.subagentIds.join("-")}`,
+            items: item.subagentIds.map((subagentId) => ({
+              subagentId,
+              steps: EMPTY_PROCESS_STEPS,
+            })),
+          },
+    );
+  }, [group.subagentIds, subagents]);
 
   return (
     <div
@@ -2409,20 +2428,21 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       ) : (
         group.subagentIds.length > 0 && (
           <div className="mb-2 mt-1.5 flex min-w-0 flex-col gap-1.5">
-            {groupCollapsedSubagentIds(group.subagentIds, subagents).map((item) =>
-              item.kind === "external" || item.subagentIds.length === 1 ? (
+            {collapsedSubagentParts.map((item) =>
+              item.kind === "single" ? (
                 <SubagentActivityCard
-                  key={item.kind === "external" ? item.subagentId : item.subagentIds[0]}
-                  subagentId={item.kind === "external" ? item.subagentId : item.subagentIds[0]}
-                  record={subagents?.[item.kind === "external" ? item.subagentId : item.subagentIds[0]]}
+                  key={item.subagentId}
+                  subagentId={item.subagentId}
+                  steps={EMPTY_PROCESS_STEPS}
+                  record={subagents?.[item.subagentId]}
                   tabId={tabId}
                   compact
                   defaultOpen={false}
                 />
               ) : (
                 <SubagentParallelCluster
-                  key={`cluster-${item.subagentIds.join("-")}`}
-                  items={item.subagentIds.map((subagentId) => ({ subagentId, steps: [] }))}
+                  key={item.key}
+                  items={item.items}
                   subagents={subagents}
                   tabId={tabId}
                   compact

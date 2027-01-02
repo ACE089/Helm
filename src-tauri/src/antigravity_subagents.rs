@@ -512,6 +512,7 @@ struct TranscriptMeta {
     prompt: Option<String>,
     model: Option<String>,
     tail_status: Option<&'static str>,
+    tail_awaiting_response: bool,
     latest_activity: Option<String>,
     updated_at_ms: Option<u64>,
 }
@@ -585,10 +586,14 @@ fn read_head_meta(path: &Path, parent_id: &str) -> (Option<u64>, Option<String>,
     (first_created_at_ms, prompt, parsed_any)
 }
 
-fn analyze_tail_records(records: &[Value], parent_id: &str) -> (Option<String>, Option<&'static str>, Option<String>, Option<u64>) {
+fn analyze_tail_records(
+    records: &[Value],
+    parent_id: &str,
+) -> (Option<String>, Option<&'static str>, bool, Option<String>, Option<u64>) {
     let mut model: Option<String> = None;
     let mut last_created_at_ms: Option<u64> = None;
     let mut tail_status: Option<&'static str> = None;
+    let mut tail_awaiting_response = false;
     let mut latest_activity: Option<String> = None;
 
     for record in records.iter().rev() {
@@ -614,6 +619,7 @@ fn analyze_tail_records(records: &[Value], parent_id: &str) -> (Option<String>, 
 
         if tail_status.is_none() {
             tail_status = Some(classify_tail_record(record, kind));
+            tail_awaiting_response = parent_message.is_some() || kind == "USER_INPUT";
         }
         if latest_activity.is_none() {
             latest_activity = activity_from_record(record, kind);
@@ -623,7 +629,7 @@ fn analyze_tail_records(records: &[Value], parent_id: &str) -> (Option<String>, 
         }
     }
 
-    (model, tail_status, latest_activity, last_created_at_ms)
+    (model, tail_status, tail_awaiting_response, latest_activity, last_created_at_ms)
 }
 
 fn classify_tail_record(record: &Value, kind: &str) -> &'static str {
@@ -779,6 +785,7 @@ fn read_transcript_meta(path: &Path, parent_id: &str, is_swarm_member: bool) -> 
     let mut records = Vec::new();
     let mut model: Option<String> = None;
     let mut tail_status: Option<&'static str> = None;
+    let mut tail_awaiting_response = false;
     let mut latest_activity: Option<String> = None;
     let mut last_created_at_ms: Option<u64> = None;
 
@@ -787,8 +794,9 @@ fn read_transcript_meta(path: &Path, parent_id: &str, is_swarm_member: bool) -> 
         let analyzed = analyze_tail_records(&records, parent_id);
         model = analyzed.0;
         tail_status = analyzed.1;
-        latest_activity = analyzed.2;
-        last_created_at_ms = analyzed.3;
+        tail_awaiting_response = analyzed.2;
+        latest_activity = analyzed.3;
+        last_created_at_ms = analyzed.4;
         let has_model = model.is_some() || cached_model.is_some();
         let sufficient = !records.is_empty()
             && tail_status.is_some()
@@ -811,6 +819,7 @@ fn read_transcript_meta(path: &Path, parent_id: &str, is_swarm_member: bool) -> 
         prompt,
         model,
         tail_status,
+        tail_awaiting_response,
         latest_activity,
         updated_at_ms,
     };
@@ -952,24 +961,26 @@ fn sqlite_bool(value: ValueRef<'_>) -> bool {
 fn classify_summary_row(
     status: Option<&str>,
     not_fully_idle: bool,
+    has_waiting_steps: bool,
     killed: bool,
 ) -> Option<SummaryRunState> {
     if killed {
         return Some(SummaryRunState::Killed);
     }
+    let active_flags = not_fully_idle || has_waiting_steps;
     match status.and_then(status_value) {
         Some("interrupted") => Some(SummaryRunState::Killed),
         Some("failed") => Some(SummaryRunState::Failed),
         Some("completed") => Some(SummaryRunState::Completed),
         Some("running") => Some(SummaryRunState::Running),
         Some("waiting") => {
-            if not_fully_idle {
+            if active_flags {
                 Some(SummaryRunState::Running)
             } else {
                 Some(SummaryRunState::Idle)
             }
         }
-        _ => not_fully_idle.then_some(SummaryRunState::Running),
+        _ => active_flags.then_some(SummaryRunState::Running),
     }
 }
 
@@ -979,12 +990,12 @@ fn query_summary_states_chunk(
     out: &mut HashMap<String, SummaryRunState>,
 ) -> rusqlite::Result<()> {
     let placeholders = vec!["?"; chunk.len()].join(", ");
-    // Older databases can have either optional flag independently.
+    // Older databases can have each optional flag independently.
     let columns = conn.prepare("SELECT * FROM conversation_summaries LIMIT 0")?;
     let flag = |name: &'static str| if columns.column_index(name).is_ok() { name } else { "0" };
     let sql = format!(
-        "SELECT conversation_id, status, {}, {} FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
-        flag("not_fully_idle"), flag("killed")
+        "SELECT conversation_id, status, {}, {}, {} FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
+        flag("not_fully_idle"), flag("has_waiting_steps"), flag("killed")
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
@@ -994,8 +1005,11 @@ fn query_summary_states_chunk(
         };
         let status = row.get::<_, Option<String>>(1)?;
         let not_fully_idle = sqlite_bool(row.get_ref(2)?);
-        let killed = sqlite_bool(row.get_ref(3)?);
-        if let Some(state) = classify_summary_row(status.as_deref(), not_fully_idle, killed) {
+        let has_waiting_steps = sqlite_bool(row.get_ref(3)?);
+        let killed = sqlite_bool(row.get_ref(4)?);
+        if let Some(state) =
+            classify_summary_row(status.as_deref(), not_fully_idle, has_waiting_steps, killed)
+        {
             out.insert(cid.to_ascii_lowercase(), state);
         }
     }
@@ -1034,12 +1048,6 @@ fn read_summary_run_states<'a>(
         Ok(states)
     })
     .unwrap_or_default()
-}
-
-fn read_summary_run_state(root: &Path, id: &str) -> Option<SummaryRunState> {
-    read_summary_run_states(root, std::iter::once(id))
-        .get(&id.to_ascii_lowercase())
-        .copied()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1125,7 +1133,9 @@ fn resolve_effective_status(
     member: Option<&Value>,
     metadata: Option<&Value>,
     summary_state: Option<SummaryRunState>,
+    parent_summary_state: Option<SummaryRunState>,
     tail_status: Option<&'static str>,
+    tail_awaiting_response: bool,
 ) -> &'static str {
     let base = member_status(member, metadata);
     if matches!(base, "interrupted" | "failed" | "completed") {
@@ -1141,7 +1151,40 @@ fn resolve_effective_status(
             }
             return "running";
         }
-        Some(SummaryRunState::Idle) | None => {}
+        Some(SummaryRunState::Idle) => {
+            return match tail_status {
+                Some("completed") => {
+                    if base == "waiting" { "waiting" } else { "completed" }
+                }
+                Some("failed") => "failed",
+                Some("interrupted") => "interrupted",
+                Some("waiting") => "waiting",
+                Some("running") => {
+                    if base == "waiting" {
+                        "waiting"
+                    } else if tail_awaiting_response
+                        && parent_summary_state == Some(SummaryRunState::Running)
+                    {
+                        "running"
+                    } else {
+                        "interrupted"
+                    }
+                }
+                None => {
+                    if base == "waiting" {
+                        "waiting"
+                    } else if parent_summary_state == Some(SummaryRunState::Running) {
+                        "running"
+                    } else {
+                        "interrupted"
+                    }
+                }
+                _ => {
+                    if base == "waiting" { "waiting" } else { "interrupted" }
+                }
+            };
+        }
+        None => {}
     }
     if member.is_some() {
         return match tail_status {
@@ -1162,6 +1205,7 @@ fn summary_for(
     member: Option<&Value>,
     metadata: Option<&Value>,
     summary_state: Option<SummaryRunState>,
+    parent_summary_state: Option<SummaryRunState>,
 ) -> SubagentSummary {
     let metadata = metadata.unwrap_or(&Value::Null);
     let descriptor_role = descriptor_text(metadata, "typeName");
@@ -1175,7 +1219,15 @@ fn summary_for(
         .as_deref()
         .and_then(|path| read_transcript_meta(path, parent, member.is_some()));
     let tail_status = meta.as_ref().and_then(|m| m.tail_status);
-    let status = resolve_effective_status(member, Some(metadata), summary_state, tail_status);
+    let tail_awaiting_response = meta.as_ref().is_some_and(|m| m.tail_awaiting_response);
+    let status = resolve_effective_status(
+        member,
+        Some(metadata),
+        summary_state,
+        parent_summary_state,
+        tail_status,
+        tail_awaiting_response,
+    );
     let model = member
         .and_then(|value| value.get("model"))
         .and_then(Value::as_str)
@@ -1222,6 +1274,7 @@ impl Membership {
         parent: &str,
         id: &str,
         summary_state: Option<SummaryRunState>,
+        parent_summary_state: Option<SummaryRunState>,
     ) -> Option<SubagentSummary> {
         let member = self.members.get(id);
         let metadata = self.metadata.get(id);
@@ -1236,6 +1289,7 @@ impl Membership {
             member.map(|(_, value)| value),
             metadata,
             summary_state,
+            parent_summary_state,
         ))
     }
 
@@ -1324,11 +1378,15 @@ pub fn list(root: &Path, parent: &str) -> Vec<SubagentSummary> {
         return Vec::new();
     };
     let ids: std::collections::BTreeSet<_> = membership.ids().cloned().collect();
-    let summary_states = read_summary_run_states(root, ids.iter().map(String::as_str));
+    let summary_states = read_summary_run_states(
+        root,
+        ids.iter().map(String::as_str).chain(std::iter::once(parent)),
+    );
+    let parent_state = summary_states.get(&parent.to_ascii_lowercase()).copied();
     ids.into_iter()
         .filter_map(|id| {
             let state = summary_states.get(&id.to_ascii_lowercase()).copied();
-            membership.summary(root, parent, &id, state)
+            membership.summary(root, parent, &id, state, parent_state)
         })
         .collect()
 }
@@ -2006,8 +2064,10 @@ pub fn load_with_revision(
         return None;
     }
     let membership = read_membership(root, parent)?;
-    let summary_state = read_summary_run_state(root, child);
-    let summary = membership.summary(root, parent, child, summary_state)?;
+    let summary_states = read_summary_run_states(root, [parent, child]);
+    let summary_state = summary_states.get(&child.to_ascii_lowercase()).copied();
+    let parent_state = summary_states.get(&parent.to_ascii_lowercase()).copied();
+    let summary = membership.summary(root, parent, child, summary_state, parent_state)?;
     let Some(log) = session_transcript(root, child) else {
         // Reject redirected/symlinked child directories or symlinked transcripts; only return an
         // empty pending session when the child directory or transcript simply does not exist yet.
@@ -2851,6 +2911,7 @@ mod tests {
     fn partial_summary_schemas_keep_each_available_flag() {
         for (flag, status, expected) in [
             ("not_fully_idle", "IDLE", SummaryRunState::Running),
+            ("has_waiting_steps", "IDLE", SummaryRunState::Running),
             ("killed", "RUNNING", SummaryRunState::Killed),
         ] {
             let conn = Connection::open_in_memory().unwrap();
@@ -3252,6 +3313,311 @@ mod tests {
                 conversation_summary_activity(&base, "00000000-0000-0000-0000-000000000000"),
                 SummaryActivity::Absent
             );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn idle_summary_state_marks_mid_step_interrupted_and_respects_waiting_steps_swarm_wait_and_grace() {
+        const PLANNER_TAIL: &str = "55555555-5555-4555-8555-555555555555";
+        const WAITER: &str = "66666666-6666-4666-8666-666666666666";
+        const DONE: &str = "77777777-7777-4777-8777-777777777777";
+        const NO_LOG: &str = "88888888-8888-4888-8888-888888888888";
+        const WAKING: &str = "99999999-9999-4999-8999-999999999999";
+
+        let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "helm-agy-idle-interrupt-test-{}-{suffix}",
+            std::process::id()
+        ));
+        let brain = base.join("brain");
+        let parent_dir = brain.join(PARENT);
+        fs::create_dir_all(parent_dir.join(".system_generated/subagents")).unwrap();
+        fs::create_dir_all(parent_dir.join(".system_generated/swarm")).unwrap();
+
+        let write_meta = |child: &str, role: &str| {
+            let path = parent_dir.join(format!(".system_generated/subagents/{child}.json"));
+            fs::write(
+                path,
+                serde_json::to_vec(&json!({
+                    "conversationId": child,
+                    "subagentDescriptor": { "typeName": "self", "role": role },
+                    "state": "SUBAGENT_STATE_ALIVE",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let write_log = |child: &str, lines: &[Value]| {
+            let path = brain
+                .join(child)
+                .join(".system_generated/logs/transcript.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(path, text).unwrap();
+        };
+
+        for (cid, role) in [
+            (WORKER, "Tool Researcher"),
+            (PLANNER_TAIL, "Planner Researcher"),
+            (OTHER, "Waiting Step Worker"),
+            (DONE, "Completed Worker"),
+            (NO_LOG, "Starting Worker"),
+            (WAKING, "Waking Worker"),
+        ] {
+            write_meta(cid, role);
+        }
+        fs::write(
+            parent_dir.join(".system_generated/swarm/members.json"),
+            serde_json::to_vec(&json!({
+                "members": {
+                    "waiter": { "conversation_id": WAITER, "role": "worker", "phase": "RUNNING" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Mid-step interrupted after GENERIC (DONE) + CHECKPOINT.
+        write_log(
+            WORKER,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:00Z",
+                    "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={PARENT} content=Audit module\n</SYSTEM_MESSAGE>"),
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:05Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "tool_calls": [{ "name": "read_file", "args": { "Path": "/path/to/workspace/a.rs" } }],
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:12Z",
+                    "content": "file body",
+                }),
+                json!({
+                    "step_index": 3,
+                    "type": "CHECKPOINT",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:18Z",
+                    "content": "checkpoint",
+                }),
+            ],
+        );
+
+        // 2. Mid-step interrupted right on PLANNER_RESPONSE with tool_calls.
+        write_log(
+            PLANNER_TAIL,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-26T10:00:00Z",
+                    "content": "Check files",
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:10Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "tool_calls": [{ "name": "read_file", "args": { "Path": "/path/to/workspace/b.rs" } }],
+                }),
+            ],
+        );
+
+        // 3. Subagent with has_waiting_steps = 1 while status = IDLE and not_fully_idle = 0.
+        write_log(
+            OTHER,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-26T10:00:00Z",
+                    "content": "Run checks",
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:05Z",
+                    "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "cargo test" } }],
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:08Z",
+                    "content": "ok",
+                }),
+            ],
+        );
+
+        // 4. Swarm worker parked on swarm_wait with CASCADE_RUN_STATUS_IDLE.
+        write_log(
+            WAITER,
+            &[
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:05Z",
+                    "tool_calls": [{ "name": "swarm_wait" }],
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-26T10:00:06Z",
+                    "content": "waiting",
+                }),
+            ],
+        );
+
+        // 5. Normal completed subagent with PLANNER_RESPONSE (DONE, no tool_calls).
+        write_log(
+            DONE,
+            &[json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-26T10:00:09Z",
+                "content": "Finished cleanly.",
+            })],
+        );
+
+        // 6. Waking child with only a parent SYSTEM_MESSAGE (NO_LOG intentionally has no transcript).
+        write_log(
+            WAKING,
+            &[json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-26T10:00:02Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={PARENT} content=Resume work\n</SYSTEM_MESSAGE>"),
+            })],
+        );
+
+        let db_path = base.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE conversation_summaries (
+                     conversation_id TEXT PRIMARY KEY,
+                     status TEXT NOT NULL DEFAULT '',
+                     not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                     has_waiting_steps INTEGER NOT NULL DEFAULT 0,
+                     killed INTEGER NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+            for (cid, status, not_fully_idle, has_waiting_steps, killed) in [
+                (PARENT, "CASCADE_RUN_STATUS_RUNNING", 1, 0, 0),
+                (WORKER, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0),
+                (PLANNER_TAIL, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0),
+                (OTHER, "CASCADE_RUN_STATUS_IDLE", 0, 1, 0),
+                (WAITER, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0),
+                (DONE, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0),
+                (NO_LOG, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0),
+                (WAKING, "CASCADE_RUN_STATUS_IDLE", 0, 0, 0),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![cid, status, not_fully_idle, has_waiting_steps, killed],
+                )
+                .unwrap();
+            }
+
+            // While parent is RUNNING: mid-step IDLE children are interrupted,
+            // has_waiting_steps keeps OTHER running, swarm_wait stays waiting,
+            // DONE stays completed, and NO_LOG/WAKING get startup/wakeup grace.
+            let listed = list(&brain, PARENT);
+            let by_id: HashMap<&str, &SubagentSummary> =
+                listed.iter().map(|s| (s.id.as_str(), s)).collect();
+            assert_eq!(by_id[WORKER].status, "interrupted");
+            assert_eq!(by_id[PLANNER_TAIL].status, "interrupted");
+            assert_eq!(by_id[OTHER].status, "running");
+            assert_eq!(by_id[WAITER].status, "waiting");
+            assert_eq!(by_id[DONE].status, "completed");
+            assert_eq!(by_id[NO_LOG].status, "running");
+            assert_eq!(by_id[WAKING].status, "running");
+
+            let worker_loaded = load_with_revision(&brain, PARENT, WORKER, None).unwrap();
+            assert_eq!(worker_loaded.status.as_deref(), Some("interrupted"));
+            assert_eq!(worker_loaded.duration_ms, Some(18_000));
+            assert!(worker_loaded.active_started_at_ms.is_none());
+
+            let planner_loaded = load_with_revision(&brain, PARENT, PLANNER_TAIL, None).unwrap();
+            assert_eq!(planner_loaded.status.as_deref(), Some("interrupted"));
+            assert_eq!(planner_loaded.duration_ms, Some(10_000));
+            assert!(planner_loaded.active_started_at_ms.is_none());
+
+            let no_log_running = load_with_revision(&brain, PARENT, NO_LOG, None).unwrap();
+            assert_eq!(no_log_running.status.as_deref(), Some("running"));
+            let no_log_rev = no_log_running.revision.clone().unwrap();
+
+            let waking_running = load_with_revision(&brain, PARENT, WAKING, None).unwrap();
+            assert_eq!(waking_running.status.as_deref(), Some("running"));
+            let waking_rev = waking_running.revision.clone().unwrap();
+
+            let other_running = load_with_revision(&brain, PARENT, OTHER, None).unwrap();
+            assert_eq!(other_running.status.as_deref(), Some("running"));
+            assert!(other_running.duration_ms.is_none());
+            assert!(other_running.active_started_at_ms.is_some());
+            let other_rev = other_running.revision.clone().unwrap();
+
+            // Parent transitions to IDLE and OTHER clears has_waiting_steps without completing.
+            conn.execute(
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?1",
+                [PARENT],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE conversation_summaries SET has_waiting_steps = 0 WHERE conversation_id = ?1",
+                [OTHER],
+            )
+            .unwrap();
+
+            let after = list(&brain, PARENT);
+            let after_map: HashMap<&str, &SubagentSummary> =
+                after.iter().map(|s| (s.id.as_str(), s)).collect();
+            assert_eq!(after_map[OTHER].status, "interrupted");
+            assert_eq!(after_map[NO_LOG].status, "interrupted");
+            assert_eq!(after_map[WAKING].status, "interrupted");
+            assert_eq!(after_map[WAITER].status, "waiting");
+            assert_eq!(after_map[DONE].status, "completed");
+
+            let other_reloaded = load_with_revision(&brain, PARENT, OTHER, Some(&other_rev)).unwrap();
+            assert!(other_reloaded.unchanged.is_none());
+            assert_eq!(other_reloaded.status.as_deref(), Some("interrupted"));
+            assert_eq!(other_reloaded.duration_ms, Some(8_000));
+            assert!(other_reloaded.active_started_at_ms.is_none());
+
+            let no_log_reloaded = load_with_revision(&brain, PARENT, NO_LOG, Some(&no_log_rev)).unwrap();
+            assert!(no_log_reloaded.unchanged.is_none());
+            assert_eq!(no_log_reloaded.status.as_deref(), Some("interrupted"));
+
+            let waking_reloaded = load_with_revision(&brain, PARENT, WAKING, Some(&waking_rev)).unwrap();
+            assert!(waking_reloaded.unchanged.is_none());
+            assert_eq!(waking_reloaded.status.as_deref(), Some("interrupted"));
+            assert_eq!(waking_reloaded.duration_ms, Some(0));
+            assert!(waking_reloaded.active_started_at_ms.is_none());
         }
 
         let _ = fs::remove_dir_all(&base);

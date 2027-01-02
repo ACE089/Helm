@@ -22,7 +22,7 @@ import {
   SubagentParallelCluster,
 } from "../ui/SubagentActivityCard";
 import { SubagentsPane } from "../ui/SubagentsPane";
-import { ProcessTimeline } from "../ui/MessageList";
+import { MessageList, ProcessTimeline } from "../ui/MessageList";
 import type { TabState } from "../app-store";
 
 describe("subagents helpers", () => {
@@ -1442,5 +1442,105 @@ describe("turn-groups and UI SSR rendering", () => {
     expect(runningHtml).toContain("src/ui/controls.css");
     expect(runningHtml).toContain("最近动作");
     expect(runningHtml).toContain("面板状态流检查完毕。");
+  });
+
+  it("renders SubagentParallelCluster rail out of flow and preserves merge curve coordinates across collapsed and timeline views", () => {
+    const completedChat = replayAcpUpdates("codex", [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "run parallel checks" } },
+      { sessionUpdate: "subagent_update", eventId: "s1", subagentId: "alpha", name: "Alpha", action: "started", status: "running" },
+      { sessionUpdate: "subagent_update", eventId: "s2", subagentId: "beta", name: "Beta", action: "started", status: "running" },
+      { sessionUpdate: "subagent_update", eventId: "c1", subagentId: "alpha", name: "Alpha", action: "completed", status: "completed", detail: "Alpha done" },
+      { sessionUpdate: "subagent_update", eventId: "c2", subagentId: "beta", name: "Beta", action: "completed", status: "completed", detail: "Beta done" },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Final summary ready." } },
+    ]);
+
+    const assertOutOfFlowRail = (html: string, expectedViewBoxHeight: number, expectedLastMergeY: number) => {
+      expect(html).toContain('class="relative min-h-0"');
+      const svgMatch = html.match(/<svg[^>]*subagent-cluster-rail[^>]*>/);
+      expect(svgMatch).not.toBeNull();
+      const svgTag = svgMatch![0];
+      expect(svgTag).toContain(`viewBox="0 0 32 ${expectedViewBoxHeight}"`);
+      expect(svgTag).toContain('preserveAspectRatio="xMinYMin meet"');
+      expect(svgTag).toContain("pointer-events-none absolute inset-0 h-full w-full overflow-visible");
+      expect(svgTag).not.toContain('height="100%"');
+      expect(svgTag).not.toMatch(/\bwidth="/);
+      expect(html).toContain(`<circle cx="5" cy="${expectedLastMergeY}" r="2.3"`);
+    };
+
+    // Non-compact cluster: 2 cards -> fallback height 88, bottom lane yEnd=84, mergeY=86.5 (not clamped to 86).
+    const expandedClusterHtml = renderToStaticMarkup(
+      createElement(SubagentParallelCluster, {
+        tabId: "tab-rail",
+        subagents: completedChat.subagents,
+        items: [
+          { subagentId: "alpha", steps: [] },
+          { subagentId: "beta", steps: [] },
+        ],
+      }),
+    );
+    assertOutOfFlowRail(expandedClusterHtml, 88, 86.5);
+
+    // Compact cluster: 2 cards -> fallback height 76, bottom lane yEnd=72, mergeY=74.5 (not clamped to 74).
+    const compactClusterHtml = renderToStaticMarkup(
+      createElement(SubagentParallelCluster, {
+        tabId: "tab-rail",
+        compact: true,
+        defaultOpen: false,
+        subagents: completedChat.subagents,
+        items: [
+          { subagentId: "alpha", steps: [] },
+          { subagentId: "beta", steps: [] },
+        ],
+      }),
+    );
+    assertOutOfFlowRail(compactClusterHtml, 76, 74.5);
+
+    // ProcessTimeline renders the non-compact parallel cluster with the out-of-flow rail.
+    const [turn] = groupChatItems(completedChat.items, false).filter((e) => e.kind === "assistant_turn");
+    expect(turn).toBeDefined();
+    const timelineHtml = renderToStaticMarkup(
+      createElement(ProcessTimeline, {
+        steps: turn.processSteps,
+        live: false,
+        tabId: "tab-rail",
+        subagents: completedChat.subagents,
+      }),
+    );
+    assertOutOfFlowRail(timelineHtml, 88, 86.5);
+
+    // Collapsed AssistantTurnGroupView inside MessageList renders the compact parallel cluster with out-of-flow rail.
+    const completedTab = {
+      id: "tab-rail",
+      harness: "codex",
+      acpConfig: {},
+      cwd: "/example/repo",
+      projectName: "repo",
+      title: "Parallel",
+      mode: "default",
+      model: null,
+      effort: null,
+      queuedPrompts: [],
+      injectedPrompts: [],
+      startingPrompt: null,
+      live: true,
+      lastActiveAt: 1000,
+      draft: "",
+      segments: [],
+      attachments: [],
+      images: [],
+      unread: false,
+      lastError: false,
+      chat: {
+        ...completedChat,
+        status: "idle",
+      },
+    } as unknown as TabState;
+    const messageListHtml = renderToStaticMarkup(
+      createElement(MessageList, { tab: completedTab }),
+    );
+    assertOutOfFlowRail(messageListHtml, 76, 74.5);
+    expect(messageListHtml).toContain("Alpha");
+    expect(messageListHtml).toContain("Beta");
+    expect(messageListHtml).toContain("Final summary ready.");
   });
 });
