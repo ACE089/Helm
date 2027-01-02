@@ -1,4 +1,5 @@
 use std::sync::Mutex;
+use tauri::ipc::Channel;
 use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tauri::{Manager, Window, WindowEvent};
 
@@ -17,9 +18,9 @@ impl Material {
         }
     }
 
-    fn on_resize(current: Option<Self>, fullscreen: bool) -> Option<Self> {
+    fn on_resize(self, fullscreen: bool) -> Option<Self> {
         let next = Self::for_fullscreen(fullscreen);
-        (current? != next).then_some(next)
+        (self != next).then_some(next)
     }
 
     fn effects(self) -> &'static [Effect] {
@@ -33,9 +34,13 @@ impl Material {
 }
 
 #[derive(Default)]
-pub(crate) struct MainWindowGlass(Mutex<Option<Material>>);
+pub(crate) struct MainWindowGlass(Mutex<Option<(Material, Channel<bool>)>>);
 
-fn apply(window: &Window, material: Option<Material>) -> tauri::Result<()> {
+fn apply(
+    window: &Window,
+    material: Option<Material>,
+    fullscreen: Channel<bool>,
+) -> tauri::Result<()> {
     let config = material.map(|mode| {
         EffectsBuilder::new()
             .effects(mode.effects().iter().copied())
@@ -43,17 +48,27 @@ fn apply(window: &Window, material: Option<Material>) -> tauri::Result<()> {
             .build()
     });
     window.set_effects(config)?;
-    *window.state::<MainWindowGlass>().0.lock().unwrap() = material;
+    // Keep the WebView tint in sync with the applied effect, including launch
+    // in fullscreen and palette changes that replace the previous channel.
+    let active = material.map(|mode| {
+        let _ = fullscreen.send(mode == Material::Fullscreen);
+        (mode, fullscreen)
+    });
+    *window.state::<MainWindowGlass>().0.lock().unwrap() = active;
     Ok(())
 }
 
-pub(crate) fn set_enabled(window: &Window, enabled: bool) -> tauri::Result<()> {
+pub(crate) fn set_enabled(
+    window: &Window,
+    enabled: bool,
+    fullscreen: Channel<bool>,
+) -> tauri::Result<()> {
     let material = if enabled {
         Some(Material::for_fullscreen(window.is_fullscreen()?))
     } else {
         None
     };
-    apply(window, material)
+    apply(window, material, fullscreen)
 }
 
 // Tao emits Resized after both native fullscreen transitions. Ordinary resizing
@@ -62,15 +77,15 @@ pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != "main" || !matches!(event, WindowEvent::Resized(_)) {
         return;
     }
-    let current = *window.state::<MainWindowGlass>().0.lock().unwrap();
-    if current.is_none() {
+    let state = window.state::<MainWindowGlass>();
+    let Some((current, channel)) = state.0.lock().unwrap().clone() else {
         return;
-    }
+    };
     let Ok(fullscreen) = window.is_fullscreen() else {
         return;
     };
-    if let Some(next) = Material::on_resize(current, fullscreen) {
-        let _ = apply(window, Some(next));
+    if let Some(next) = current.on_resize(fullscreen) {
+        let _ = apply(window, Some(next), channel);
     }
 }
 
@@ -81,11 +96,10 @@ mod tests {
     #[test]
     fn only_fullscreen_transitions_replace_enabled_glass() {
         use Material::{Fullscreen, Windowed};
-        assert_eq!(Material::on_resize(None, true), None);
-        assert_eq!(Material::on_resize(Some(Windowed), false), None);
-        assert_eq!(Material::on_resize(Some(Windowed), true), Some(Fullscreen));
-        assert_eq!(Material::on_resize(Some(Fullscreen), true), None);
-        assert_eq!(Material::on_resize(Some(Fullscreen), false), Some(Windowed));
+        assert_eq!(Windowed.on_resize(false), None);
+        assert_eq!(Windowed.on_resize(true), Some(Fullscreen));
+        assert_eq!(Fullscreen.on_resize(true), None);
+        assert_eq!(Fullscreen.on_resize(false), Some(Windowed));
     }
 
     #[test]

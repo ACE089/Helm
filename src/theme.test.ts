@@ -67,6 +67,22 @@ describe("appearance preferences", () => {
     );
   });
 
+  it.each([
+    { theme: "dark", backdrop: [55, 65, 70], target: 73 },
+    { theme: "light", backdrop: [228, 235, 238], target: 237 },
+  ])("neutralizes a cool native backdrop only in $theme fullscreen glass", async ({ theme, backdrop, target }) => {
+    const css = await readMaterialsCss();
+    const selector = `:root[data-material="glass"][data-theme="${theme}"]:where([data-native-glass="true"][data-glass-fullscreen])`;
+    const block = css.split(selector)[1]?.split("}")[0] ?? "";
+    const tint = block.match(/--glass-window-bg: rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)\)/);
+    expect(tint).toBeTruthy();
+    const alpha = Number(tint![4]);
+    expect(alpha).toBeLessThan(0.85);
+    const rgb = backdrop.map((value, i) => value * (1 - alpha) + Number(tint![i + 1]) * alpha);
+    expect(Math.max(...rgb) - Math.min(...rgb)).toBeLessThan(2);
+    for (const value of rgb) expect(Math.abs(value - target)).toBeLessThan(5);
+  });
+
   it("keeps dark liquid glass surfaces neutral without a cool blue channel bias", async () => {
     const css = await readMaterialsCss();
     const darkBlock = css.split(':root[data-material="glass"][data-theme="dark"]')[1]?.split("\n}")[0] ?? "";

@@ -665,7 +665,11 @@ export function createTauriBridge(): Bridge {
           handler(false);
         }
       }),
-    setWindowMaterial: (glass, dark) => invoke<boolean>("set_window_material", { glass, dark }),
+    setWindowMaterial: (glass, dark, onFullscreen) => {
+      const fullscreen = new Channel<boolean>();
+      fullscreen.onmessage = onFullscreen;
+      return invoke<boolean>("set_window_material", { glass, dark, fullscreen });
+    },
     setSleepPrevention: (runningTasks, scheduledMessages) =>
       invoke<void>("set_sleep_prevention", { runningTasks, scheduledMessages }),
 

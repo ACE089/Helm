@@ -86,22 +86,31 @@ export default function App() {
       const seq = ++requestSeq;
       const dark = document.documentElement.dataset.theme === "dark";
       const apply = bridge.setWindowMaterial;
+      const root = document.documentElement;
+      const clearNativeGlass = () => {
+        delete root.dataset.nativeGlass;
+        delete root.dataset.glassFullscreen;
+      };
       if (!apply) {
-        delete document.documentElement.dataset.nativeGlass;
+        clearNativeGlass();
         return;
       }
-      void apply(settings.liquidGlass, dark).then(
+      const onFullscreen = (fullscreen: boolean) => {
+        if (disposed || seq !== requestSeq) return;
+        root.toggleAttribute("data-glass-fullscreen", fullscreen);
+      };
+      void apply(settings.liquidGlass, dark, onFullscreen).then(
         (nativeActive) => {
           if (disposed || seq !== requestSeq) return;
           if (nativeActive && settings.liquidGlass) {
-            document.documentElement.dataset.nativeGlass = "true";
+            root.dataset.nativeGlass = "true";
           } else {
-            delete document.documentElement.dataset.nativeGlass;
+            clearNativeGlass();
           }
         },
         () => {
           if (disposed || seq !== requestSeq) return;
-          delete document.documentElement.dataset.nativeGlass;
+          clearNativeGlass();
         },
       );
     };

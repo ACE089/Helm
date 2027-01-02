@@ -890,6 +890,14 @@
   --glass-sheet-bg: rgb(255 255 255 / 0.54);
   --canvas: rgb(255 255 255 / 0.58);
 }
+/* Fullscreen vibrancy picks up wallpaper color. A slightly warm translucent
+   layer offsets that cast without tinting the windowed Liquid Glass backdrop. */
+:root[data-material="glass"][data-theme="light"]:where([data-native-glass="true"][data-glass-fullscreen]) {
+  --glass-window-bg: rgb(240 238 238 / 0.74);
+}
+:root[data-material="glass"][data-theme="dark"]:where([data-native-glass="true"][data-glass-fullscreen]) {
+  --glass-window-bg: rgb(78 75 74 / 0.74);
+}
 :root[data-material="glass"][data-native-glass="true"] .helm-window {
   background: var(--glass-window-bg);
 }

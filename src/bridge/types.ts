@@ -1506,6 +1506,6 @@ export interface Bridge extends CloudBridge {
   onGuardStatus(handler: (status: GuardStatus) => void): Promise<() => void>;
   onFileDrop(handler: (paths: string[], position?: { x: number; y: number }) => void): Promise<() => void>;
   onFileDragState(handler: (dragging: boolean, position?: { x: number; y: number }) => void): Promise<() => void>;
-  setWindowMaterial?(glass: boolean, dark: boolean): Promise<boolean>;
+  setWindowMaterial?(glass: boolean, dark: boolean, onFullscreen: (fullscreen: boolean) => void): Promise<boolean>;
   setSleepPrevention?(runningTasks: boolean, scheduledMessages: boolean): Promise<void>;
 }

@@ -3261,6 +3261,7 @@ pub fn set_window_material(
     window: tauri::Window,
     glass: bool,
     dark: bool,
+    fullscreen: tauri::ipc::Channel<bool>,
 ) -> Result<bool, CommandError> {
     let _ = window.set_theme(Some(if dark {
         tauri::Theme::Dark
@@ -3269,7 +3270,7 @@ pub fn set_window_material(
     }));
     #[cfg(target_os = "macos")]
     {
-        crate::macos_glass::set_enabled(&window, glass).map_err(|error| CommandError {
+        crate::macos_glass::set_enabled(&window, glass, fullscreen).map_err(|error| CommandError {
             code: "window_material_error".to_string(),
             message: error.to_string(),
         })?;
@@ -3277,7 +3278,7 @@ pub fn set_window_material(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = glass;
+        let _ = (glass, fullscreen);
         Ok(false)
     }
 }
