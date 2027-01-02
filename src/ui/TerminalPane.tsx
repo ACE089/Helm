@@ -95,7 +95,7 @@ export function terminalTheme() {
   const parsedFg = parseCssColor(rawForeground);
   const foreground = parsedFg
     ? rgbHex(parsedFg.r, parsedFg.g, parsedFg.b)
-    : rawForeground || (dark ? "#ececef" : "#14161a");
+    : rawForeground || (dark ? "#c9cbd4" : "#14161a");
 
   return {
     background,

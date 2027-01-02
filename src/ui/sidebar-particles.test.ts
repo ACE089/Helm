@@ -5,7 +5,8 @@ import { BUILTINS } from "../harness";
 import { harnessPaths } from "./Icons";
 import { SidebarStatus } from "./SidebarStatus";
 import { makeCloud, paintParticles, particlePhase, SUCCESS_MS } from "./sidebar-particles";
-import { avatarImage, firstCharacter, projectInitial } from "./project-avatar";
+import { avatarImage, firstCharacter, PROJECT_AVATAR_TONES, projectAvatarTone, projectInitial } from "./project-avatar";
+import { ProjectBadge } from "./ProjectBadge";
 
 describe("sidebar particles", () => {
   it("rotates between short holds of the runtime symbol, with the same shape at the loop boundary", () => {
@@ -79,5 +80,22 @@ describe("project avatars", () => {
   it("rejects unsupported or oversized files before decoding", async () => {
     await expect(avatarImage({ type: "image/svg+xml", size: 100 } as File)).rejects.toThrow();
     await expect(avatarImage({ type: "image/png", size: 11 * 1024 * 1024 } as File)).rejects.toThrow();
+  });
+
+  it("maps project paths to deterministic avatar tones and renders workspace badges with worktree names", () => {
+    const tone = projectAvatarTone("/path/to/workspace/atlas");
+    expect(PROJECT_AVATAR_TONES).toContain(tone);
+    expect(projectAvatarTone("/path/to/workspace/atlas")).toBe(tone);
+    const html = renderToStaticMarkup(
+      createElement(ProjectBadge, {
+        cwd: "/path/to/workspace/atlas",
+        name: "atlas",
+        spaceName: "feat-ui",
+      }),
+    );
+    expect(html).toContain("task-project-chip");
+    expect(html).toContain(">A<");
+    expect(html).toContain("atlas");
+    expect(html).toContain("feat-ui");
   });
 });

@@ -83,6 +83,7 @@ export function PillMenu({
     hasDescriptions ? (hasIcons ? 316 : 236) : 196,
     align,
     placement,
+    { overflowY: "hidden" },
   );
   const menuWidthClass = hasDescriptions
     ? hasIcons
@@ -120,60 +121,62 @@ export function PillMenu({
           data-placement={placement}
           className={`popover-panel absolute ${placementClass} ${
             align === "right" ? "right-0" : "left-0"
-          } z-30 ${menuWidthClass} p-1`}
+          } z-30 flex ${menuWidthClass} flex-col overflow-hidden p-1`}
         >
-          <HoverHighlight />
-          {options.map((option) => {
-            const active = option.value === value;
-            const color = option.color ?? (option.warn ? "text-warn" : undefined);
-            return (
-              <button
-                key={option.value}
-                type="button"
-                role="menuitemradio"
-                disabled={option.disabled}
-                aria-checked={active}
-                onClick={() => {
-                  onChange(option.value);
-                  setOpen(false);
-                }}
-                className={`menu-option flex w-full ${
-                  hasIcons
-                    ? "items-center gap-2.5 px-2.5 py-2"
-                    : "items-start justify-between gap-2.5 px-2.5 py-1.5"
-                } rounded-lg text-left transition-colors ${
-                  active ? "bg-hover/70" : ""
-                } ${color ?? "text-ink"} disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent`}
-              >
-                {hasIcons && (
-                  <span
-                    className={`flex h-5 w-5 shrink-0 items-center justify-center ${
-                      color ?? (active ? "text-ink" : "text-ink/75")
-                    }`}
-                  >
-                    {option.icon}
-                  </span>
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium leading-snug">{option.label}</div>
-                  {option.description && (
-                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted">
-                      {option.description}
-                    </div>
+          <div className="relative isolate flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+            <HoverHighlight />
+            {options.map((option) => {
+              const active = option.value === value;
+              const color = option.color ?? (option.warn ? "text-warn" : undefined);
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="menuitemradio"
+                  disabled={option.disabled}
+                  aria-checked={active}
+                  onClick={() => {
+                    onChange(option.value);
+                    setOpen(false);
+                  }}
+                  className={`menu-option flex w-full shrink-0 ${
+                    hasIcons
+                      ? "items-center gap-2.5 px-2.5 py-2"
+                      : "items-start justify-between gap-2.5 px-2.5 py-1.5"
+                  } rounded-lg text-left transition-colors ${
+                    active ? "bg-hover/70" : ""
+                  } ${color ?? "text-ink"} disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent`}
+                >
+                  {hasIcons && (
+                    <span
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center ${
+                        color ?? (active ? "text-ink" : "text-ink/75")
+                      }`}
+                    >
+                      {option.icon}
+                    </span>
                   )}
-                </div>
-                {hasIcons ? (
-                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                    {active && (
-                      <IconCheck size={14} className={color ?? "text-ink"} />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium leading-snug">{option.label}</div>
+                    {option.description && (
+                      <div className="mt-0.5 text-[11.5px] leading-snug text-muted">
+                        {option.description}
+                      </div>
                     )}
-                  </span>
-                ) : (
-                  active && <IconCheck size={14} className="mt-0.5 shrink-0 text-ink" />
-                )}
-              </button>
-            );
-          })}
+                  </div>
+                  {hasIcons ? (
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                      {active && (
+                        <IconCheck size={14} className={color ?? "text-ink"} />
+                      )}
+                    </span>
+                  ) : (
+                    active && <IconCheck size={14} className="mt-0.5 shrink-0 text-ink" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}</MenuPresence>
     </div>

@@ -176,7 +176,10 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onC
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState(false);
-  const panel = useBoundedPopover(root, menu, () => setMenu(false), 196, "right", "bottom", { preferredHeight: 168 });
+  const panel = useBoundedPopover(root, menu, () => setMenu(false), 196, "right", "bottom", {
+    preferredHeight: 320,
+    overflowY: "hidden",
+  });
   useEffect(() => {
     if (!menu) return;
     panel.current?.querySelector("button")?.focus({ preventScroll: true });
@@ -248,36 +251,40 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onC
         <IconEdit size={13} />
       </button>
       <MenuPresence>{menu && <div ref={panel} role="menu" data-sidebar-menu="" aria-label={name}
-        className="popover-panel absolute z-20 flex flex-col gap-0.5 p-1 text-ui-sm text-ink"
+        className="popover-panel absolute z-20 flex flex-col overflow-hidden p-1 text-ui-sm text-ink"
         onClick={() => setMenu(false)}>
-        <span className="truncate px-2 py-1 text-ui-xs text-muted" title={cwd}>{name}</span>
-        <button type="button" role="menuitem" className="menu-option" onClick={() => onNewChat(cwd)}>
-          <IconPlus size={14} />{msg("新建会话")}
-        </button>
-        {onCreateWorktree && <button type="button" role="menuitem" className="menu-option" onClick={() => onCreateWorktree(cwd)}>
-          <IconGitBranch size={14} />{msg("新建 Worktree 空间")}
-        </button>}
-        {onCloudAction && (
-          <>
-            <div className="my-0.5 border-t border-line" />
-            <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "continueInCloud")}>
-              <IconCloudUpload size={14} />{msg("在云端继续")}
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <div className="flex flex-col gap-0.5">
+            <span className="truncate px-2 py-1 text-ui-xs text-muted" title={cwd}>{name}</span>
+            <button type="button" role="menuitem" className="menu-option" onClick={() => onNewChat(cwd)}>
+              <IconPlus size={14} />{msg("新建会话")}
             </button>
-            <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "compare")}>
-              <IconArrowLeftRight size={14} />{msg("对比两端")}
+            {onCreateWorktree && <button type="button" role="menuitem" className="menu-option" onClick={() => onCreateWorktree(cwd)}>
+              <IconGitBranch size={14} />{msg("新建 Worktree 空间")}
+            </button>}
+            {onCloudAction && (
+              <>
+                <div className="my-0.5 border-t border-line" />
+                <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "continueInCloud")}>
+                  <IconCloudUpload size={14} />{msg("在云端继续")}
+                </button>
+                <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "compare")}>
+                  <IconArrowLeftRight size={14} />{msg("对比两端")}
+                </button>
+                <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "open")}>
+                  <IconCloud size={14} />{msg("打开云端工作区")}
+                </button>
+                <div className="my-0.5 border-t border-line" />
+              </>
+            )}
+            <button type="button" role="menuitem" className="menu-option" onClick={() => setEditing(true)}>
+              <IconEdit size={14} />{msg("编辑头像")}
             </button>
-            <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "open")}>
-              <IconCloud size={14} />{msg("打开云端工作区")}
-            </button>
-            <div className="my-0.5 border-t border-line" />
-          </>
-        )}
-        <button type="button" role="menuitem" className="menu-option" onClick={() => setEditing(true)}>
-          <IconEdit size={14} />{msg("编辑头像")}
-        </button>
-        {onRemove && <button type="button" role="menuitem" className="menu-option text-danger" onClick={() => onRemove(cwd)}>
-          <IconTrash size={14} />{msg("从项目列表移除")}
-        </button>}
+            {onRemove && <button type="button" role="menuitem" className="menu-option text-danger" onClick={() => onRemove(cwd)}>
+              <IconTrash size={14} />{msg("从项目列表移除")}
+            </button>}
+          </div>
+        </div>
       </div>}</MenuPresence>
     </>}
     {editing && cwd && <AvatarEditor cwd={cwd} name={name} value={avatar} onClose={() => setEditing(false)}

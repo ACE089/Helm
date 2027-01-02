@@ -1132,7 +1132,7 @@ export function MediaLightbox({
                 <IconVideo size={22} />
               </span>
               <div className="space-y-1">
-                <div className="text-[14px] font-medium text-white">
+                <div className="text-[14px] font-medium text-zinc-100">
                   {mediaLoading
                     ? msg("正在加载视频…")
                     : videoError
@@ -1152,7 +1152,7 @@ export function MediaLightbox({
                 <button
                   type="button"
                   onClick={handleOpenExternal}
-                  className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-[13px] font-medium text-zinc-950 transition-opacity hover:opacity-90"
+                  className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-white/16 px-3.5 py-1.5 text-[13px] font-medium text-zinc-100 ring-1 ring-inset ring-white/20 transition-colors hover:bg-white/22"
                 >
                   <IconJumpToSource size={14} />
                   <span>{msg("用系统应用打开")}</span>
@@ -1226,7 +1226,7 @@ export function MediaLightbox({
               <IconImage size={22} />
             </span>
             <div className="space-y-1">
-              <div className="text-[14px] font-medium text-white">
+              <div className="text-[14px] font-medium text-zinc-100">
                 {mediaLoading
                   ? msg("正在加载图片…")
                   : imageError
@@ -1248,7 +1248,7 @@ export function MediaLightbox({
                   <button
                     type="button"
                     onClick={handleRevealInFinder}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/14 px-3.5 py-1.5 text-[13px] font-medium text-white transition-colors hover:bg-white/22"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3.5 py-1.5 text-[13px] font-medium text-zinc-200 ring-1 ring-inset ring-white/12 transition-colors hover:bg-white/16"
                   >
                     <IconFolder size={14} />
                     <span>{msg("在 Finder 中显示")}</span>
@@ -1258,7 +1258,7 @@ export function MediaLightbox({
                   <button
                     type="button"
                     onClick={handleOpenExternal}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-[13px] font-medium text-zinc-950 transition-opacity hover:opacity-90"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/16 px-3.5 py-1.5 text-[13px] font-medium text-zinc-100 ring-1 ring-inset ring-white/20 transition-colors hover:bg-white/22"
                   >
                     <IconJumpToSource size={14} />
                     <span>{msg("用系统应用打开")}</span>
@@ -1315,7 +1315,7 @@ export function MediaLightbox({
                 aria-label={msg("查看{label}", { label: item.label })}
                 aria-current={active ? "true" : undefined}
                 className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-[7px] transition-all ${
-                  active ? "opacity-100 ring-2 ring-white" : "opacity-55 hover:opacity-90"
+                  active ? "opacity-100 ring-2 ring-zinc-200/85" : "opacity-55 hover:opacity-90"
                 }`}
               >
                 {item.kind === "video" ? (

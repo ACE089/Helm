@@ -773,7 +773,7 @@ export function EffortParticleSlider({
             {/* Glowing White Thumb */}
             <span
               aria-hidden="true"
-              className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white ring-1 ring-black/10 ${
+              className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--control-thumb,#ffffff)] ring-1 ring-black/10 ${
                 dragIndex !== null
                   ? "scale-[1.06]"
                   : "transition-[left,transform,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover/track:scale-[1.03]"
@@ -841,7 +841,7 @@ export function EffortParticleSlider({
                 }`}
               >
                 <span
-                  className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform motion-reduce:transition-none ${
+                  className={`inline-block h-3 w-3 rounded-full bg-[var(--control-thumb,#ffffff)] shadow-xs transition-transform motion-reduce:transition-none ${
                     fastActive ? "translate-x-[14px]" : "translate-x-[2px]"
                   }`}
                 />

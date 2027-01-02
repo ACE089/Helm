@@ -3122,10 +3122,8 @@ export function Sidebar() {
           });
         }}
         onDoubleClick={() => setSidebarWidth(DEFAULT_WORKSPACE_META.sidebarWidth)}
-        className="group absolute inset-y-2 -right-1 z-20 flex w-2.5 cursor-col-resize items-center justify-center"
-      >
-        <div className="h-full w-px rounded-full bg-transparent transition-colors group-hover:bg-line-strong" />
-      </div>
+        className="absolute inset-y-2 -right-1 z-20 w-2.5 cursor-col-resize"
+      />
     </aside>
   );
 }

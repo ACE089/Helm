@@ -1081,6 +1081,7 @@ export interface FileTreePanelProps {
   onRevealInFinder?: (entry: WorkspaceFileEntry) => void;
   onCopyEntryPath?: (entry: WorkspaceFileEntry, kind: "relative" | "absolute") => void;
   onStartResize?: (event: { clientX: number; preventDefault(): void }) => void;
+  isResizing?: boolean;
   onResetTreeWidth?: () => void;
   onCollapseTree?: () => void;
   visible?: boolean;
@@ -1124,6 +1125,7 @@ export const FileTreePanel = memo(function FileTreePanel({
   onRevealInFinder,
   onCopyEntryPath,
   onStartResize,
+  isResizing = false,
   onResetTreeWidth,
   onCollapseTree,
   visible = true,
@@ -1384,7 +1386,13 @@ export const FileTreePanel = memo(function FileTreePanel({
           onDoubleClick={onResetTreeWidth}
           className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
         >
-          <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-blue/60" />
+          <div
+            className={`mx-auto h-full transition-colors ${
+              isResizing
+                ? "w-0.5 bg-blue/70"
+                : "w-px bg-transparent group-hover:bg-line-strong"
+            }`}
+          />
         </div>
       )}
 
@@ -6545,6 +6553,7 @@ export const FilesPane = memo(
       onRevealInFinder={handleTreeRevealInFinder}
       onCopyEntryPath={handleTreeCopyEntryPath}
       onStartResize={isWide ? handleStartTreeResize : undefined}
+      isResizing={dragTreeWidth !== null}
       onResetTreeWidth={handleResetTreeWidth}
       onCollapseTree={canCollapseTree ? handleCollapseTree : undefined}
       visible={active && isTreeVisible}

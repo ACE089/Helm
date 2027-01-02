@@ -28,7 +28,7 @@
   .sidebar-update, .drawer-group) { --sq-r: 13px; }
 :where(.continuous-media) { --sq-r: 12px; }
 :where(.nav-row, .sidebar-row, .hover-highlight, .seg-track,
-  .mention-deck__highlight, .reorder-slot) { --sq-r: 10px; }
+  .mention-deck__highlight, .reorder-slot, .chat-changes-review) { --sq-r: 10px; }
 :where(.theme-scene) { --sq-r: 14px; }
 :where(.theme-window) { --sq-r: 9px; }
 :where(.selection-thumb) { --sq-r: 7.5px; }
@@ -45,6 +45,7 @@
     .theme-choice, .reorder-slot, .reorder-preview, .file-drop-overlay, .seg-track,
     .seg-thumb, .selection-thumb, .nav-row, .sidebar-row, .hover-highlight,
     .mention-deck__highlight, .setting-field, .settings-search, .sidebar-update,
+    .chat-changes-review,
     .rounded-lg, .rounded-xl, .rounded-2xl, .rounded-3xl, [class*="rounded-["],
     [role="dialog"], input[type="checkbox"]):not(.rounded-full) {
     corner-shape: superellipse(1.7);
@@ -57,7 +58,7 @@
     .project-card-face, .sidebar-update, .automation-start, .automation-templates,
     .drawer-group, .continuous-media, .nav-row, .sidebar-row, .hover-highlight,
     .seg-track, .mention-deck__highlight, .reorder-slot, .theme-scene, .theme-window,
-    .selection-thumb):not(.rounded-full) {
+    .selection-thumb, .chat-changes-review):not(.rounded-full) {
     border-radius: calc(var(--sq-r) * 1.525);
   }
   .helm-fullscreen-main {
@@ -83,7 +84,7 @@
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
-    .automation-start, .automation-templates, .drawer-group,
+    .automation-start, .automation-templates, .drawer-group, .chat-changes-review,
     .continuous-media, .hover-highlight, .selection-thumb,
     .mention-deck__highlight, .theme-window, .reorder-slot
   ) {
@@ -222,7 +223,7 @@
       .git-modal,
       .merge-card, .merge-choice-card, .merge-stale-card,
       .project-card-face, .sidebar-update, .queued-dock,
-      .automation-start, .automation-templates, .drawer-group,
+      .automation-start, .automation-templates, .drawer-group, .chat-changes-review,
       .helm-modal-panel:not(dialog):not(.fixed):not(.absolute):not(.overflow-y-auto):not(.overflow-auto),
       .popover-panel:not(dialog):not(.fixed):not(.absolute):not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto)
     ) {
@@ -241,7 +242,7 @@
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
-    .automation-start, .automation-templates, .drawer-group
+    .automation-start, .automation-templates, .drawer-group, .chat-changes-review
   ) {
     isolation: isolate;
     background: transparent;
@@ -257,7 +258,7 @@
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
-    .automation-start, .automation-templates, .drawer-group
+    .automation-start, .automation-templates, .drawer-group, .chat-changes-review
   )::before {
     content: "";
     position: absolute;
@@ -278,7 +279,7 @@
     .helm-modal-panel:not(.overflow-y-auto):not(.overflow-auto),
     .merge-confirm, .merge-card, .merge-choice-card, .merge-stale-card,
     .reorder-preview, .project-card-face, .sidebar-update,
-    .automation-start, .automation-templates, .drawer-group
+    .automation-start, .automation-templates, .drawer-group, .chat-changes-review
   )::after {
     content: "";
     position: absolute;
@@ -349,17 +350,23 @@
     border-color: transparent;
   }
   .task-card {
-    --sq-plate: var(--canvas);
-    --sq-ring-color: var(--line);
+    --sq-plate: var(--task-card-bg, var(--canvas));
+    --sq-ring-color: var(--card-ring);
     --sq-ring-gloss: var(--card-ring-gloss);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.025);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.028), 0 4px 12px -4px rgb(0 0 0 / 0.036);
   }
   .task-card:hover {
+    --sq-plate: var(--task-card-bg-hover, var(--task-card-bg, var(--canvas)));
     --sq-ring-color: var(--line-strong);
-    box-shadow: 0 2px 8px rgb(0 0 0 / 0.04);
+    box-shadow: 0 2px 6px rgb(0 0 0 / 0.045), 0 8px 20px -8px rgb(0 0 0 / 0.07);
+  }
+  [data-theme="dark"] .task-card {
+    --sq-ring-color: var(--line);
+    box-shadow: 0 2px 8px -2px rgb(0 0 0 / 0.22);
   }
   [data-theme="dark"] .task-card:hover {
-    box-shadow: 0 4px 12px rgb(0 0 0 / 0.24);
+    --sq-ring-color: var(--line-strong);
+    box-shadow: 0 6px 18px -4px rgb(0 0 0 / 0.36);
   }
   .task-card:focus-visible {
     --sq-b: 1.5px;
@@ -372,9 +379,9 @@
     box-shadow: 0 0 10px color-mix(in srgb, var(--blue) 14%, transparent);
   }
   /* Paint the 2.5px task status stripe inside the continuous backing plate so ::after stays free for the rim. */
-  .task-card[data-status="pending"] { --task-stripe: var(--warn); }
-  .task-card[data-status="error"] { --task-stripe: var(--danger); }
-  .task-card[data-status="running"] { --task-stripe: var(--blue); }
+  .task-card[data-status="pending"] { --task-stripe: color-mix(in srgb, var(--warn) 90%, transparent); }
+  .task-card[data-status="error"] { --task-stripe: color-mix(in srgb, var(--danger) 90%, transparent); }
+  .task-card[data-status="running"] { --task-stripe: color-mix(in srgb, var(--blue) 88%, transparent); }
   .task-card:is([data-status="pending"], [data-status="error"], [data-status="running"])::before {
     inset: 0;
     width: auto;
@@ -383,11 +390,11 @@
     background-image: linear-gradient(var(--task-stripe), var(--task-stripe));
     background-repeat: no-repeat;
     background-position: left center;
-    background-size: 2.5px calc(100% - 22px);
+    background-size: 2.5px calc(100% - 26px);
   }
   .task-card[data-compact="true"]:is([data-status="pending"], [data-status="error"], [data-status="running"])::before {
     inset: 0;
-    background-size: 2.5px calc(100% - 16px);
+    background-size: 2.5px calc(100% - 20px);
   }
   .router-batch-card {
     --sq-plate: var(--canvas);
@@ -479,6 +486,9 @@
     --sq-ring-color: var(--accent);
     box-shadow: 0 4px 14px rgb(0 0 0 / 0.07);
   }
+  :root:root[data-theme="dark"] .merge-choice-card[data-selected="true"] {
+    --sq-ring-color: color-mix(in srgb, var(--ink-strong) 48%, transparent);
+  }
   .reorder-preview {
     --sq-plate: var(--surface-elevated);
     --sq-ring-color: var(--popover-ring);
@@ -546,6 +556,29 @@
   }
   :root[data-theme="dark"] .drawer-group {
     --sq-plate: var(--surface-2);
+  }
+  :root:root .chat-changes-review {
+    --sq-plate: var(--surface-2);
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    --sq-inset: -1px;
+    border-color: transparent;
+  }
+  :root:root .chat-changes-review::before {
+    transition: background-color 135ms var(--ease-out);
+  }
+  :root:root .chat-changes-review:hover {
+    --sq-plate: var(--hover);
+    --sq-ring-color: var(--line-strong);
+    background-color: transparent;
+    border-color: transparent;
+  }
+  @media not (forced-colors: active) {
+    :root:root:root .chat-changes-review:focus-visible {
+      --sq-b: 1.5px;
+      --sq-ring-color: color-mix(in srgb, var(--blue) 70%, transparent);
+      outline: none;
+    }
   }
 
   /* Keep continuous plate + rim inside padding-box whenever overflow-hidden is present. */
@@ -622,7 +655,9 @@
     .helm-card { --plate-paint: var(--surface-2); }
     .repo-card { --plate-paint: color-mix(in srgb, var(--surface) 50%, transparent); }
     .u-card, .u-empty { --plate-paint: var(--u-card); }
-    .task-card, .router-batch-card { --plate-paint: var(--canvas); }
+    .task-card { --plate-paint: var(--task-card-bg, var(--canvas)); }
+    .task-card:hover { --plate-paint: var(--task-card-bg-hover, var(--task-card-bg, var(--canvas))); }
+    .router-batch-card { --plate-paint: var(--canvas); }
     .merge-card { --plate-paint: var(--surface); }
     .git-modal { --plate-paint: var(--glass-modal-bg, var(--surface-elevated)); }
     .bg-user-bubble { --plate-paint: var(--user-bubble); }
@@ -691,7 +726,7 @@
   --test-file-bg-hover: rgb(21 128 61 / 0.11);
   --test-file-bg-active: rgb(21 128 61 / 0.15);
 
-  /* Top-lit pearlescent frost veil over native behind-window HeaderView blur (Light) */
+  /* Top-lit pearlescent frost veil over native behind-window Sidebar blur (Light) */
   --glass-window-bg: linear-gradient(180deg, rgb(255 255 255 / 0.30) 0%, rgb(250 250 251 / 0.18) 100%);
 
   /* Uniform, airy translucent frosted glass fills — Light (no metallic gradient bands) */
@@ -747,10 +782,13 @@
   --surface-elevated: rgb(36 36 36 / 0.68);
   --code-block: rgb(16 16 16 / 0.70);
   --user-bubble: rgb(44 44 44 / 0.54);
-  --ink: #ededed;
-  --ink-strong: #f8f8f8;
-  --muted: #9e9e9e;
-  --subtle: #767676;
+  --user-bubble-ink: #d6d6d6;
+  --ink: #cacaca;
+  --ink-strong: #dfdfdf;
+  --muted: #969696;
+  --subtle: #737373;
+  --accent: rgb(255 255 255 / 0.175);
+  --accent-ink: #eaeaea;
   --line: rgb(255 255 255 / 0.072);
   --line-default: rgb(255 255 255 / 0.11);
   --line-strong: rgb(255 255 255 / 0.18);
@@ -854,10 +892,11 @@
   background: transparent;
 }
 :root[data-material="glass"][data-native-glass="true"]:not([data-theme="dark"]) {
-  /* Native HeaderView vibrancy already supplies 80% pure white frost behind the window;
-     keep sheets translucent so blurred desktop light breathes through both sidebar and sheet. */
-  --glass-sheet-bg: rgb(255 255 255 / 0.54);
-  --canvas: rgb(255 255 255 / 0.58);
+  /* Native Sidebar vibrancy keeps windowed and fullscreen sidebars evenly frosted
+     without washing out to flat white; lift the floating sheet slightly so both
+     windowed and fullscreen retain crisp sheet separation with soft translucency. */
+  --glass-sheet-bg: rgb(255 255 255 / 0.64);
+  --canvas: rgb(255 255 255 / 0.68);
 }
 :root[data-material="glass"][data-native-glass="true"] .helm-window {
   background: var(--glass-window-bg);
@@ -882,10 +921,10 @@
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.55);
 }
 [data-material="glass"][data-theme="dark"] :is(.workspace-sidebar, .workspace-sidebar-rail, .settings-sidebar) {
-  --ink: #ededed;
-  --ink-strong: #ffffff;
-  --muted: #a6a6a6;
-  --subtle: #7e7e7e;
+  --ink: #cecece;
+  --ink-strong: #e2e2e2;
+  --muted: #9c9c9c;
+  --subtle: #787878;
   box-shadow: none;
 }
 
@@ -1016,6 +1055,26 @@
   box-shadow: var(--card-shadow);
   -webkit-backdrop-filter: var(--glass-blur-card);
   backdrop-filter: var(--glass-blur-card);
+}
+[data-material="glass"] .task-card:hover {
+  background: color-mix(in srgb, var(--glass-card-bg) 93%, var(--ink));
+}
+[data-material="glass"] .task-search,
+[data-material="glass"] .task-filters .setting-field {
+  background-color: var(--glass-soft);
+  border-color: var(--line-default);
+}
+[data-material="glass"] .task-search:focus-within,
+[data-material="glass"] .task-filters .setting-field:is(button:enabled:hover, [aria-expanded="true"]) {
+  background-color: var(--glass-pill-bg);
+  border-color: var(--line-strong);
+}
+[data-material="glass"] .task-agent-tile {
+  background: var(--glass-soft);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+[data-material="glass"] .task-detail-box {
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
 }
 [data-material="glass"] .repo-card {
   background: color-mix(in srgb, var(--surface) 54%, transparent);
@@ -1149,6 +1208,17 @@
 [data-material="glass"] .automation-start:hover {
   background: color-mix(in srgb, var(--glass-card-bg) 94%, var(--ink));
 }
+[data-material="glass"] .chat-changes-review {
+  background-color: var(--glass-soft);
+  border-color: var(--line-default);
+}
+[data-material="glass"] .chat-changes-review:hover {
+  background-color: var(--hover);
+  border-color: var(--line-strong);
+}
+[data-material="glass"][data-theme="dark"] .chat-changes-review:hover {
+  background-color: var(--glass-pill-bg);
+}
 [data-material="glass"]:not([data-theme="dark"]) :is(.git-modal-backdrop, .helm-modal-backdrop),
 [data-material="glass"]:not([data-theme="dark"]) .helm-modal-panel::backdrop {
   background: rgb(15 16 18 / 0.20);
@@ -1257,9 +1327,30 @@
     -webkit-backdrop-filter: var(--glass-blur-card);
     backdrop-filter: var(--glass-blur-card);
   }
+  :root[data-material="glass"] .task-card:hover {
+    --sq-plate: color-mix(in srgb, var(--glass-card-bg) 93%, var(--ink));
+    --sq-ring-color: var(--line-strong);
+    background: transparent;
+  }
   :root[data-material="glass"] .automation-start:hover {
     --sq-plate: color-mix(in srgb, var(--glass-card-bg) 94%, var(--ink));
     background: transparent;
+  }
+  :root[data-material="glass"] .chat-changes-review {
+    --sq-plate: var(--glass-soft);
+    --sq-ring-color: var(--line-default);
+    --sq-ring-gloss: var(--card-ring-gloss);
+    background: transparent;
+    border-color: transparent;
+  }
+  :root[data-material="glass"] .chat-changes-review:hover {
+    --sq-plate: var(--hover);
+    --sq-ring-color: var(--line-strong);
+    background: transparent;
+    border-color: transparent;
+  }
+  :root[data-material="glass"][data-theme="dark"] .chat-changes-review:hover {
+    --sq-plate: var(--glass-pill-bg);
   }
 
   :root[data-material="glass"] .repo-card {
@@ -1367,6 +1458,9 @@
       -webkit-backdrop-filter: none;
       backdrop-filter: none;
     }
+    [data-material="glass"] .task-card:hover {
+      --plate-paint: color-mix(in srgb, var(--glass-card-bg) 93%, var(--ink));
+    }
     [data-material="glass"] .repo-card {
       --plate-paint: color-mix(in srgb, var(--surface) 54%, transparent);
       background: transparent;
@@ -1433,6 +1527,8 @@
     --surface: #1c1c20;
     --surface-2: #212126;
     --surface-elevated: #26262c;
+    --accent: #383c48;
+    --accent-ink: #e8eaf2;
     --code-active-line: rgb(255 255 255 / 0.042);
     --diff-separator-bg: #1e1f24;
     --diff-separator-hover: #242730;
@@ -1475,6 +1571,15 @@
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
+  [data-material="glass"] .chat-changes-review {
+    background-color: var(--surface-2);
+    border-color: var(--line-default);
+  }
+  [data-material="glass"] .chat-changes-review:hover,
+  [data-material="glass"][data-theme="dark"] .chat-changes-review:hover {
+    background-color: var(--hover);
+    border-color: var(--line-strong);
+  }
   [data-material="glass"] .liquid-glass-backdrop {
     display: none;
   }
@@ -1485,6 +1590,19 @@
     :root[data-material="glass"] :is(.automation-start, .automation-templates) {
       --sq-plate: var(--surface-2);
       --sq-ring-color: var(--line);
+      background: transparent;
+      border-color: transparent;
+    }
+    :root[data-material="glass"] .chat-changes-review {
+      --sq-plate: var(--surface-2);
+      --sq-ring-color: var(--line-default);
+      background: transparent;
+      border-color: transparent;
+    }
+    :root[data-material="glass"] .chat-changes-review:hover,
+    :root[data-material="glass"][data-theme="dark"] .chat-changes-review:hover {
+      --sq-plate: var(--hover);
+      --sq-ring-color: var(--line-strong);
       background: transparent;
       border-color: transparent;
     }

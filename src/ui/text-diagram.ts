@@ -130,7 +130,7 @@ const PALETTES = {
     emphasisFill: "#252b42",
     emphasisStroke: "#7c93f5",
     dividerStroke: "#323748",
-    text: "#edf0f7",
+    text: "#d9dde6",
     mutedText: "#94a3b8",
     line: "#8b97ad",
     pillFill: "#1b1d25",

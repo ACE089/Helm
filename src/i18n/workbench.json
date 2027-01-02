@@ -77,6 +77,7 @@
   "当前没有需要处理的任务": ["No tasks need attention","対応が必要なタスクはありません","처리가 필요한 작업이 없습니다"],
   "暂无已完成的任务": ["No completed tasks","完了したタスクはありません","완료된 작업이 없습니다"],
   "没有匹配的任务": ["No matching tasks","一致するタスクはありません","일치하는 작업이 없습니다"],
+  "清除筛选": ["Clear filters","フィルターをクリア","필터 지우기"],
   "你可以在下方 Router 中查找历史会话或派发新任务": ["Find past sessions or dispatch a new task in Router below","下のRouterで過去のセッションを検索したり、新しいタスクを依頼できます","아래 Router에서 이전 세션을 찾거나 새 작업을 할당할 수 있습니다"],
   "全屏": ["Full screen","全画面","전체 화면"],
   "关闭 Review": ["Close Review","Reviewを閉じる","Review 닫기"],

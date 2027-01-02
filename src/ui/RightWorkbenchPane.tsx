@@ -512,9 +512,9 @@ export function RightWorkbenchPane({
           title={msg("拖动调整宽度，向左拉至边缘或双击进入全屏")}
           onMouseDown={handleResizeMouseDown}
           onDoubleClick={() => toggleRightPanelFullscreen(tab.id)}
-          className="group absolute inset-y-2 -left-[10px] z-20 flex w-3 cursor-col-resize items-center justify-center"
+          className="absolute inset-y-2 -left-[10px] z-20 flex w-3 cursor-col-resize items-center justify-center"
         >
-          <div className="h-full w-px rounded-full bg-transparent transition-colors group-hover:bg-line-strong group-data-resizing/workbench:w-0.5 group-data-[resizing=split]/workbench:bg-blue/70 group-data-[resizing=fullscreen]/workbench:bg-blue" />
+          <div className="h-8 w-[3px] rounded-full bg-transparent opacity-0 transition-[opacity,height,width,background-color] duration-150 ease-out motion-reduce:transition-none group-data-resizing/workbench:opacity-100 group-data-[resizing=split]/workbench:h-10 group-data-[resizing=split]/workbench:bg-ink/25 group-data-[resizing=fullscreen]/workbench:h-16 group-data-[resizing=fullscreen]/workbench:w-1 group-data-[resizing=fullscreen]/workbench:bg-blue" />
         </div>
       )}
 

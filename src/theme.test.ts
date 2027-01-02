@@ -48,12 +48,16 @@ describe("appearance preferences", () => {
     expect(root.dataset).toEqual({ theme: "dark" });
   });
 
-  it("keeps a translucent white frost veil on the window plane in light native liquid glass", async () => {
+  it("keeps a translucent white frost veil and crisp sheet lift in light native liquid glass", async () => {
     const css = await readMaterialsCss();
     expect(css).toMatch(/--glass-window-bg:\s*linear-gradient\(180deg,\s*rgb\(255 255 255 \/\s*0\.\d+\)/);
     expect(css).toMatch(
       /:root\[data-material="glass"\]\[data-native-glass="true"\]\s+\.helm-window\s*\{\s*background:\s*var\(--glass-window-bg\);/,
     );
+    const nativeLight =
+      css.split(':root[data-material="glass"][data-native-glass="true"]:not([data-theme="dark"]) {')[1]?.split("\n}")[0] ?? "";
+    expect(nativeLight).toContain("--glass-sheet-bg: rgb(255 255 255 / 0.64);");
+    expect(nativeLight).toContain("--canvas: rgb(255 255 255 / 0.68);");
   });
 
   it("keeps dark liquid glass surfaces neutral without a cool blue channel bias", async () => {
@@ -135,6 +139,9 @@ describe("appearance preferences", () => {
     expect(css).toContain(".task-card:is([data-status=\"pending\"], [data-status=\"error\"], [data-status=\"running\"])::before");
     expect(css).toContain(".helm-fullscreen-main");
     expect(css).toContain(".continuous-media");
+    expect(css).toContain(".chat-changes-review");
+    expect(css).toContain(":root:root .chat-changes-review");
+    expect(css).toContain(':root[data-material="glass"] .chat-changes-review');
   });
 
   it("keeps project card sidebar layout aligned with grouped sidebar surface colors", async () => {
@@ -146,5 +153,62 @@ describe("appearance preferences", () => {
     expect(controlsCss).not.toMatch(/data-view="cards"[\s\S]*?--desk\s*:/);
     expect(controlsCss).not.toMatch(/data-view="cards"[\s\S]*?--seg-thumb\s*:/);
     expect(controlsCss).not.toMatch(/data-view="cards"[\s\S]*?--subtle\s*:/);
+  });
+
+  it("keeps bounded popover panels from scrolling directly over continuous-corner pseudo-elements", async () => {
+    const fsModule = "node:fs";
+    const fs = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync: (path: URL, encoding: "utf8") => string;
+    };
+    const projectCards = fs.readFileSync(new URL("./ui/ProjectCards.tsx", import.meta.url), "utf8");
+    const pillMenu = fs.readFileSync(new URL("./ui/PillMenu.tsx", import.meta.url), "utf8");
+    const bounded = fs.readFileSync(new URL("./ui/use-bounded-popover.ts", import.meta.url), "utf8");
+
+    expect(projectCards).toContain('preferredHeight: 320');
+    expect(projectCards).toContain('overflowY: "hidden"');
+    expect(pillMenu).toContain('overflowY: "hidden"');
+    expect(bounded).toContain('panel.classList.add("overflow-y-auto")');
+  });
+
+  it("softens dark theme white text and accent highlights to avoid glare while keeping hierarchy", async () => {
+    const fsModule = "node:fs";
+    const fs = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync: (path: URL, encoding: "utf8") => string;
+    };
+    const stylesCss = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    const materialsCss = await readMaterialsCss();
+    const appearanceCss = fs.readFileSync(new URL("./ui/appearance.css", import.meta.url), "utf8");
+    const controlsCss = fs.readFileSync(new URL("./ui/controls.css", import.meta.url), "utf8");
+    const usageCss = fs.readFileSync(new URL("./ui/usage.css", import.meta.url), "utf8");
+    const mergeCss = fs.readFileSync(new URL("./ui/merge.css", import.meta.url), "utf8");
+
+    const opaqueDark = stylesCss.split('[data-theme="dark"] {')[1]?.split("\n  }")[0] ?? "";
+    expect(opaqueDark).toContain("--ink: #c9cbd4;");
+    expect(opaqueDark).toContain("--ink-strong: #dfe2eb;");
+    expect(opaqueDark).toContain("--accent: #383c48;");
+    expect(opaqueDark).toContain("--accent-ink: #e8eaf2;");
+    expect(opaqueDark).toContain("--control-thumb: var(--ink-strong);");
+    expect(opaqueDark).not.toMatch(/--ink-strong:\s*#(?:fff|ffffff|f8fafc)/i);
+    expect(opaqueDark).not.toMatch(/--accent:\s*#(?:fff|ffffff|f4f4f6|e[0-9a-f]{5}|d[0-9a-f]{5})/i);
+
+    expect(stylesCss).toContain('[data-theme="dark"] .prose-chat strong {\n    font-weight: 500;\n  }');
+    expect(stylesCss).toContain('[data-theme="dark"] .prose-chat :is(h1, h2, h3) strong {\n    font-weight: inherit;\n  }');
+    expect(stylesCss).toContain('[data-theme="dark"] .helm-terminal .composition-view {');
+
+    const glassDark = materialsCss.split(':root[data-material="glass"][data-theme="dark"] {')[1]?.split("\n}")[0] ?? "";
+    expect(glassDark).toContain("--ink: #cacaca;");
+    expect(glassDark).toContain("--ink-strong: #dfdfdf;");
+    expect(glassDark).toContain("--accent: rgb(255 255 255 / 0.175);");
+    expect(glassDark).toContain("--accent-ink: #eaeaea;");
+
+    const glassSidebarDark =
+      materialsCss.split('[data-material="glass"][data-theme="dark"] :is(.workspace-sidebar, .workspace-sidebar-rail, .settings-sidebar) {')[1]?.split("\n}")[0] ?? "";
+    expect(glassSidebarDark).toContain("--ink-strong: #e2e2e2;");
+    expect(glassSidebarDark).not.toMatch(/--ink-strong:\s*#(?:fff|ffffff)/i);
+
+    expect(appearanceCss).toContain("background-color: var(--control-thumb, #ffffff);");
+    expect(controlsCss).toContain("--rail-tip-ink: var(--ink-strong);");
+    expect(usageCss).toContain('[data-theme="dark"] .u-tip {');
+    expect(mergeCss).toContain('[data-theme="dark"] .merge-choice-card[data-selected="true"] {');
   });
 });

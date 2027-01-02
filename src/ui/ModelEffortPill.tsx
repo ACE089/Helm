@@ -246,7 +246,7 @@ export function UnifiedModelEffortPill({
                         }`}
                       >
                         <span
-                          className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform motion-reduce:transition-none ${
+                          className={`inline-block h-3 w-3 rounded-full bg-[var(--control-thumb,#ffffff)] shadow-xs transition-transform motion-reduce:transition-none ${
                             fastActive ? "translate-x-[14px]" : "translate-x-[2px]"
                           }`}
                         />

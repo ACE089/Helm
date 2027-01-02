@@ -4297,7 +4297,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           onDoubleClick={() => setReviewListWidth(300)}
           className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
         >
-          <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-line-strong" />
+          <div
+            className={`mx-auto h-full transition-colors ${
+              dragListWidth !== null
+                ? "w-0.5 bg-blue/70"
+                : "w-px bg-transparent group-hover:bg-line-strong"
+            }`}
+          />
         </div>
       )}
 

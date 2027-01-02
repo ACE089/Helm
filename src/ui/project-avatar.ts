@@ -1,5 +1,19 @@
 export type ProjectAvatar = { initial: string } | { image: string };
 
+export const PROJECT_AVATAR_TONES = [
+  "bg-indigo-500/15 text-indigo-600 [[data-theme=dark]_&]:text-indigo-300",
+  "bg-teal-500/15 text-teal-700 [[data-theme=dark]_&]:text-teal-300",
+  "bg-amber-500/15 text-amber-700 [[data-theme=dark]_&]:text-amber-300",
+  "bg-rose-500/15 text-rose-600 [[data-theme=dark]_&]:text-rose-300",
+  "bg-sky-500/15 text-sky-700 [[data-theme=dark]_&]:text-sky-300",
+  "bg-violet-500/15 text-violet-600 [[data-theme=dark]_&]:text-violet-300",
+] as const;
+
+export function projectAvatarTone(cwd: string): string {
+  const index = [...cwd].reduce((sum, c) => (sum * 31 + c.codePointAt(0)!) % PROJECT_AVATAR_TONES.length, 0);
+  return PROJECT_AVATAR_TONES[index];
+}
+
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export function firstCharacter(text: string): string {

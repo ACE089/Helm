@@ -53,7 +53,7 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex 
   };
 
   return (
-    <div className="helm-card mt-3 overflow-hidden">
+    <div className="helm-card mt-3">
       <div className="flex items-center justify-between gap-2 py-1.5 pl-3 pr-1.5">
         <button
           type="button"
@@ -85,15 +85,15 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex 
           type="button"
           onClick={() => openTurnReview()}
           title={msg("在右侧 Review 中查看本轮编辑")}
-          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-default bg-surface-2 px-2.5 text-ui-sm font-medium text-ink-strong transition-colors hover:bg-hover active:scale-[0.97]"
+          className="chat-changes-review inline-flex h-7 shrink-0 items-center gap-1.5 pl-2.5 pr-3 text-ui-sm font-medium text-ink-strong active:scale-[0.97]"
         >
-          <IconFileDiff size={13} className="text-muted" />
+          <IconFileDiff size={13} className="transition-colors" />
           <span>{msg("Review")}</span>
         </button>
       </div>
 
       {expanded && (
-        <div className="max-h-[260px] overflow-y-auto border-t border-line p-1">
+        <div className="chat-changes-list max-h-[260px] overflow-y-auto border-t border-line p-1.5">
           {files.map((file) => {
             const path = file.relPath || file.filePath;
             const isTestFile = isTestFilePath(path);
@@ -104,7 +104,7 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex 
                 data-test-file={isTestFile ? "true" : undefined}
                 onClick={() => openTurnReview(path)}
                 title={msg("在 Review 中查看 {path}", { path })}
-                className={`flex h-[30px] w-full items-center gap-2 rounded-md px-2 text-left transition-colors ${isTestFile ? "review-row-test" : "hover:bg-hover"}`}
+                className={`flex h-[30px] w-full items-center gap-2 rounded-[10px] px-2 text-left transition-colors ${isTestFile ? "review-row-test" : "hover:bg-hover"}`}
               >
                 <FileTypeBadge fileName={path || file.fileName} />
                 <span className="max-w-[60%] shrink-0 truncate text-ui font-medium text-ink-strong">

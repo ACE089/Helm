@@ -467,6 +467,7 @@ body[data-helm-dragging="true"] .hover-highlight { opacity: 0; }
 @media (prefers-reduced-motion: reduce) {
   .hover-highlight, .hover-highlight[data-slide], .selection-thumb[data-slide], .nav-row,
   .sidebar-row, .sidebar-row-actions, .sidebar-row-meta, .composer-card,
+  .chat-changes-review, .chat-changes-review::before, .chat-changes-review::after,
   .settings-page button, .seg-track > button, .menu-option, .tab-strip-item {
     transition: none;
   }
@@ -553,11 +554,14 @@ body[data-helm-dragging="true"] .hover-highlight { opacity: 0; }
   transform: translate3d(0, -50%, 0);
 }
 [data-theme="dark"] .rail-tooltip {
-  --rail-tip-bg: #2c2e36;
-  --rail-tip-ink: #f5f6f8;
-  --rail-tip-muted: rgb(245 246 248 / 0.6);
+  --rail-tip-bg: #282a32;
+  --rail-tip-ink: var(--ink-strong);
+  --rail-tip-muted: var(--muted);
   --rail-tip-border: rgb(255 255 255 / 0.14);
   --rail-tip-shadow: 0 8px 24px -4px rgb(0 0 0 / 0.52), 0 2px 8px -1px rgb(0 0 0 / 0.34);
+}
+[data-material="glass"][data-theme="dark"] .rail-tooltip {
+  --rail-tip-bg: #2a2a2a;
 }
 .rail-tooltip-caret {
   position: absolute;

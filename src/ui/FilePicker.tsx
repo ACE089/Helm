@@ -685,7 +685,7 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
                   </span>
                   <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted">
                     {before}
-                    <span className="rounded-[3px] bg-accent/15 px-0.5 font-semibold text-ink-strong">
+                    <span className="rounded-[3px] bg-ink/12 px-0.5 font-semibold text-ink-strong">
                       {hit}
                     </span>
                     {after}

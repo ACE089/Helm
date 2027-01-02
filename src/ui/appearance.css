@@ -34,7 +34,7 @@
 .setting-switch > span {
   width: 18px;
   height: 18px;
-  background-color: white;
+  background-color: var(--control-thumb, #ffffff);
   border-radius: 50%;
   box-shadow: 0 1px 3px rgb(0 0 0 / .19), 0 0 0 .5px rgb(0 0 0 / .042);
 }

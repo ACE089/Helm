@@ -99,6 +99,12 @@ export function useBoundedPopover(
       });
     };
 
+    const hadOverflowAutoClass = panel.classList.contains("overflow-y-auto");
+    if (overflowY === "auto" && !hadOverflowAutoClass) {
+      // Keep materials.css continuous-corner pseudo-elements off scroll containers.
+      panel.classList.add("overflow-y-auto");
+    }
+
     position();
     const observer = new ResizeObserver(position);
     observer.observe(bounds);
@@ -149,6 +155,9 @@ export function useBoundedPopover(
     bounds.addEventListener("scroll", dismiss);
     focusHost.addEventListener("focusin", onFocus);
     return () => {
+      if (overflowY === "auto" && !hadOverflowAutoClass) {
+        panel.classList.remove("overflow-y-auto");
+      }
       observer.disconnect();
       window.removeEventListener("resize", position);
       root.removeEventListener("keydown", onKey);

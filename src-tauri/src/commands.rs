@@ -3259,15 +3259,20 @@ pub async fn git_revert_commit(
 #[cfg(target_os = "macos")]
 fn macos_glass_effects(dark: bool) -> &'static [tauri::window::Effect] {
     use tauri::window::Effect;
-    // Dark mode uses native Liquid Glass on macOS 26+ (falling back to HeaderView
-    // on macOS 13–15), avoiding Sidebar vibrancy's 2.4x saturation boost and
-    // desktop-wallpaper Chameleon blue tint.
-    // Light mode uses HeaderView vibrancy (80% pure 1.0 white over r=30 behind-window
-    // Gaussian blur, with zero Chameleon wallpaper tint and zero grey darken clamp).
+    // Both palettes use behind-window NSVisualEffectView vibrancy so windowed
+    // behind-window blur (CABackdropLayer) and native fullscreen wallpaper
+    // vibrancy (CAChameleonLayer) stay visually consistent across macOS 13–26+.
+    // - Dark uses Titlebar (80% neutral #3c3c3c over r=30 blur, zero saturation
+    //   boost): avoids NSGlassEffectView collapsing to solid black in fullscreen
+    //   Spaces and avoids Dark Sidebar's 2.4x saturation blue cast.
+    // - Light uses Sidebar (84% soft white + 0.915 darken clamp over r=30 blur):
+    //   avoids HeaderView washing out to flat white over light windows in
+    //   windowed mode so windowed and fullscreen share the same frosted contrast
+    //   under the pearlescent --glass-window-bg veil.
     if dark {
-        &[Effect::LiquidGlassRegular, Effect::HeaderView]
+        &[Effect::Titlebar]
     } else {
-        &[Effect::HeaderView]
+        &[Effect::Sidebar]
     }
 }
 
@@ -3337,15 +3342,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_glass_avoids_wallpaper_color_cast_in_dark_and_grey_clamp_in_light() {
+    fn macos_glass_keeps_windowed_and_fullscreen_vibrancy_consistent() {
         use tauri::window::Effect;
         assert!(matches!(
             macos_glass_effects(false),
-            [Effect::HeaderView]
+            [Effect::Sidebar]
         ));
         assert!(matches!(
             macos_glass_effects(true),
-            [Effect::LiquidGlassRegular, Effect::HeaderView]
+            [Effect::Titlebar]
         ));
     }
 }
