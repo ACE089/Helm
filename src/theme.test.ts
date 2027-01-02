@@ -67,20 +67,55 @@ describe("appearance preferences", () => {
     );
   });
 
-  it.each([
-    { theme: "dark", backdrop: [55, 65, 70], target: 73 },
-    { theme: "light", backdrop: [228, 235, 238], target: 237 },
-  ])("neutralizes a cool native backdrop only in $theme fullscreen glass", async ({ theme, backdrop, target }) => {
+  it("neutralizes a cool native backdrop only in light fullscreen glass", async () => {
     const css = await readMaterialsCss();
-    const selector = `:root[data-material="glass"][data-theme="${theme}"]:where([data-native-glass="true"][data-glass-fullscreen])`;
+    const selector = `:root[data-material="glass"][data-theme="light"]:where([data-native-glass="true"][data-glass-fullscreen])`;
     const block = css.split(selector)[1]?.split("}")[0] ?? "";
     const tint = block.match(/--glass-window-bg: rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)\)/);
     expect(tint).toBeTruthy();
     const alpha = Number(tint![4]);
     expect(alpha).toBeLessThan(0.85);
+    const backdrop = [228, 235, 238];
+    const target = 237;
     const rgb = backdrop.map((value, i) => value * (1 - alpha) + Number(tint![i + 1]) * alpha);
     expect(Math.max(...rgb) - Math.min(...rgb)).toBeLessThan(2);
     for (const value of rgb) expect(Math.abs(value - target)).toBeLessThan(5);
+  });
+
+  it("keeps dark fullscreen glass deep and neutral across dark and cool wallpapers without altering windowed glass", async () => {
+    const css = await readMaterialsCss();
+    const selector = `:root[data-material="glass"][data-theme="dark"]:where([data-native-glass="true"][data-glass-fullscreen])`;
+    const block = css.split(selector)[1]?.split("}")[0] ?? "";
+    const windowTint = block.match(/--glass-window-bg: rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)\)/);
+    const sheetTint = block.match(/--glass-sheet-bg: rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)\)/);
+    expect(windowTint).toBeTruthy();
+    expect(sheetTint).toBeTruthy();
+    expect(block).toContain("--canvas: rgb(16 16 16 / 0.84);");
+
+    const windowAlpha = Number(windowTint![4]);
+    const sheetAlpha = Number(sheetTint![4]);
+    expect(windowAlpha).toBeLessThan(0.85);
+    expect(sheetAlpha).toBeLessThan(0.85);
+
+    for (const backdrop of [[55, 65, 70], [100, 108, 111]]) {
+      const sidebar = backdrop.map((value, i) => value * (1 - windowAlpha) + Number(windowTint![i + 1]) * windowAlpha);
+      expect(Math.max(...sidebar) - Math.min(...sidebar)).toBeLessThan(2);
+      for (const value of sidebar) {
+        expect(value).toBeGreaterThanOrEqual(20);
+        expect(value).toBeLessThanOrEqual(33);
+      }
+
+      const sheet = sidebar.map((value, i) => value * (1 - sheetAlpha) + Number(sheetTint![i + 1]) * sheetAlpha);
+      expect(Math.max(...sheet) - Math.min(...sheet)).toBeLessThan(2);
+      const sidebarAvg = (sidebar[0] + sidebar[1] + sidebar[2]) / 3;
+      const sheetAvg = (sheet[0] + sheet[1] + sheet[2]) / 3;
+      expect(sheetAvg).toBeLessThan(sidebarAvg);
+      expect(sidebarAvg - sheetAvg).toBeGreaterThan(5);
+    }
+
+    const darkBlock = css.split(':root[data-material="glass"][data-theme="dark"]')[1]?.split("\n}")[0] ?? "";
+    expect(darkBlock).toContain("--glass-window-bg: rgb(16 16 16 / 0.22);");
+    expect(darkBlock).toContain("--glass-sheet-bg: rgb(18 18 18 / 0.78);");
   });
 
   it("keeps dark liquid glass surfaces neutral without a cool blue channel bias", async () => {
