@@ -142,28 +142,34 @@
   }
 }
 /* Stack short labels under the icons. Longer translations keep two columns. */
-@container sidebar-nav (min-width: 200px) {
+.sidebar-shortcuts > :nth-child(5):last-child {
+  grid-column: span 2;
+}
+@container sidebar-nav (min-width: 240px) {
   .sidebar-shortcuts:lang(zh) {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .sidebar-shortcuts:lang(zh) > :nth-child(5):last-child {
+    grid-column: auto;
   }
   .sidebar-shortcuts:lang(zh) .nav-row {
     position: relative;
     flex-direction: column;
     gap: 4px;
     padding: 6px 0;
-    font-size: min(calc(var(--ui-size) - 1px), 6cqw);
+    font-size: min(calc(var(--ui-size) - 1.5px), 4.8cqw);
   }
   .sidebar-shortcuts:lang(zh) .tabular-nums {
     position: absolute;
     top: 2px;
-    left: calc(50% + 8px);
+    left: calc(50% + 7px);
     padding-inline: 3px;
     font-size: 10px;
     line-height: 14px;
   }
   .sidebar-shortcuts:lang(zh) .tabular-nums:has(+ .tabular-nums) {
     left: auto;
-    right: calc(50% + 8px);
+    right: calc(50% + 7px);
   }
 }
 .workspace-sidebar[data-view="cards"] .sidebar-row[data-session-key] {

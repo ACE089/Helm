@@ -14,9 +14,9 @@ import {
 import { buildSplitDiffRows } from "../git/split-diff";
 import { msg } from "../locale";
 import type { TurnAttribution } from "../review/store";
+import { Alert } from "./Alert";
 import { SplitDiffView, UnifiedDiffRows } from "./DiffRows";
 import {
-  IconAlertCircle,
   IconChevronDown,
   IconChevronsDownUp,
   IconChevronsUpDown,
@@ -355,12 +355,11 @@ export function DiffContextBlock({
     const collapseLabel = msg("收起 {count} 行未改动代码", { count: expandedLines.length });
 
     const errorBanner = gapState.error ? (
-      <div className="flex items-center gap-1.5 border-t border-line bg-danger-soft/50 px-3 py-1 text-ui-xs text-danger">
-        <IconAlertCircle size={12} className="shrink-0" />
-        <span className="min-w-0 truncate">
+      <Alert variant="strip" tone="danger" edge="top" role="alert">
+        <span className="block truncate">
           {msg("无法读取未改动代码：{error}", { error: gapState.error })}
         </span>
-      </div>
+      </Alert>
     ) : null;
 
     const linesElement =
@@ -536,12 +535,11 @@ export function DiffContextBlock({
         onJumpToTurn={onJumpToTurn}
       />
       {gap && gapState.error && (
-        <div className="flex items-center gap-1.5 border-b border-line bg-danger-soft/50 px-3 py-1 text-ui-xs text-danger">
-          <IconAlertCircle size={12} className="shrink-0" />
-          <span className="min-w-0 truncate">
+        <Alert variant="strip" tone="danger" edge="bottom" role="alert">
+          <span className="block truncate">
             {msg("无法读取未改动代码：{error}", { error: gapState.error })}
           </span>
-        </div>
+        </Alert>
       )}
     </div>
   );

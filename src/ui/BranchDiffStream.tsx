@@ -11,6 +11,7 @@ import { buildSplitDiffRows } from "../git/split-diff";
 import { computeHunkWordDiffs, computeSplitWordDiffs } from "../git/word-diff";
 import { msg } from "../locale";
 import { useReviewStore } from "../review/store";
+import { Alert } from "./Alert";
 import { writeClipboardText } from "./clipboard";
 import { DiffBlameProvider } from "./DiffBlame";
 import { DiffCommentProvider } from "./DiffComments";
@@ -19,7 +20,7 @@ import { SplitDiffView, UnifiedDiffRows } from "./DiffRows";
 import { formatDiffSplitLeftCss } from "./diff-split-resize";
 import { FileTypeBadge } from "./FileTypeBadge";
 import {
-  IconAlertCircle, IconArrowLeft, IconCheck, IconChevronDown, IconChevronLeft,
+  IconArrowLeft, IconCheck, IconChevronDown, IconChevronLeft,
   IconChevronRight, IconChevronsDownUp, IconChevronsUpDown, IconColumns, IconCopy,
   IconFileDiff, IconJumpToSource, IconList, IconMaximize, IconPanelRight, IconSidebar, IconWrapText,
 } from "./Icons";
@@ -295,19 +296,23 @@ const StreamFileCard = memo(function StreamFileCard({
               <div className="h-3 w-1/2 animate-pulse rounded bg-hover" />
             </div>
           ) : error ? (
-            <div role="alert" className="flex items-start justify-between gap-2 bg-danger-soft/60 px-4 py-3 text-ui-sm text-danger">
-              <div className="flex min-w-0 items-start gap-2">
-                <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-                <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAttempt(n => n + 1)}
-                className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
-              >
-                {msg("重试")}
-              </button>
-            </div>
+            <Alert
+              variant="strip"
+              tone="danger"
+              edge="none"
+              role="alert"
+              actions={
+                <button
+                  type="button"
+                  onClick={() => setAttempt(n => n + 1)}
+                  className="helm-alert-btn helm-alert-btn-ghost"
+                >
+                  {msg("重试")}
+                </button>
+              }
+            >
+              {msg("读取 Diff 失败：{error}", { error })}
+            </Alert>
           ) : diffData?.isBinary ? (
             <div className="flex items-center justify-center gap-2 bg-code-block py-6 text-ui-sm text-muted">
               <IconFileDiff size={16} className="text-subtle" />
@@ -351,9 +356,9 @@ const StreamFileCard = memo(function StreamFileCard({
                 className="diff-viewer overflow-x-auto bg-code-block"
               >
                 {diffData?.isTruncated && (
-                  <div className="border-b border-line bg-warn-soft/60 px-3 py-1.5 text-ui-xs text-warn">
+                  <Alert variant="strip" tone="warn" edge="bottom">
                     {msg("Diff 内容超过截断上限，仅展示前段内容。")}
-                  </div>
+                  </Alert>
                 )}
                 {hunkRenderData.map(({ hunk, splitRows, splitHighlight, splitWordDiffs, unifiedHighlight, unifiedWordDiffs }, hunkIdx) => {
                   const prevHunk = hunkIdx > 0 ? hunkRenderData[hunkIdx - 1].hunk : null;

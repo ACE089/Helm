@@ -5,7 +5,7 @@ import { harnessLabel, isAcp } from "../harness";
 import { resolveSessionKey } from "../review/store";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { useGitChangedCount } from "../git/changed-count";
-import { IconChevronRight, IconGitBranch, IconGitGraph, IconPanelRight, IconX } from "./Icons";
+import { IconArrowLeftRight, IconChevronRight, IconCloud, IconCloudUpload, IconGitBranch, IconGitGraph, IconPanelRight, IconX } from "./Icons";
 import { isImeComposing } from "./ime";
 import { shortcutLabel } from "./shortcuts";
 import { msg } from "../locale";
@@ -80,7 +80,7 @@ export function Header({ tab }: { tab: TabState }) {
   const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
-  const { toggleRightPanel, openReviewInWorkbench, ignoreTaskError } = useApp.getState();
+  const { toggleRightPanel, openReviewInWorkbench, ignoreTaskError, showCloud } = useApp.getState();
 
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(tab.harness));
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
@@ -132,6 +132,27 @@ export function Header({ tab }: { tab: TabState }) {
           </span>
         )}
 
+        {tab.remote && (
+          <button
+            type="button"
+            onClick={() =>
+              showCloud({
+                section: "workspaces",
+                hostId: tab.remote!.hostId,
+                workspaceCopyId: tab.remote!.workspaceCopyId,
+              })
+            }
+            title={msg("远端编辑位置：{host} · {path}（保存只改服务器）", {
+              host: tab.remote.hostLabel,
+              path: tab.remote.remotePath,
+            })}
+            className="inline-flex min-w-0 max-w-[180px] items-center gap-1 rounded-full bg-blue-soft px-2 py-0.5 font-mono text-code-sm font-medium text-blue transition-opacity hover:opacity-85"
+          >
+            <IconCloud size={11} className="shrink-0" />
+            <span className="truncate">{tab.remote.hostLabel}</span>
+          </button>
+        )}
+
         {hasPending ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-warn-soft px-2 py-0.5 text-ui-xs font-medium text-warn">
             <span className="h-1.5 w-1.5 rounded-full bg-warn" />
@@ -177,6 +198,40 @@ export function Header({ tab }: { tab: TabState }) {
             <span className="@max-[520px]:hidden"> {tab.chat.acp?.agentVersion ?? ""}</span>
           </span>
         ) : guardEnabled ? <GuardPill guard={guard} leaseRemaining={leaseRemaining} /> : null}
+        {tab.remote ? (
+          <button
+            type="button"
+            aria-label={msg("对比两端")}
+            title={msg("对比两端 · 发送或带回")}
+            onClick={() =>
+              showCloud({
+                section: "workspaces",
+                hostId: tab.remote!.hostId,
+                workspaceCopyId: tab.remote!.workspaceCopyId,
+                action: "compare",
+              })
+            }
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <IconArrowLeftRight size={15} />
+          </button>
+        ) : tab.cwd ? (
+          <button
+            type="button"
+            aria-label={msg("在云端继续")}
+            title={msg("在云端继续")}
+            onClick={() =>
+              showCloud({
+                section: "workspaces",
+                action: "continueInCloud",
+                localProjectCwd: tab.cwd,
+              })
+            }
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <IconCloudUpload size={15} />
+          </button>
+        ) : null}
         <button
           type="button"
           aria-label={msg("打开 Git")}

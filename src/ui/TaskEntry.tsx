@@ -1,8 +1,9 @@
 import { useApp } from "../app-store";
 import { useAutomations } from "../automations-store";
+import { countActiveCloudRuns, countPendingCloudApprovals, useCloudStore } from "../cloud/store";
 import { groupOf } from "../tasks";
 import { msg } from "../locale";
-import { IconAutomation, IconClock, IconTasks, IconUsage } from "./Icons";
+import { IconAutomation, IconClock, IconCloud, IconTasks, IconUsage } from "./Icons";
 import { RailTooltip } from "./RailTooltip";
 
 export type RailVariant = boolean | "compact";
@@ -159,4 +160,63 @@ export function AutomationEntry({ rail = false }: { rail?: RailVariant }) {
       {button}
     </RailTooltip>
   ) : button;
+}
+
+export function CloudEntry({ rail = false }: { rail?: RailVariant }) {
+  const pending = useCloudStore((s) => countPendingCloudApprovals(s.approvals));
+  const running = useCloudStore((s) => countActiveCloudRuns(s.runs));
+  const open = useApp((s) => s.tasksOpen && s.globalPage === "cloud");
+  const isRail = Boolean(rail);
+  const compact = rail === "compact";
+  const label = msg("云端");
+  const ariaLabel =
+    pending > 0
+      ? msg("云端 · 待审批 {pending}", { pending })
+      : running > 0
+        ? msg("云端 · 运行中 {running}", { running })
+        : label;
+  const detailParts: string[] = [];
+  if (pending > 0) detailParts.push(`${msg("待审批")} ${pending}`);
+  if (running > 0) detailParts.push(`${msg("运行中")} ${running}`);
+  const detail = detailParts.length > 0 ? detailParts.join(" · ") : undefined;
+  const button = (
+    <button
+      type="button"
+      title={isRail ? undefined : ariaLabel}
+      aria-label={ariaLabel}
+      aria-pressed={open}
+      onClick={() => useApp.getState().showCloud()}
+      className={entryClass(rail)}
+    >
+      <IconCloud size={isRail ? 16 : 15} />
+      {isRail ? (
+        <>
+          {pending > 0 && <RailBadge count={pending} position="-top-0.5" tone="bg-warn-soft text-warn" compact={compact} />}
+          {running > 0 && (
+            <RailBadge
+              count={running}
+              position={pending > 0 ? "-bottom-0.5" : "-top-0.5"}
+              tone="bg-blue-soft text-blue"
+              compact={compact}
+            />
+          )}
+        </>
+      ) : (
+        <>
+          <span className="flex-1 truncate text-left">{label}</span>
+          {pending > 0 && (
+            <span className="rounded-md bg-warn-soft px-1.5 text-ui-xs font-medium tabular-nums text-warn">
+              {pending > 99 ? "99+" : pending}
+            </span>
+          )}
+          {running > 0 && (
+            <span className="rounded-md bg-blue-soft px-1.5 text-ui-xs font-medium tabular-nums text-blue">
+              {running > 99 ? "99+" : running}
+            </span>
+          )}
+        </>
+      )}
+    </button>
+  );
+  return isRail ? <RailTooltip label={label} detail={detail}>{button}</RailTooltip> : button;
 }

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { Alert } from "./Alert";
 import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
 
@@ -641,16 +642,24 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     return (
       <div className="border-t border-line bg-code-block">
         {stageSwitcher}
-        <div role="alert" className="flex items-start justify-between gap-2 bg-danger-soft/50 px-4 py-2.5 font-mono text-code-sm text-danger">
-          <span className="min-w-0 break-words">{error}</span>
-          <button
-            type="button"
-            onClick={retry}
-            className="shrink-0 rounded px-1.5 py-0.5 font-sans text-ui-xs font-medium hover:bg-danger/15"
-          >
-            {msg("重试")}
-          </button>
-        </div>
+        <Alert
+          variant="strip"
+          tone="danger"
+          edge="none"
+          role="alert"
+          className="font-mono text-code-sm"
+          actions={
+            <button
+              type="button"
+              onClick={retry}
+              className="helm-alert-btn helm-alert-btn-ghost font-sans"
+            >
+              {msg("重试")}
+            </button>
+          }
+        >
+          {error}
+        </Alert>
       </div>
     );
   }
@@ -747,16 +756,23 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     >
       {stageSwitcher}
       {error && (
-        <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
-          <span className="min-w-0 truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
-          <button
-            type="button"
-            onClick={retry}
-            className="shrink-0 rounded px-1.5 py-0.5 font-medium hover:bg-danger/15"
-          >
-            {msg("重试")}
-          </button>
-        </div>
+        <Alert
+          variant="strip"
+          tone="danger"
+          edge="bottom"
+          role="alert"
+          actions={
+            <button
+              type="button"
+              onClick={retry}
+              className="helm-alert-btn helm-alert-btn-ghost"
+            >
+              {msg("重试")}
+            </button>
+          }
+        >
+          <span className="block truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
+        </Alert>
       )}
       <div ref={stageRef} className="relative">
         <CodeHighlightLayer rects={symbolHl.overlayRects} zIndexClass="z-[1]" />
@@ -805,9 +821,9 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
       })}
       </div>
       {diff.isTruncated && (
-        <div className="border-t border-line bg-warn-soft/50 px-4 py-1.5 text-ui-xs text-warn">
+        <Alert variant="strip" tone="warn" edge="top">
           {msg("内容较长，已截断部分 Diff")}
-        </div>
+        </Alert>
       )}
       {endMarker}
       {codeNav.filePicker && tabId && (
@@ -1151,28 +1167,42 @@ export function FlatReviewFilesView({
       {/* Flat File Accordion Body */}
       <div ref={scrollRootRef} className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
         {snapshotError && entries.length > 0 && (
-          <div role="alert" className="mb-1.5 flex items-center justify-between gap-2 rounded-lg bg-danger-soft px-3 py-2 text-ui-xs text-danger">
-            <span className="min-w-0 break-words">{msg("刷新仓库状态失败：{error}", { error: snapshotError })}</span>
-            <button
-              type="button"
-              onClick={onRefresh}
-              className="shrink-0 rounded px-2 py-0.5 font-medium transition-colors hover:bg-danger/15"
-            >
-              {msg("重试")}
-            </button>
-          </div>
+          <Alert
+            variant="accent"
+            tone="danger"
+            compact
+            role="alert"
+            className="mb-1.5"
+            actions={
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="helm-alert-btn helm-alert-btn-ghost"
+              >
+                {msg("重试")}
+              </button>
+            }
+          >
+            {msg("刷新仓库状态失败：{error}", { error: snapshotError })}
+          </Alert>
         )}
         {snapshotError && entries.length === 0 ? (
-          <div role="alert" className="flex items-start justify-between gap-2 rounded-lg bg-danger-soft p-3 text-ui-sm text-danger">
-            <span className="min-w-0 break-words">{snapshotError}</span>
-            <button
-              type="button"
-              onClick={onRefresh}
-              className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
-            >
-              {msg("重试")}
-            </button>
-          </div>
+          <Alert
+            variant="accent"
+            tone="danger"
+            role="alert"
+            actions={
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="helm-alert-btn"
+              >
+                {msg("重试")}
+              </button>
+            }
+          >
+            {snapshotError}
+          </Alert>
         ) : !snapshot && refreshing ? (
           <div className="flex items-center justify-center gap-2 py-12 text-ui-sm text-muted">
             <span className="spinner" />

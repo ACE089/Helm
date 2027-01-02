@@ -115,6 +115,22 @@ describe("Markdown & CodeBlock rendering safeguards", () => {
   });
 
   it.each([
+    ["[设计方案](file:///path/to/workspace/docs/Plan%20V4.md#L12-L20)", "/path/to/workspace/docs/Plan V4.md"],
+    ["[技术说明](docs/notes.md)", "docs/notes.md"],
+    ["`src/Main.java:42`", "src/Main.java"],
+    ["src/main.ts:42", "src/main.ts"],
+    ["![截图](docs/preview.png)", "docs/preview.png"],
+  ])("exposes the copyable file path for %s", (text, path) => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html).toContain(`data-markdown-file-path="${path}"`);
+  });
+
+  it("does not expose a file path for a web link", () => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text: "[设计方案](https://example.com/plan.md)" }));
+    expect(html).not.toContain("data-markdown-file-path");
+  });
+
+  it.each([
     "[Main.java:42](src/Main.java#L42)",
     "[`Main.java#L42-L48`](src/Main.java:42-48)",
     "[Main.java (line 42)](src/Main.java:42)",

@@ -7,7 +7,8 @@ import { codexCollaboration, codexMode } from "../codex";
 import { ACP_TURBO_MODE, acpOptionValueLabel, harnessLabel, HARNESSES, hasCapability, isAcp, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { resolveCatalogModels } from "../provider/model-catalog";
-import { supportsScheduling, type ScheduleRuntime } from "../schedule";
+import type { AgentConfigStatus } from "../cloud/types";
+import { supportsRemoteBackgroundWorkflow, supportsScheduling, type ScheduleRuntime } from "../schedule";
 import { getHarnessCatalogEntry, type HarnessCatalogEntry } from "../settings";
 import { AcpOptionPill } from "./AcpOptionPill";
 import { HarnessIcon } from "./Icons";
@@ -63,10 +64,18 @@ export function scheduleRuntime(harness: HarnessId, cwd: string, source?: TabSta
   return { harness, model: null, effort: null, mode: "default", acpConfig };
 }
 
-export function ScheduleRuntimePicker({ runtime, cwd, onChange }: {
+export interface RemoteRuntimeCatalogSource {
+  hostLabel?: string;
+  agents: AgentConfigStatus[];
+  /** Exclude Antigravity and bypass/unrestricted modes for unattended background workflows. */
+  backgroundWorkflow?: boolean;
+}
+
+export function ScheduleRuntimePicker({ runtime, cwd, onChange, runtimeSource }: {
   runtime: ScheduleRuntime;
   cwd: string;
   onChange: (runtime: ScheduleRuntime) => void;
+  runtimeSource?: RemoteRuntimeCatalogSource;
 }) {
   const [open, setOpen] = useState(false);
   const statuses = useApp(s => s.harnessStatuses);
@@ -78,54 +87,118 @@ export function ScheduleRuntimePicker({ runtime, cwd, onChange }: {
   const { harness, acpConfig } = runtime;
   const catalog = useApp(s => getHarnessCatalogEntry(s.harnessCatalog, harness, cwd));
   useEffect(() => {
-    if (cwd && isAcp(harness) && supportsScheduling(harness)) {
+    if (!runtimeSource && cwd && isAcp(harness) && supportsScheduling(harness)) {
       void useApp.getState().refreshHarnessModels(harness, false, cwd);
     }
-  }, [cwd, harness]);
+  }, [cwd, harness, runtimeSource]);
 
+  const remoteAgent = runtimeSource?.agents.find((item) => item.agent === harness);
   const acp = isAcp(harness);
   const { model, thought, mode } = acpOptions(harness, catalog);
   const modelKey = model?.id ?? "model";
   const thoughtKey = thought?.id ?? "thought_level";
-  const claudeModels = acp ? [] : resolveCatalogModels({ lastInit, initModelCache, provider, guardEnabled });
-  const models = acp ? (model?.options ?? []).map(item => ({ value: item.value, label: item.name, description: item.description ?? undefined }))
-    : claudeModels.map(item => ({ value: item.value, label: item.displayName, description: item.description ?? undefined }));
-  const modelValue = acp ? acpConfig[modelKey] ?? model?.currentValue : runtime.model ?? "default";
+  const claudeModels = acp || runtimeSource ? [] : resolveCatalogModels({ lastInit, initModelCache, provider, guardEnabled });
+  const models = runtimeSource
+    ? (remoteAgent?.availableModels ?? []).map((item) => ({
+        value: item.id,
+        label: item.name,
+        description: item.description ?? undefined,
+      }))
+    : acp
+      ? (model?.options ?? []).map(item => ({ value: item.value, label: item.name, description: item.description ?? undefined }))
+      : claudeModels.map(item => ({ value: item.value, label: item.displayName, description: item.description ?? undefined }));
+  const modelValue = runtimeSource
+    ? (acp ? acpConfig[modelKey] : runtime.model) ?? remoteAgent?.selectedModel ?? ""
+    : acp
+      ? acpConfig[modelKey] ?? model?.currentValue
+      : runtime.model ?? "default";
   const selected = models.find(item => item.value === modelValue);
   const effort = (acp ? acpConfig[thoughtKey] : runtime.effort) ?? "";
-  const efforts = acp ? resolveAcpThoughtChoices({
-    modelValue, modelName: selected?.label, rawThoughtOption: thought,
-    modelCapabilities: catalog?.modelCapabilities, thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
-    allowRawForUnknownModel: !["pi", "opencode", "kimi"].includes(harness),
-  }).map(item => ({ value: item.value, label: formatEffortLabel(item.value, item.name) }))
-    : (claudeModels.find(item => item.value === modelValue)?.supportedEffortLevels ?? [])
-        .map(value => ({ value, label: formatEffortLabel(value) }));
+  const remoteSelectedModel = remoteAgent?.availableModels.find((m) => m.id === modelValue);
+  const efforts = runtimeSource
+    ? (remoteSelectedModel?.thoughtLevels ?? []).map((value) => ({ value, label: formatEffortLabel(value) }))
+    : acp
+      ? resolveAcpThoughtChoices({
+          modelValue, modelName: selected?.label, rawThoughtOption: thought,
+          modelCapabilities: catalog?.modelCapabilities, thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
+          allowRawForUnknownModel: !["pi", "opencode", "kimi"].includes(harness),
+        }).map(item => ({ value: item.value, label: formatEffortLabel(item.value, item.name) }))
+      : (claudeModels.find(item => item.value === modelValue)?.supportedEffortLevels ?? [])
+          .map(value => ({ value, label: formatEffortLabel(value) }));
   const setOption = (key: string, value: string) => {
     const next = { ...acpConfig, [key]: value };
     if (key === modelKey) delete next[thoughtKey];
     if (!value) delete next[key];
     onChange({ ...runtime, acpConfig: next });
   };
-  const permission = PERMISSION_MODE_META.find(item => item.value === runtime.mode)!;
+  const allowedPermissionMeta = runtimeSource?.backgroundWorkflow
+    ? PERMISSION_MODE_META.filter((item) => item.value !== "bypass")
+    : PERMISSION_MODE_META;
+  const permission = allowedPermissionMeta.find(item => item.value === runtime.mode) ?? allowedPermissionMeta[0];
+
+  const harnessOptions = runtimeSource
+    ? HARNESSES.filter((item) =>
+        runtimeSource.backgroundWorkflow ? supportsRemoteBackgroundWorkflow(item.id) : supportsScheduling(item.id),
+      ).map((item) => {
+        const status = runtimeSource.agents.find((a) => a.agent === item.id);
+        const disabled = !status || status.readiness === "unsupported";
+        const description = !status
+          ? msg("未检测")
+          : status.readiness === "needsLogin"
+            ? msg("需登录")
+            : status.readiness === "unsupported"
+              ? msg("不支持")
+              : status.readiness === "uncheckable"
+                ? msg("无法检测")
+                : undefined;
+        return {
+          value: item.id,
+          label: item.label,
+          icon: <HarnessIcon id={item.id} size={14} />,
+          disabled,
+          description,
+        };
+      })
+    : HARNESSES.filter(item => supportsScheduling(item.id)).map(item => {
+        const disabled = item.id === "claude" ? guardEnabled === false && localClaudeBin === null : statuses[item.id]?.installed === false;
+        return { value: item.id, label: item.label, icon: <HarnessIcon id={item.id} size={14} />,
+          disabled, description: disabled ? msg("未安装") : undefined };
+      });
 
   return (
     <div className="flex flex-wrap items-center gap-0.5">
       <PillMenu icon={<HarnessIcon id={harness} size={14} />} label={harnessLabel(harness)} value={harness}
         ariaLabel={msg("运行环境")}
-        options={HARNESSES.filter(item => supportsScheduling(item.id)).map(item => {
-          const disabled = item.id === "claude" ? guardEnabled === false && localClaudeBin === null : statuses[item.id]?.installed === false;
-          return { value: item.id, label: item.label, icon: <HarnessIcon id={item.id} size={14} />,
-            disabled, description: disabled ? msg("未安装") : undefined };
-        })}
-        onChange={value => onChange(scheduleRuntime(value as HarnessId, cwd))} />
+        options={harnessOptions}
+        onChange={value => {
+          const nextHarness = value as HarnessId;
+          if (runtimeSource) {
+            const nextRemote = runtimeSource.agents.find((a) => a.agent === nextHarness);
+            onChange({
+              harness: nextHarness,
+              mode: "default",
+              model: isAcp(nextHarness) ? null : (nextRemote?.selectedModel ?? null),
+              effort: isAcp(nextHarness) ? null : (nextRemote?.selectedEffort ?? null),
+              acpConfig: isAcp(nextHarness)
+                ? {
+                    ...(nextRemote?.selectedModel ? { model: nextRemote.selectedModel } : {}),
+                    ...(nextRemote?.selectedEffort ? { thought_level: nextRemote.selectedEffort } : {}),
+                    ...(nextHarness === "codex" ? { mode: "review" } : {}),
+                  }
+                : {},
+            });
+          } else {
+            onChange(scheduleRuntime(nextHarness, cwd));
+          }
+        }} />
       {!acp ? (
-        <PillMenu icon={<PermissionModeIcon mode={runtime.mode} size={14} />} label={permission.label}
-          value={runtime.mode} warn={permission.warn}
-          options={PERMISSION_MODE_META.map(item => ({ ...item, icon: <PermissionModeIcon mode={item.value} size={16} /> }))}
+        <PillMenu icon={<PermissionModeIcon mode={permission.value} size={14} />} label={permission.label}
+          value={permission.value} warn={permission.warn}
+          options={allowedPermissionMeta.map(item => ({ ...item, icon: <PermissionModeIcon mode={item.value} size={16} /> }))}
           onChange={value => onChange({ ...runtime, mode: value as UiMode })} />
       ) : mode && (
         <AcpOptionPill harness={harness} option={mode} value={acpConfig[mode.id] ?? mode.currentValue}
-          includeTurbo={harness === "antigravity"}
+          includeTurbo={harness === "antigravity" && !runtimeSource?.backgroundWorkflow}
           allowFollowCli={harness === "kimi"} followingCli={harness === "kimi" && !acpConfig[mode.id]}
           onChange={value => setOption(mode.id, value)} />
       )}

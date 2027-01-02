@@ -1,0 +1,818 @@
+{
+  "请输入 1–65535 之间的有效端口号，或留空跟随 SSH 配置": [
+    "Enter a valid port between 1 and 65535, or leave blank to use SSH config",
+    "1〜65535 の有効なポート番号を入力するか、空欄で SSH 設定に従ってください",
+    "1–65535 사이의 유효한 포트를 입력하거나 비워 두어 SSH 설정을 따르세요"
+  ],
+  "单次计划必须设置执行时间": [
+    "One-time schedule requires an execution date and time",
+    "単発スケジュールには実行日時を設定してください",
+    "일회성 일정에는 실행 날짜와 시간을 설정해야 합니다"
+  ],
+  "单次执行时间": [
+    "One-time execution time",
+    "単発実行日時",
+    "일회성 실행 시간"
+  ],
+  "单次定时 {time}（{tz}）": [
+    "Once at {time} ({tz})",
+    "単発 {time}（{tz}）",
+    "1회 예약 {time}({tz})"
+  ],
+  "单次定时（未设置时间）": [
+    "Once (time not set)",
+    "単発（日時未設定）",
+    "1회 예약(시간 미설정)"
+  ],
+  "后台审阅步骤禁止使用 Antigravity，请改用 Codex": [
+    "Antigravity cannot run in background review steps; switch to Codex",
+    "バックグラウンドレビューでは Antigravity を使用できません。Codex に変更してください",
+    "백그라운드 검토 단계에서는 Antigravity를 사용할 수 없습니다. Codex로 변경하세요"
+  ],
+  "请指定起始 Git 分支": [
+    "Specify a starting Git branch",
+    "開始 Git ブランチを指定してください",
+    "시작 Git 브랜치를 지정하세요"
+  ],
+  "请指定起始提交标识": [
+    "Specify a starting Git commit",
+    "開始 Git コミットを指定してください",
+    "시작 Git 커밋을 지정하세요"
+  ],
+  "远端目录起点不支持提交或推送，请改用 Git 分支或提交起点": [
+    "Remote directory starting point does not support Commit or Push; use a Git branch or commit instead",
+    "リモートディレクトリ起点ではコミット/プッシュは使用できません。Git ブランチまたはコミット起点へ変更してください",
+    "원격 디렉터리 시작점에서는 커밋/푸시를 지원하지 않습니다. Git 브랜치 또는 커밋 시작점으로 변경하세요"
+  ],
+  "携带本机草稿快照的任务默认停在待审阅，如需自动推送请明确确认并锁定该快照发布范围": [
+    "Tasks carrying a local draft snapshot pause for review by default; explicitly confirm and lock the snapshot publish scope before auto-pushing",
+    "ローカル下書きスナップショットを含むタスクは既定で確認待ちで停止します。自動プッシュするには公開範囲を明示的に承認してください",
+    "로컬 초안 스냅샷이 포함된 작업은 기본적으로 검토 대기에서 멈춥니다. 자동 푸시하려면 스냅샷 게시 범위를 명시적으로 확인하세요"
+  ],
+  "自动推送到新任务分支前必须经过已信任的测试脚本并通过": [
+    "Auto-pushing a new task branch requires passing a trusted test script",
+    "新規タスクブランチへの自動プッシュには信頼済みテストスクリプトの通過が必要です",
+    "새 작업 브랜치로 자동 푸시하려면 신뢰된 테스트 스크립트를 통과해야 합니다"
+  ],
+  "目标主机权限上限为只读，禁止自动推送": [
+    "Target host permission ceiling is read-only; auto-push is blocked",
+    "対象ホストの権限上限が読み取り専用のため、自動プッシュは禁止されています",
+    "대상 호스트 권한 상한이 읽기 전용이므로 자동 푸시가 차단되었습니다"
+  ],
+  "打开主机策略": [
+    "Open Host Policy",
+    "ホストポリシーを開く",
+    "호스트 정책 열기"
+  ],
+  "请先启用新版本后再立即运行": [
+    "Enable a published version before running now",
+    "即時実行する前に新バージョンを有効化してください",
+    "지금 실행하기 전에 새 버전을 먼저 활성화하세요"
+  ],
+  "冲突 {count}": ["Conflicts {count}", "競合 {count}", "충돌 {count}"],
+  "无 Git": ["No Git", "Git なし", "Git 없음"],
+  "起点": ["Starting point", "起点", "시작점"],
+  "移除副本": ["Remove copy", "コピーを削除", "사본 제거"],
+  "创建副本并预览文件": ["Create copy and preview files", "コピーを作成してファイルを確認", "사본 만들기 및 파일 미리보기"],
+  "留空由主机自动分配": ["Leave blank for the host to assign a path", "空欄の場合はホストが自動で割り当てます", "비워 두면 호스트에서 자동 할당"],
+  "创建后选择要发送的文件。Git bundle 需在预览中另行确认，未确认不会传输本机历史。": ["Choose files after creating the copy. Local Git history is sent only if you confirm the Git bundle in the preview.", "作成後に送信するファイルを選択します。プレビューで Git bundle の送信を承認した場合のみ、ローカル履歴を転送します。", "사본을 만든 후 보낼 파일을 선택하세요. 미리보기에서 Git bundle 전송을 승인해야만 로컬 기록이 전송됩니다."],
+  "只传文件快照，不使用 Git 历史": ["Transfer a file snapshot without Git history", "Git 履歴を含めずにファイルのスナップショットのみを転送", "Git 기록 없이 파일 스냅샷만 전송"],
+  "云端": ["Cloud", "クラウド", "클라우드"],
+  "云端 · 待审批 {pending}": ["Cloud · {pending} pending", "クラウド · 承認待ち {pending}", "클라우드 · 승인 대기 {pending}"],
+  "云端 · 运行中 {running}": ["Cloud · {running} running", "クラウド · 実行中 {running}", "클라우드 · 실행 중 {running}"],
+  "工作流": ["Workflows", "ワークフロー", "워크플로"],
+  "审批与运行": ["Approvals & Runs", "承認と実行", "승인 및 실행"],
+  "主机": ["Hosts", "ホスト", "호스트"],
+  "在云端继续": ["Continue in Cloud", "クラウドで続行", "클라우드에서 계속"],
+  "从 Git 开始": ["Start from Git", "Git から開始", "Git에서 시작"],
+  "打开服务器目录": ["Open Server Directory", "サーバーディレクトリを開く", "서버 디렉터리 열기"],
+  "从文件夹创建": ["Create from Folder", "フォルダから作成", "폴더에서 만들기"],
+  "打开云端工作区": ["Open Cloud Workspace", "クラウドワークスペースを開く", "클라우드 작업 공간 열기"],
+  "对比两端": ["Compare Both Sides", "両端を比較", "양쪽 비교"],
+  "发送到服务器": ["Send to Server", "サーバーへ送信", "서버로 보내기"],
+  "带回本机": ["Bring Back to Mac", "ローカルへ取り込む", "로컬로 가져오기"],
+  "查看运行记录": ["View Run History", "実行履歴を表示", "실행 기록 보기"],
+  "本机项目": ["Local Project", "ローカルプロジェクト", "로컬 프로젝트"],
+  "服务器项目": ["Server Project", "サーバープロジェクト", "서버 프로젝트"],
+  "本次任务目录": ["Task Directory", "タスクディレクトリ", "작업 디렉터리"],
+  "未关联本机": ["Not linked locally", "ローカル未連携", "로컬 미연결"],
+  "普通文件夹 · 无 Git": ["Plain folder · No Git", "通常フォルダ · Git なし", "일반 폴더 · Git 없음"],
+  "开发服务器": ["Dev Server", "開発サーバー", "개발 서버"],
+  "代码托管仓库": ["Git Remote", "Git ホスティング", "Git 원격 저장소"],
+  "发送并创建任务": ["Send & Create Task", "送信してタスクを作成", "보내기 및 작업 만들기"],
+  "在新 Worktree 打开": ["Open in New Worktree", "新しい Worktree で開く", "새 Worktree에서 열기"],
+  "将所选改动带回当前目录": ["Bring Selected Changes Back", "選択した変更を現在ディレクトリへ反映", "선택한 변경 사항을 현재 디렉터리에 적용"],
+  "恢复点": ["Restore Points", "復元ポイント", "복원 지점"],
+  "从恢复点恢复": ["Restore from Point", "復元ポイントから戻す", "복원 지점에서 복구"],
+  "三方合并": ["3-Way Merge", "3 方向マージ", "3방향 병합"],
+  "保留本机": ["Keep Local", "ローカルを保持", "로컬 유지"],
+  "保留服务器": ["Keep Server", "サーバーを保持", "서버 유지"],
+  "另存副本": ["Save Copy", "別名コピーを保存", "사본 저장"],
+  "采用合并结果": ["Use Merged Result", "マージ結果を採用", "병합 결과 사용"],
+  "仅服务器修改": ["Server only", "サーバーのみ変更", "서버에서만 변경"],
+  "仅本机修改": ["Local only", "ローカルのみ変更", "로컬에서만 변경"],
+  "一致": ["Identical", "一致", "일치"],
+  "可自动合并": ["Auto-mergeable", "自動マージ可能", "자동 병합 가능"],
+  "文本冲突": ["Text conflict", "テキスト競合", "텍스트 충돌"],
+  "删改冲突": ["Delete/modify conflict", "削除と変更の競合", "삭제/수정 충돌"],
+  "二进制冲突": ["Binary conflict", "バイナリ競合", "바이너리 충돌"],
+  "大小写路径冲突": ["Case collision", "大文字小文字の衝突", "대소문자 경로 충돌"],
+  "重命名不明": ["Ambiguous rename", "リネームの曖昧さ", "모호한 이름 변경"],
+  "本次任务改动": ["Task changes", "このタスクの変更", "이번 작업 변경"],
+  "拟提交范围": ["Commit scope", "コミット対象", "커밋 범위"],
+  "准备推送范围": ["Push scope", "プッシュ対象", "푸시 범위"],
+  "Git 历史包传输": ["Git bundle transfer", "Git バンドル転送", "Git 번들 전송"],
+  "改选只传文件": ["Transfer files only instead", "ファイルのみ転送に変更", "파일만 전송으로 변경"],
+  "连接中": ["Connecting", "接続中", "연결 중"],
+  "未连接": ["Disconnected", "未接続", "연결 끊김"],
+  "连接降级": ["Degraded", "品質低下", "연결 저하"],
+  "连接失败": ["Connection error", "接続エラー", "연결 오류"],
+  "添加主机": ["Add Host", "ホストを追加", "호스트 추가"],
+  "主机检测": ["Run Diagnostics", "ホスト診断", "호스트 진단"],
+  "重连并补读事件": ["Reconnect & Catch Up", "再接続してイベントを取得", "재연결 및 이벤트 동기화"],
+  "单用户自动推送许可": ["Single-User Auto-Push Opt-In", "シングルユーザー自動プッシュ許可", "단일 사용자 자동 푸시 허용"],
+  "隔离沙箱主机": ["OS-Isolated Host", "OS 隔離ホスト", "OS 격리 호스트"],
+  "单用户清理模式": ["Single-User Scrubbed Mode", "シングルユーザー分離モード", "단일 사용자 정리 모드"],
+  "单用户主机默认停在提交后待确认；开启后仍将剥离智能体凭据、禁用 Git 钩子并校验已测试树版本。": [
+    "Single-user hosts default to commit-and-review; even when enabled, agent credentials and Git hooks remain scrubbed and only the verified tested tree is pushed.",
+    "シングルユーザーホストは既定でコミット後確認待ちとなります。有効化しても資格情報・フック分離とテスト済みツリーの検証を維持します。",
+    "단일 사용자 호스트는 기본적으로 커밋 후 검토 대기 상태입니다. 활성화해도 에이전트 자격 증명·훅 분리와 테스트된 트리 검증이 유지됩니다."
+  ],
+  "已就绪": ["Ready", "準備完了", "준비됨"],
+  "需登录": ["Needs login", "要ログイン", "로그인 필요"],
+  "无法检测": ["Uncheckable", "検出不可", "확인 불가"],
+  "不支持": ["Unsupported", "非対応", "지원되지 않음"],
+  "未检测": ["Not detected", "未検出", "미감지"],
+  "变更预览": ["Preview Changes", "変更プレビュー", "변경 미리보기"],
+  "远端登录": ["Remote Login", "リモートログイン", "원격 로그인"],
+  "触发条件": ["Trigger", "トリガー", "트리거"],
+  "手动运行、单次定时或按周期在目标主机自动启动": [
+    "Start manually, once at a set time, or on a recurring schedule on the target host",
+    "手動実行、単発予約、または対象ホストの定期スケジュールで開始",
+    "대상 호스트에서 수동, 일회성 예약 또는 반복 일정으로 시작"
+  ],
+  "任务空间": ["Task Space", "タスク空間", "작업 공간"],
+  "准备独立的远端 Worktree 或文件快照副本": [
+    "Prepare an isolated remote Worktree or file snapshot copy",
+    "独立したリモート Worktree またはファイルスナップショットを準備",
+    "독립된 원격 Worktree 또는 파일 스냅샷 사본 준비"
+  ],
+  "智能体开发": ["Agent Task", "エージェント開発", "에이전트 개발"],
+  "在任务副本中运行 Codex、Claude Code 或其他受支持 CLI": [
+    "Run Codex, Claude Code, or another supported CLI in the task copy",
+    "タスクコピー内で Codex や Claude Code などの対応 CLI を実行",
+    "작업 사본에서 Codex, Claude Code 또는 기타 지원 CLI 실행"
+  ],
+  "运行测试": ["Run Tests", "テスト実行", "테스트 실행"],
+  "执行已信任的测试或检查脚本，以真实退出码判定结果": [
+    "Run a trusted test or check script and decide by real exit code",
+    "信頼済みテスト/検査スクリプトを実行し、実際の終了コードで判定",
+    "신뢰된 테스트/검사 스크립트를 실행하고 실제 종료 코드로 판정"
+  ],
+  "审阅与确认": ["Review & Gate", "レビューと確認", "검토 및 확인"],
+  "人工确认或智能体交叉审阅，支持带意见退回返工": [
+    "Human approval or agent cross-review with bounded rework feedback",
+    "手動承認またはエージェント相互レビュー（上限付き差し戻し対応）",
+    "사람 승인 또는 에이전트 교차 검토(횟수 제한 재작업 지원)"
+  ],
+  "同时执行": ["Run in Parallel", "並列実行", "병렬 실행"],
+  "并行执行多个检查或独立仓库任务": [
+    "Run multiple checks or distinct-repo tasks concurrently",
+    "複数の検査や独立リポジトリのタスクを並列実行",
+    "여러 검사나 독립 저장소 작업을 동시에 실행"
+  ],
+  "汇合等待": ["Join & Wait", "合流待機", "합류 대기"],
+  "等待所有必需并行分支通过后再继续": [
+    "Wait for all required parallel branches to pass before continuing",
+    "必須の並列ブランチがすべて通過してから続行",
+    "모든 필수 병렬 분기가 통과할 때까지 대기"
+  ],
+  "变更检查": ["Change Check", "変更チェック", "변경 검사"],
+  "检查变更范围、敏感文件以及是否有实际改动": [
+    "Inspect changed scope, sensitive files, and whether edits exist",
+    "変更範囲、機密ファイル、実際の変更有無を検査",
+    "변경 범위, 민감 파일 및 실제 변경 여부를 검사"
+  ],
+  "生成说明并提交": ["Commit Changes", "説明生成とコミット", "메시지 생성 및 커밋"],
+  "逐仓冻结已测试内容，生成提交说明并创建提交": [
+    "Freeze tested trees per repo, generate commit messages, and commit",
+    "リポジトリごとにテスト済み内容を固定し、コミット文を生成してコミット",
+    "저장소별로 테스트된 트리를 고정하고 커밋 메시지를 생성하여 커밋"
+  ],
+  "仅推送至预授权的新任务分支，不修改主干或已有分支": [
+    "Push only to a pre-authorized new task branch without touching main or existing branches",
+    "事前承認済みの新規タスクブランチのみにプッシュし、既存ブランチは変更しません",
+    "사전 승인된 새 작업 브랜치로만 푸시하며 기존 브랜치는 변경하지 않습니다"
+  ],
+  "保存结果快照": ["Save Result Snapshot", "結果スナップショットを保存", "결과 스냅샷 저장"],
+  "为无 Git 目录保存结果快照，等待在 Mac 对比并带回": [
+    "Save a result snapshot for plain folders to compare and bring back on Mac",
+    "Git なしフォルダの結果スナップショットを保存し、Mac で比較・取り込みを待機",
+    "Git 없는 폴더의 결과 스냅샷을 저장하여 Mac에서 비교 및 가져오기를 대기"
+  ],
+  "运行报告": ["Run Report", "実行レポート", "실행 보고서"],
+  "汇总起点、变更、测试、提交与待审批记录": [
+    "Summarize baseline, changes, tests, commits, and pending approvals",
+    "起点・変更・テスト・コミット・承認待ちを一覧表示",
+    "기준점, 변경 사항, 테스트, 커밋 및 승인 대기 항목 요약"
+  ],
+  "夜间开发": ["Overnight Dev", "夜間開発", "야간 개발"],
+  "定时检查": ["Scheduled Check", "定期チェック", "정기 검사"],
+  "目录处理": ["Folder Process", "フォルダ処理", "폴더 처리"],
+  "空白工作流": ["Blank Workflow", "空のワークフロー", "빈 워크플로"],
+  "空白画布": ["Blank Canvas", "空のキャンバス", "빈 캔버스"],
+  "测试脚本": ["Test Script", "テストスクリプト", "테스트 스크립트"],
+  "检查关键逻辑、边界条件与回归测试覆盖": [
+    "Check core logic, edge cases, and regression test coverage",
+    "主要ロジック・境界条件・回帰テストの網羅性を確認",
+    "핵심 로직, 경계 조건 및 회귀 테스트 범위 확인"
+  ],
+  "分支 A": ["Branch A", "ブランチ A", "분기 A"],
+  "分支 B": ["Branch B", "ブランチ B", "분기 B"],
+  "通过": ["Pass", "通過", "통과"],
+  "失败 → 返工（最多 {count} 次）": ["Fail → Rework (max {count})", "失敗 → やり直し（最大 {count} 回）", "실패 → 재작업(최대 {count}회)"],
+  "审阅通过": ["Approved", "承認済み", "승인됨"],
+  "需要修改（最多 {count} 次）": ["Changes requested (max {count})", "修正依頼（最大 {count} 回）", "수정 요청(최대 {count}회)"],
+  "需要修改": ["Changes requested", "修正依頼", "수정 요청"],
+  "有变更": ["Has changes", "変更あり", "변경 있음"],
+  "无变更": ["No changes", "変更なし", "변경 없음"],
+  "复制文件快照": ["Copy File Snapshot", "ファイルスナップショットを複製", "파일 스냅샷 복사"],
+  "拉取仓库并创建副本": ["Fetch & Create Space", "リポジトリ取得と作業空間作成", "저장소 가져오기 및 공간 생성"],
+  "执行检查脚本": ["Run Check Script", "チェックスクリプトを実行", "검사 스크립트 실행"],
+  "分析与汇总问题": ["Analyze & Summarize Issues", "問題を分析・要約", "문제 분석 및 요약"],
+  "只读检查最近提交和检查日志，按风险排序列出问题与建议修复方案。": [
+    "Inspect recent commits and check logs read-only, ranking issues by risk with suggested fixes.",
+    "最近のコミットとチェックログを読み取り専用で確認し、リスク順に問題と修正案を整理します。",
+    "최근 커밋과 검사 로그를 읽기 전용으로 점검하고 위험 순으로 문제와 수정 방안을 정리합니다."
+  ],
+  "生成检查报告": ["Generate Check Report", "チェックレポートを生成", "검사 보고서 생성"],
+  "附带失败日志分析": ["Analyze with failure log", "失敗ログ付きで分析", "실패 로그와 함께 분석"],
+  "智能体处理目录": ["Process Folder with Agent", "エージェントでフォルダ処理", "에이전트로 폴더 처리"],
+  "按说明整理并更新目录文件，保持无关文件不变，完成后总结修改清单。": [
+    "Update files in this folder as instructed, leave unrelated files untouched, and summarize changes.",
+    "指示に沿ってフォルダ内のファイルを整理・更新し、無関係なファイルは変更せず変更一覧をまとめます。",
+    "지시에 따라 폴더 파일을 정리·업데이트하고 무관한 파일은 유지하며 변경 목록을 요약합니다."
+  ],
+  "校验输出": ["Validate Output", "出力を検証", "출력 검증"],
+  "校验目录结果": ["Validate Folder Output", "フォルダ結果を検証", "폴더 결과 검증"],
+  "对比文件变更": ["Compare File Changes", "ファイル変更を比較", "파일 변경 비교"],
+  "生成运行报告": ["Generate Run Report", "実行レポートを生成", "실행 보고서 생성"],
+  "拉取仓库并创建 Worktree": ["Fetch & Create Worktree", "取得して Worktree を作成", "가져오기 및 Worktree 생성"],
+  "交给 Codex 开发": ["Develop with Codex", "Codex で開発", "Codex로 개발"],
+  "完成本次任务并补充对应回归测试，确保变更范围聚焦。": [
+    "Complete the task and add regression tests while keeping the change scope focused.",
+    "変更範囲を絞りつつタスクを完了し、回帰テストを追加します。",
+    "변경 범위를 집중 유지하면서 작업을 완료하고 회귀 테스트를 추가합니다."
+  ],
+  "运行受信任测试脚本": ["Run Trusted Test Script", "信頼済みテストスクリプトを実行", "신뢰된 테스트 스크립트 실행"],
+  "回归测试": ["Regression Tests", "回帰テスト", "회귀 테스트"],
+  "检查变更范围": ["Check Change Scope", "変更範囲を検査", "변경 범위 검사"],
+  "生成提交说明并提交": ["Generate Message & Commit", "コミット文生成とコミット", "커밋 메시지 생성 및 커밋"],
+  "提交后待确认": ["Commit & Await Review", "コミット後確認待ち", "커밋 후 검토 대기"],
+  "保留改动": ["Keep Changes Only", "変更のみ保持", "변경 사항만 유지"],
+  "自动推送到新任务分支": ["Auto-Push New Task Branch", "新規タスクブランチへ自動プッシュ", "새 작업 브랜치 자동 푸시"],
+  "失败 → 保留现场": ["Fail → Preserve state", "失敗 → 現場を保持", "실패 → 상태 보존"],
+  "无变更 → 跳过提交": ["No changes → Skip commit", "変更なし → コミットをスキップ", "변경 없음 → 커밋 건너뜀"],
+  "并行检查 A": ["Parallel Check A", "並列チェック A", "병렬 검사 A"],
+  "并行检查 B": ["Parallel Check B", "並列チェック B", "병렬 검사 B"],
+  "分支 {index}": ["Branch {index}", "ブランチ {index}", "분기 {index}"],
+  "等待全部完成": ["Wait for All", "すべて完了を待機", "모두 완료 대기"],
+  "步骤不能直接连向自己": ["A step cannot connect directly to itself", "ステップ自身へ直接接続できません", "단계는 자기 자신에게 직접 연결할 수 없습니다"],
+  "找不到连线对应的步骤卡片": ["Cannot find step card for connection", "接続先のステップカードが見つかりません", "연결 대상 단계 카드를 찾을 수 없습니다"],
+  "不能将流向连回触发条件起点": ["Cannot route back to the trigger start node", "トリガー起点へ戻すことはできません", "트리거 시작 노드로 되돌릴 수 없습니다"],
+  "运行报告是流程终点，不能继续连向后续步骤": ["Run Report is a terminal step and cannot connect forward", "実行レポートは終端のため次へ接続できません", "실행 보고서는 종료 단계이므로 다음 단계로 연결할 수 없습니다"],
+  "无 Git 目录不支持提交或推送节点，请改用保存结果快照": ["Plain folders without Git do not support Commit or Push; use Save Result Snapshot", "Git なしフォルダではコミット/プッシュは使えません。結果スナップショット保存を使ってください", "Git 없는 폴더는 커밋/푸시를 지원하지 않습니다. 결과 스냅샷 저장을 사용하세요"],
+  "提交与推送不能纳入自动返工循环": ["Commit and Push cannot be placed inside an automatic rework loop", "コミットとプッシュは自動やり直しループに含められません", "커밋과 푸시는 자동 재작업 루프에 포함할 수 없습니다"],
+  "推送前还没有提交，请先添加提交步骤": ["Add a Commit step before pushing", "プッシュ前にコミットステップを追加してください", "푸시 전에 커밋 단계를 먼저 추가하세요"],
+  "添加提交步骤": ["Add Commit Step", "コミットステップを追加", "커밋 단계 추가"],
+  "未找到该步骤": ["Step not found", "ステップが見つかりません", "단계를 찾을 수 없습니다"],
+  "「{title}」是固定端点步骤，不能删除": ["“{title}” is a fixed endpoint step and cannot be deleted", "「{title}」は固定ステップのため削除できません", "'{title}'은(는) 고정 단계이므로 삭제할 수 없습니다"],
+  "将一并移除 {count} 条关联的返工回退路径": ["Will also remove {count} connected rework path(s)", "関連するやり直し経路 {count} 本も削除されます", "연결된 재작업 경로 {count}개도 함께 제거됩니다"],
+  "删除该步骤会改变分支汇合或条件去向，请确认下游连线": ["Deleting this step changes branch routing; verify downstream connections", "このステップを削除すると分岐先が変わります。後続の接続を確認してください", "이 단계를 삭제하면 분기 경로가 변경됩니다. 하위 연결을 확인하세요"],
+  "删除提交步骤后，下游推送节点将无法通过预检": ["Removing Commit will cause the downstream Push step to fail pre-flight", "コミットを削除すると後続のプッシュが事前検証を通過できなくなります", "커밋 단계를 삭제하면 하위 푸시 단계가 사전 검사를 통과할 수 없습니다"],
+  "删除测试步骤后，自动推送将被预检阻止": ["Removing Test will block auto-push during pre-flight", "テストを削除すると自動プッシュが事前検証で阻止されます", "테스트 단계를 삭제하면 자동 푸시가 사전 검사에서 차단됩니다"],
+  "工作流缺少触发条件起点": ["Workflow is missing a Trigger start step", "ワークフローにトリガー起点がありません", "워크플로에 트리거 시작 단계가 없습니다"],
+  "每个工作流只能有一个触发起点": ["A workflow can only have one Trigger start step", "トリガー起点は 1 つのみ設定できます", "워크플로에는 트리거 시작 단계가 하나만 있어야 합니다"],
+  "步骤「{title}」无法从起点到达，请建立连线或移除": ["Step “{title}” is unreachable from Trigger; connect or remove it", "ステップ「{title}」は起点から到達できません。接続または削除してください", "단계 '{title}'에 시작점에서 도달할 수 없습니다. 연결하거나 제거하세요"],
+  "无 Git 目录不能包含提交或推送步骤「{title}」": ["Plain folder workflows cannot include Git step “{title}”", "Git なしフォルダでは Git ステップ「{title}」を含められません", "Git 없는 폴더 워크플로에는 Git 단계 '{title}'을(를) 포함할 수 없습니다"],
+  "Antigravity 禁止参加后台工作流，请改用 Codex 或其他受支持智能体": [
+    "Antigravity cannot run in background workflows; switch to Codex or another supported agent",
+    "Antigravity はバックグラウンドワークフローに参加できません。Codex などへ変更してください",
+    "Antigravity는 백그라운드 워크플로에서 사용할 수 없습니다. Codex 또는 다른 지원 에이전트로 변경하세요"
+  ],
+  "改用 Codex": ["Switch to Codex", "Codex に変更", "Codex로 변경"],
+  "请填写步骤「{title}」的任务提示词": ["Enter a task prompt for “{title}”", "ステップ「{title}」のプロンプトを入力してください", "단계 '{title}'의 작업 프롬프트를 입력하세요"],
+  "主机上的 {agent} 当前状态为「{state}」，运行前请先检查登录或配置": [
+    "{agent} on host is currently “{state}”; verify login or config before running",
+    "ホスト上の {agent} は現在「{state}」です。実行前にログインや設定を確認してください",
+    "호스트의 {agent} 상태가 '{state}'입니다. 실행 전에 로그인이나 설정을 확인하세요"
+  ],
+  "请为「{title}」选择或填写测试脚本": ["Choose or enter a test script for “{title}”", "「{title}」のテストスクリプトを選択または入力してください", "'{title}'의 테스트 스크립트를 선택하거나 입력하세요"],
+  "测试脚本「{title}」尚未信任，启用前需核对脚本内容并信任": [
+    "Test script “{title}” is untrusted; review and trust it before enabling",
+    "テストスクリプト「{title}」は未信頼です。有効化前に内容を確認して信頼してください",
+    "테스트 스크립트 '{title}'이(가) 아직 신뢰되지 않았습니다. 활성화 전에 내용을 검토하고 신뢰하세요"
+  ],
+  "Antigravity 禁止用于自动生成提交说明，请改用 Codex": [
+    "Antigravity cannot generate commit messages automatically; switch to Codex",
+    "Antigravity はコミット文の自動生成に使用できません。Codex に変更してください",
+    "Antigravity는 커밋 메시지 자동 생성에 사용할 수 없습니다. Codex로 변경하세요"
+  ],
+  "尚未上传本机快照到主机，启用夜间计划前请先上传并确认": [
+    "Local snapshot has not been uploaded to the host yet; upload and confirm before enabling",
+    "ローカルスナップショットが未アップロードです。夜間予定を有効化する前に送信して確認してください",
+    "로컬 스냅샷이 호스트에 업로드되지 않았습니다. 야간 일정 활성화 전에 업로드하고 확인하세요"
+  ],
+  "任务分支前缀格式无效，建议使用 helm/task-": [
+    "Invalid task branch prefix; use a prefix like helm/task-",
+    "タスクブランチ接頭辞が無効です（例: helm/task-）",
+    "작업 브랜치 접두사 형식이 올바르지 않습니다(예: helm/task-)"
+  ],
+  "存在绕过提交步骤直接推送的路径，请在推送前添加提交步骤": [
+    "A path reaches Push without Commit; insert a Commit step first",
+    "コミットを経由せずプッシュに到達する経路があります。先にコミットを追加してください",
+    "커밋을 거치지 않고 푸시에 도달하는 경로가 있습니다. 먼저 커밋 단계를 추가하세요"
+  ],
+  "自动推送到新任务分支前必须经过已信任的测试脚本": [
+    "Auto-pushing a new task branch requires passing a trusted test script",
+    "新規タスクブランチの自動プッシュには信頼済みテストスクリプトの通過が必須です",
+    "새 작업 브랜치 자동 푸시에는 신뢰된 테스트 스크립트 통과가 필수입니다"
+  ],
+  "切换为提交后待确认": ["Switch to Commit & Await Review", "コミット後確認待ちに変更", "커밋 후 검토 대기로 전환"],
+  "改用提交后待确认": ["Use Commit & Await Review", "コミット後確認待ちを使用", "커밋 후 검토 대기 사용"],
+  "当前主机未开启单用户自动推送许可，默认仅允许提交后待确认。请改用「提交后待确认」，或在主机设置中明确开启单用户自动推送": [
+    "Single-user auto-push is disabled by default on this host. Use Commit & Await Review, or explicitly opt in under Host Settings.",
+    "このホストではシングルユーザー自動プッシュが既定で無効です。「コミット後確認待ち」を使うか、ホスト設定で明示的に有効化してください。",
+    "이 호스트에서는 단일 사용자 자동 푸시가 기본적으로 비활성화되어 있습니다. '커밋 후 검토 대기'를 사용하거나 호스트 설정에서 명시적으로 허용하세요."
+  ],
+  "提交与推送步骤不能纳入自动返工循环": [
+    "Commit and Push steps cannot be part of an automatic rework loop",
+    "コミット・プッシュは自動やり直しループに含められません",
+    "커밋 및 푸시 단계는 자동 재작업 루프에 포함할 수 없습니다"
+  ],
+  "检测到没有次数上限的回退循环，请设置最大返工次数（建议 2 次）": [
+    "Unbounded rework loop detected; set a maximum rework count (recommended: 2)",
+    "上限のないやり直しループを検出しました。最大回数を設定してください（推奨: 2 回）",
+    "횟수 제한이 없는 재작업 루프가 감지되었습니다. 최대 재작업 횟수를 설정하세요(권장: 2회)"
+  ],
+  "设为最多返工 2 次": ["Set max 2 reworks", "最大 2 回に設定", "최대 2회로 설정"],
+  "并行步骤「{names}」同时写入同一仓库副本，请分配不同仓库或使用独立工作副本": [
+    "Parallel steps “{names}” write to the same repo copy; assign distinct repos or isolated copies",
+    "並列ステップ「{names}」が同一リポジトリに書き込みます。別リポジトリか独立コピーを割り当ててください",
+    "병렬 단계 '{names}'이(가) 동일한 저장소 사본에 씁니다. 다른 저장소나 독립 사본을 지정하세요"
+  ],
+  "目标主机当前未连接，启用后需重连同步计划": [
+    "Target host is currently disconnected; reconnect to sync the enabled schedule",
+    "対象ホストが未接続です。有効化後は再接続して予定を同期してください",
+    "대상 호스트가 연결되어 있지 않습니다. 활성화 후 재연결하여 일정을 동기화하세요"
+  ],
+  "主机未启用 systemd linger，登出后定时任务可能被系统停止": [
+    "systemd linger is not enabled on this host; scheduled runs may stop after logout",
+    "ホストで systemd linger が無効のため、ログアウト後に定期タスクが停止する可能性があります",
+    "호스트에서 systemd linger가 비활성화되어 로그아웃 후 예약 작업이 중지될 수 있습니다"
+  ],
+  "手动启动时": ["When started manually", "手動開始時", "수동 시작 시"],
+  "每天 {time}（{tz}）": ["Daily at {time} ({tz})", "毎日 {time}（{tz}）", "매일 {time}({tz})"],
+  "按周计划 {time}（{tz}）": ["Weekly at {time} ({tz})", "毎週 {time}（{tz}）", "매주 {time}({tz})"],
+  "每月 {day} 日 {time}": ["Monthly on day {day} at {time}", "毎月 {day} 日 {time}", "매월 {day}일 {time}"],
+  "按定时计划": ["On schedule", "スケジュール実行時", "예약 일정 시"],
+  "在 {host} 基于已上传文件快照创建任务副本": [
+    "create a task copy from the uploaded snapshot on {host}",
+    "{host} 上のアップロード済みスナップショットからタスクコピーを作成",
+    "{host}의 업로드된 스냅샷에서 작업 사본 생성"
+  ],
+  "在 {host} 直接打开服务器目录": [
+    "open the remote directory directly on {host}",
+    "{host} のサーバーディレクトリを直接開く",
+    "{host}의 서버 디렉터리 직접 열기"
+  ],
+  "在 {host} 从 {branch} 创建独立任务副本": [
+    "create an isolated task copy from {branch} on {host}",
+    "{host} で {branch} から独立タスクコピーを作成",
+    "{host}에서 {branch} 기준으로 독립 작업 사본 생성"
+  ],
+  "，在 {host} 执行": [", run on {host}", "、{host} で実行", ", {host}에서 실행"],
+  "，交给 {agent} 执行": [", hand off to {agent}", "、{agent} に実行を委任", ", {agent}에게 실행 위임"],
+  "。测试失败最多返工 {count} 次，仍失败则保留现场": [
+    ". On test failure, rework up to {count} time(s); preserve state if still failing",
+    "。テスト失敗時は最大 {count} 回までやり直し、それでも失敗なら現場を保持",
+    ". 테스트 실패 시 최대 {count}회 재작업하며 계속 실패하면 상태를 보존"
+  ],
+  "。运行测试脚本，失败则保留现场并报告": [
+    ". Run tests; on failure preserve state and report",
+    "。テストを実行し、失敗時は現場を保持して報告",
+    ". 테스트를 실행하고 실패 시 상태를 보존하고 보고"
+  ],
+  "。完成后保存结果快照，等待在 Mac 对比并带回。": [
+    ". Save a result snapshot when done to compare and bring back on Mac.",
+    "。完了後に結果スナップショットを保存し、Mac での比較・取り込みを待機します。",
+    ". 완료 후 결과 스냅샷을 저장하여 Mac에서 비교 및 가져오기를 대기합니다."
+  ],
+  "。全部通过后自动推送到新任务分支 {prefix}{runId}，不合并主干。": [
+    ". When all checks pass, auto-push to new task branch {prefix}{runId} without merging into main.",
+    "。すべて通過後、新規タスクブランチ {prefix}{runId} へ自動プッシュします（main へはマージしません）。",
+    ". 모두 통과하면 새 작업 브랜치 {prefix}{runId}(으)로 자동 푸시하며 기본 브랜치에는 병합하지 않습니다."
+  ],
+  "。全部通过后逐仓创建提交并停在待确认，不自动推送。": [
+    ". When all checks pass, commit per repo and stop for review without auto-pushing.",
+    "。すべて通過後、リポジトリごとにコミットして確認待ちで停止します（自動プッシュなし）。",
+    ". 모두 통과하면 저장소별로 커밋하고 자동 푸시 없이 검토 대기로 멈춥니다."
+  ],
+  "。完成后仅保留改动现场，不提交也不推送。": [
+    ". Keep changes in the task space without committing or pushing.",
+    "。完了後は変更のみ保持し、コミットもプッシュも行いません。",
+    ". 완료 후 커밋이나 푸시 없이 변경 사항만 유지합니다."
+  ],
+  "。全部通过后逐仓提交并等待本人确认。": [
+    ". When all checks pass, commit per repo and await confirmation.",
+    "。すべて通過後、リポジトリごとにコミットして確認を待ちます。",
+    ". 모두 통과하면 저장소별로 커밋하고 확인을 기다립니다."
+  ],
+  "。完成后保留改动并生成运行报告。": [
+    ". Preserve changes and generate a run report when done.",
+    "。完了後は変更を保持して実行レポートを生成します。",
+    ". 완료 후 변경 사항을 유지하고 실행 보고서를 생성합니다."
+  ],
+  "自动整理": ["Auto Layout", "自動整列", "자동 정렬"],
+  "画布工具": ["Canvas tools", "キャンバスツール", "캔버스 도구"],
+  "缩放至全图": ["Fit to View", "全体を表示", "전체 맞춤"],
+  "保存草稿": ["Save Draft", "下書きを保存", "초안 저장"],
+  "启用新版本": ["Publish & Enable", "新バージョンを有効化", "새 버전 게시 및 활성화"],
+  "预检试跑": ["Dry-Run Preflight", "事前検証テスト", "사전 검사 시험 실행"],
+  "立即运行": ["Run Now", "今すぐ実行", "지금 실행"],
+  "流程设置": ["Workflow Settings", "ワークフロー設定", "워크플로 설정"],
+  "步骤属性": ["Step Settings", "ステップ設定", "단계 속성"],
+  "待审批": ["Pending Approvals", "承認待ち", "승인 대기"],
+  "仅本次允许": ["Allow Once", "今回のみ許可", "이번만 허용"],
+  "拒绝并停止": ["Deny & Stop", "拒否して停止", "거부 및 중지"],
+  "待核实": ["Pending Verification", "結果確認待ち", "확인 대기"],
+  "核实结果": ["Verify Result", "結果を確認", "결과 확인"],
+  "仅补推失败仓库": ["Retry Failed Repos Only", "失敗リポジトリのみ再プッシュ", "실패한 저장소만 다시 푸시"],
+  "部分成功": ["Partial Success", "一部成功", "부분 성공"],
+  "工作区内容已变化": ["Workspace changed since request", "リクエスト後にワークスペースが変化", "요청 이후 작업 공간이 변경됨"],
+  "远端编辑位置：{host} · {path}（保存只改服务器）": [
+    "Remote edit target: {host} · {path} (saving writes to the server only)",
+    "リモート編集先: {host} · {path}（保存はサーバーのみ変更）",
+    "원격 편집 위치: {host} · {path} (저장은 서버에만 반영)"
+  ],
+  "对比两端 · 发送或带回": ["Compare both sides · Send or bring back", "両端を比較 · 送信または取り込み", "양쪽 비교 · 보내기 또는 가져오기"],
+  "在云端继续：{name}": ["Continue in Cloud: {name}", "クラウドで続行: {name}", "클라우드에서 계속: {name}"],
+  "{connected}/{total} 主机在线": ["{connected}/{total} hosts online", "{connected}/{total} ホスト接続中", "{connected}/{total} 호스트 온라인"],
+  "云端导航": ["Cloud navigation", "クラウドナビゲーション", "클라우드 탐색"],
+  "刷新云端状态": ["Refresh Cloud status", "クラウド状態を更新", "클라우드 상태 새로고침"],
+  "编辑主机": ["Edit Host", "ホストを編集", "호스트 편집"],
+  "优先使用系统 OpenSSH（支持 ~/.ssh/config、局域网、VPN 或 Tailscale）。连接后以远端主机 UUID 作为唯一身份，别名可随时修改。": [
+    "Uses system OpenSSH (~/.ssh/config, LAN, VPN, or Tailscale). Hosts are identified by their remote UUID so aliases can change anytime.",
+    "システムの OpenSSH（~/.ssh/config、LAN、VPN、Tailscale）を使用します。リモート UUID で識別するため別名はいつでも変更できます。",
+    "시스템 OpenSSH(~/.ssh/config, LAN, VPN 또는 Tailscale)를 사용합니다. 원격 호스트 UUID로 식별되므로 별칭은 언제든 변경할 수 있습니다."
+  ],
+  "主机名称": ["Host Name", "ホスト名", "호스트 이름"],
+  "例如：开发机 A": ["e.g. Dev Box A", "例: 開発機 A", "예: 개발 서버 A"],
+  "SSH 主机或别名": ["SSH Host or Alias", "SSH ホストまたは別名", "SSH 호스트 또는 별칭"],
+  "登录用户": ["Login User", "ログインユーザー", "로그인 사용자"],
+  "跟随 SSH 配置": ["Follow SSH config", "SSH 設定に従う", "SSH 설정 따름"],
+  "端口": ["Port", "ポート", "포트"],
+  "跳板机（可选）": ["Jump Host (optional)", "踏み台ホスト（任意）", "점프 호스트(선택)"],
+  "远端 helm-host 路径": ["Remote helm-host Path", "リモート helm-host パス", "원격 helm-host 경로"],
+  "主机权限上限": ["Host Permission Ceiling", "ホスト権限上限", "호스트 권한 상한"],
+  "只读（禁止写入）": ["Read-only (no writes)", "読み取り専用（書き込み不可）", "읽기 전용(쓰기 금지)"],
+  "跟随默认": ["Follow default", "既定に従う", "기본값 따름"],
+  "已保存到 {host}（对下一次新会话生效，不影响进行中任务）": [
+    "Saved to {host} (applies to new sessions; active tasks stay unchanged)",
+    "{host} へ保存しました（新規セッションから反映、実行中タスクには影響しません）",
+    "{host}에 저장했습니다(새 세션부터 적용되며 진행 중인 작업에는 영향 없음)"
+  ],
+  "目标主机：{host} · 系统账号：{user} · 作用范围：{scope}": [
+    "Target host: {host} · System user: {user} · Scope: {scope}",
+    "対象ホスト: {host} · システムアカウント: {user} · 適用範囲: {scope}",
+    "대상 호스트: {host} · 시스템 계정: {user} · 적용 범위: {scope}"
+  ],
+  "主机默认": ["Host Default", "ホスト既定", "호스트 기본값"],
+  "项目覆盖": ["Project Override", "プロジェクト上書き", "프로젝트 재정의"],
+  "服务实际 PATH：": ["Service PATH: ", "サービスの PATH: ", "서비스 실제 PATH: "],
+  "受管模型来源（仅通过 provider.rs 更新）": [
+    "Managed provider (updated exclusively via provider.rs)",
+    "管理対象モデル提供元（provider.rs 経由のみ更新）",
+    "관리형 모델 공급자(provider.rs를 통해서만 업데이트)"
+  ],
+  "密钥尾号：••••{tail}": ["Key suffix: ••••{tail}", "キー末尾: ••••{tail}", "키 끝자리: ••••{tail}"],
+  "可执行文件路径": ["Executable Path", "実行ファイルパス", "실행 파일 경로"],
+  "权限模式": ["Permission Mode", "権限モード", "권한 모드"],
+  "默认交互": ["Interactive Default", "標準対話", "기본 대화형"],
+  "跟随远端 CLI 默认": ["Follow remote CLI default", "リモート CLI の既定に従う", "원격 CLI 기본값 따름"],
+  "提交说明生成模型": ["Commit Message Model", "コミット文生成モデル", "커밋 메시지 생성 모델"],
+  "提交说明思考强度": ["Commit Message Effort", "コミット文の思考強度", "커밋 메시지 사고 강도"],
+  "远端密钥（仅写入，不回显）": ["Remote Secret (write-only, never echoed)", "リモートキー（書き込み専用・非表示）", "원격 키(쓰기 전용, 표시 안 함)"],
+  "移除已保存密钥": ["Remove saved secret", "保存済みキーを削除", "저장된 키 제거"],
+  "留空保持不变；输入新密钥将仅写入目标主机": [
+    "Leave blank to keep unchanged; new value is written only to the target host",
+    "空欄で変更なし。入力した値は対象ホストのみに書き込まれます",
+    "비워 두면 유지됩니다. 입력한 새 키는 대상 호스트에만 기록됩니다"
+  ],
+  "远端密钥": ["Remote Secret", "リモートキー", "원격 키"],
+  "不会复制 Mac 本地凭据，也不会把密钥写入工作流、草稿、事件或日志。": [
+    "Never copies local Mac credentials or stores secrets in workflows, drafts, events, or logs.",
+    "Mac のローカル資格情報はコピーせず、ワークフロー・下書き・イベント・ログにも書き込みません。",
+    "Mac 로컬 자격 증명을 복사하지 않으며 워크플로·초안·이벤트·로그에도 기록하지 않습니다."
+  ],
+  "设备验证码": ["Device Code", "デバイスコード", "디바이스 코드"],
+  "变更预览 · {target}": ["Change Preview · {target}", "変更プレビュー · {target}", "변경 미리보기 · {target}"],
+  "当前没有待写入的字段变更。": ["No pending field changes to write.", "書き込むフィールド変更はありません。", "기록할 필드 변경 사항이 없습니다."],
+  "保存后仅对新启动的会话生效，不改进行中任务。": [
+    "Takes effect on newly started sessions only; running tasks stay unchanged.",
+    "保存後は新規起動セッションから反映され、実行中タスクは変更しません。",
+    "저장 후 새로 시작하는 세션부터 적용되며 진행 중인 작업은 변경되지 않습니다."
+  ],
+  "保存到主机": ["Save to Host", "ホストへ保存", "호스트에 저장"],
+  "已为 {host} 开启单用户自动推送许可": [
+    "Enabled single-user auto-push opt-in for {host}",
+    "{host} のシングルユーザー自動プッシュ許可を有効にしました",
+    "{host}의 단일 사용자 자동 푸시 허용을 켰습니다"
+  ],
+  "主机列表": ["Hosts", "ホスト一覧", "호스트 목록"],
+  "还没有配置开发主机，点击右上角添加 SSH 主机。": [
+    "No development hosts configured yet. Click Add Host above to connect over SSH.",
+    "開発ホストが未登録です。右上の「ホストを追加」から SSH 接続を設定してください。",
+    "등록된 개발 호스트가 없습니다. 오른쪽 위의 호스트 추가로 SSH 연결을 설정하세요."
+  ],
+  "选择或添加一台主机以管理常驻服务与智能体配置": [
+    "Select or add a host to manage its daemon service and remote agents",
+    "ホストを選択または追加して常駐サービスとエージェント設定を管理します",
+    "호스트를 선택하거나 추가하여 데몬 서비스와 원격 에이전트를 관리하세요"
+  ],
+  "断开连接": ["Disconnect", "切断", "연결 끊기"],
+  "已重连并补读远端事件": ["Reconnected and caught up on remote events", "再接続してリモートイベントを取得しました", "재연결하고 원격 이벤트를 동기화했습니다"],
+  "移除主机": ["Remove Host", "ホストを削除", "호스트 제거"],
+  "常驻服务": ["Daemon Service", "常駐サービス", "데몬 서비스"],
+  "已启用（登出不中断）": ["Enabled (survives logout)", "有効（ログアウト後も継続）", "활성화됨(로그아웃 후 유지)"],
+  "未安装（仅文件快照）": ["Not installed (snapshots only)", "未インストール（スナップショットのみ）", "미설치(스냅샷만 사용)"],
+  "剩余磁盘": ["Disk Free", "空き容量", "남은 디스크"],
+  "查看 systemd 用户服务单元示例": ["View systemd user unit snippet", "systemd ユーザーユニット例を表示", "systemd 사용자 유닛 예시 보기"],
+  "此主机已验证操作系统级发布隔离，支持在工作流中预授权自动推送新任务分支。": [
+    "OS-level publish isolation is verified on this host; workflows can pre-authorize auto-pushing new task branches.",
+    "このホストは OS レベルの公開分離が検証済みのため、新規タスクブランチの自動プッシュを事前承認できます。",
+    "이 호스트는 OS 수준의 게시 격리가 확인되어 워크플로에서 새 작업 브랜치 자동 푸시를 사전 승인할 수 있습니다."
+  ],
+  "在单用户 Linux 主机上，智能体和测试脚本与 helm-host 共享同一系统用户 UID。虽然 Helm 会剥离 SSH_AUTH_SOCK / GIT_SSH_COMMAND、禁用 Git 钩子并由发布执行器复核已测试树版本，但无法提供操作系统级强隔离。": [
+    "On a single-user Linux host, agents and test scripts share the same UID as helm-host. Helm still scrubs SSH_AUTH_SOCK / GIT_SSH_COMMAND, disables Git hooks, and verifies the tested tree before pushing, but cannot provide OS-level UID isolation.",
+    "シングルユーザー Linux ホストでは、エージェント・テストスクリプトと helm-host が同じ UID を共有します。SSH_AUTH_SOCK / GIT_SSH_COMMAND の除去、Git フック無効化、テスト済みツリー検証は行いますが、OS レベルの強い分離はできません。",
+    "단일 사용자 Linux 호스트에서는 에이전트와 테스트 스크립트가 helm-host와 같은 UID를 공유합니다. Helm이 SSH_AUTH_SOCK / GIT_SSH_COMMAND를 제거하고 Git 훅을 비활성화하며 테스트된 트리를 검증하지만 OS 수준 격리는 제공할 수 없습니다."
+  ],
+  "我已了解单用户边界风险，允许在此主机的工作流中启用「自动推送到新任务分支」": [
+    "I understand the single-UID boundary and allow workflows on this host to opt into Auto-Push New Task Branch",
+    "シングルユーザー境界のリスクを理解し、このホストのワークフローで「新規タスクブランチへ自動プッシュ」を許可します",
+    "단일 UID 경계 위험을 이해했으며 이 호스트의 워크플로에서 '새 작업 브랜치 자동 푸시'를 허용합니다"
+  ],
+  "确认开启": ["Confirm Enable", "有効化を確認", "활성화 확인"],
+  "远端智能体配置": ["Remote Agent Configuration", "リモートエージェント設定", "원격 에이전트 설정"],
+  "配置作用域：主机默认 → 项目覆盖 → 工作流明确选择（不可越过主机权限上限）。": [
+    "Scope hierarchy: Host Default → Project Override → Workflow Choice (cannot exceed host permission ceiling).",
+    "設定スコープ: ホスト既定 → プロジェクト上書き → ワークフロー指定（ホスト権限上限を超えられません）。",
+    "설정 범위: 호스트 기본값 → 프로젝트 재정의 → 워크플로 선택(호스트 권한 상한 초과 불가)."
+  ],
+  "已接收事件序号 #{seq} · Antigravity 仅用于交互会话，不参加后台工作流与自动生成提交说明。": [
+    "Last event seq #{seq} · Antigravity is interactive-only and excluded from background workflows and automated commit messages.",
+    "受信済みイベント番号 #{seq} · Antigravity は対話専用のため、バックグラウンドワークフローや自動コミット生成には参加しません。",
+    "수신된 이벤트 번호 #{seq} · Antigravity는 대화 전용이며 백그라운드 워크플로와 자동 커밋 메시지 생성에서 제외됩니다."
+  ],
+  "等待审批": ["Waiting for Approval", "承認待ち", "승인 대기"],
+  "已推送新分支": ["Pushed New Branch", "新ブランチへプッシュ済み", "새 브랜치 푸시됨"],
+  "无变更跳过": ["Skipped (No Changes)", "変更なし（スキップ）", "변경 없음(건너뜀)"],
+  "未请求推送": ["Push Not Requested", "プッシュ未要求", "푸시 미요청"],
+  "已过期": ["Expired", "期限切れ", "만료됨"],
+  "剩余 {min} 分钟": ["{min} min left", "残り {min} 分", "{min}분 남음"],
+  "剩余 {hr} 小时 {min} 分": ["{hr}h {min}m left", "残り {hr} 時間 {min} 分", "{hr}시간 {min}분 남음"],
+  "工作区内容已变化，旧审批已拒绝执行": [
+    "Workspace changed since request; stale approval was rejected",
+    "ワークスペース内容が変化したため、古い承認は拒否されました",
+    "작업 공간 내용이 변경되어 만료된 승인이 거부되었습니다"
+  ],
+  "该审批已处理，忽略重复答复": [
+    "Approval already resolved; duplicate response ignored",
+    "この承認は処理済みのため重複応答を無視しました",
+    "이 승인은 이미 처리되어 중복 응답을 무시했습니다"
+  ],
+  "合并 {count} 次相同请求": ["Deduplicated ×{count}", "同一リクエスト {count} 件を統合", "동일 요청 {count}건 병합"],
+  "影响范围：": ["Impact: ", "影響範囲: ", "영향 범위: "],
+  "请求时的版本（{ver}）已过期，批准将被拒绝，请先查看最新差异。": [
+    "Content version ({ver}) is stale; approving will be rejected. Inspect the latest diff first.",
+    "リクエスト時のバージョン（{ver}）が古いため承認は拒否されます。最新の差分を確認してください。",
+    "요청 당시 버전({ver})이 만료되어 승인이 거부됩니다. 먼저 최신 변경 사항을 확인하세요."
+  ],
+  "查看最新差异": ["Inspect Latest Diff", "最新差分を確認", "최신 차이 보기"],
+  "去远端重新登录": ["Re-authenticate on Host", "ホストで再ログイン", "호스트에서 다시 로그인"],
+  "提交参数并继续": ["Submit Parameters & Continue", "パラメータを送信して続行", "매개변수 제출 및 계속"],
+  "已仅本次允许": ["Allowed once", "今回のみ許可済み", "이번만 허용됨"],
+  "已因内容变化作废": ["Invalidated (workspace drifted)", "内容変更により失効", "내용 변경으로 무효화됨"],
+  "补推完成": ["Retry push completed", "再プッシュが完了しました", "재푸시 완료"],
+  "状态已核实": ["Receipt verified", "状態を照合しました", "상태 확인 완료"],
+  "暂无运行记录。启动一个工作流后，可在这里查看每个仓库与步骤的结果。": [
+    "No runs yet. Start a workflow to inspect per-repo and per-step results here.",
+    "実行履歴はまだありません。ワークフローを開始すると各リポジトリ・ステップの結果が表示されます。",
+    "아직 실행 기록이 없습니다. 워크플로를 실행하면 저장소 및 단계별 결과를 여기에서 볼 수 있습니다."
+  ],
+  "离线不切换为全放行，仅阻塞依赖该审批的步骤": [
+    "Offline mode never switches to full auto-allow; only dependent steps pause",
+    "オフラインでも自動許可へ切り替えず、依存ステップのみ待機します",
+    "오프라인에서도 전체 자동 허용으로 전환하지 않으며 의존 단계만 일시 중지합니다"
+  ],
+  "查看工作区与对比": ["Open Workspace & Diff", "ワークスペースと比較を開く", "작업 공간 및 비교 열기"],
+  "取消运行": ["Cancel Run", "実行をキャンセル", "실행 취소"],
+  "起点快照": ["Start Snapshot", "開始スナップショット", "시작 스냅샷"],
+  "结束快照": ["End Snapshot", "終了スナップショット", "종료 스냅샷"],
+  "执行主机与耗时": ["Host & Duration", "実行ホストと所要時間", "실행 호스트 및 소요 시간"],
+  "各仓库测试、提交与推送结果": ["Per-Repo Test, Commit & Push Results", "リポジトリ別のテスト・コミット・プッシュ結果", "저장소별 테스트·커밋·푸시 결과"],
+  "步骤执行记录": ["Step Attempts", "ステップ実行履歴", "단계 실행 기록"],
+  "第 {n} 次尝试": ["Attempt #{n}", "{n} 回目の試行", "{n}번째 시도"],
+  "选择左侧一条运行记录查看详情。": ["Select a run on the left to inspect its report.", "左の実行履歴から詳細を選択してください。", "왼쪽에서 실행 기록을 선택해 세부 보고서를 확인하세요."],
+  "已在新 Worktree 打开远端成果": ["Opened remote result in a new Worktree", "リモート成果を新しい Worktree で開きました", "새 Worktree에서 원격 결과를 열었습니다"],
+  "预览后文件已发生变化，请刷新差异后重新确认": [
+    "Files changed after preview; refresh the diff before applying",
+    "プレビュー後にファイルが変化しました。差分を更新して再確認してください",
+    "미리보기 이후 파일이 변경되었습니다. 차이를 새로고침한 후 다시 확인하세요"
+  ],
+  "已应用所选变更并创建恢复点": [
+    "Applied selected changes and created a restore point",
+    "選択した変更を適用し復元ポイントを作成しました",
+    "선택한 변경 사항을 적용하고 복원 지점을 만들었습니다"
+  ],
+  "返回两端对比": ["Back to Comparison", "両端比較へ戻る", "양쪽 비교로 돌아가기"],
+  "冲突已保存至本次交接预览": ["Conflict resolution saved for this handoff", "競合の解決結果を今回の引き継ぎに保存しました", "충돌 해결 결과가 이번 동기화 미리보기에 저장되었습니다"],
+  "共同基线：{base} · 自动找差异，确认后才写入目标端": [
+    "Common baseline: {base} · Diffs are detected automatically; target writes happen only after confirmation",
+    "共通ベースライン: {base} · 差分は自動検出し、確認後にのみ書き込みます",
+    "공통 기준점: {base} · 차이를 자동 감지하며 확인 후에만 대상에 기록합니다"
+  ],
+  "暂无共同基线，禁止自动删除或覆盖，请逐项确认": [
+    "No common baseline yet; automatic deletion or overwrite is blocked—confirm each file explicitly",
+    "共通ベースラインがありません。自動削除・上書きは禁止され、項目ごとの確認が必要です",
+    "공통 기준점이 없습니다. 자동 삭제·덮어쓰기가 금지되며 항목별로 확인해야 합니다"
+  ],
+  "刷新差异": ["Refresh Diff", "差分を更新", "차이 새로고침"],
+  "当前任务副本有活动写入任务运行中，输入已固定。运行期间禁止后台注入文件；如需使用另一版输入，请等待停在可交接状态或另开副本。": [
+    "An active write task is running on this copy, so inputs are pinned. Wait until it pauses or open a separate copy to use another input version.",
+    "このコピーでは書き込みタスクが実行中のため入力が固定されています。一時停止を待つか別コピーを作成してください。",
+    "이 사본에서 쓰기 작업이 실행 중이므로 입력이 고정되었습니다. 일시 중지될 때까지 기다리거나 새 사본을 만드세요."
+  ],
+  "新 Worktree 名称": ["New Worktree Name", "新しい Worktree 名", "새 Worktree 이름"],
+  "随 Git bundle 传递未推送提交": ["Transfer unpushed commits via Git bundle", "未プッシュコミットを Git バンドルで転送", "Git 번들로 미푸시 커밋 전송"],
+  "默认已排除 {count} 项（{cats}），排除项不代表删除。": [
+    "Excluded {count} item(s) by default ({cats}); excluded items are never treated as deletions.",
+    "既定で {count} 件を除外（{cats}）。除外項目は削除扱いになりません。",
+    "기본적으로 {count}개 항목 제외됨({cats}). 제외 항목은 삭제로 간주되지 않습니다."
+  ],
+  "正在比对两端文件快照…": ["Comparing snapshots on both sides…", "両端のファイルスナップショットを比較中…", "양쪽 파일 스냅샷을 비교하는 중…"],
+  "两端相对共同快照完全一致，没有需要传输的文件。": [
+    "Both sides match the common snapshot; nothing needs to be transferred.",
+    "両端は共通スナップショットと完全に一致しています。転送が必要なファイルはありません。",
+    "양쪽이 공통 스냅샷과 완전히 일치합니다. 전송할 파일이 없습니다."
+  ],
+  "{path} 的处理方式": ["Action for {path}", "{path} の処理方法", "{path} 처리 방식"],
+  "展开差异预览": ["Toggle diff preview", "差分プレビューを切り替え", "차이 미리보기 토글"],
+  "我确认在目标端删除文件 {path}（写入前会保留恢复点）": [
+    "I confirm deleting {path} on the target side (a restore point is created first)",
+    "対象側で {path} を削除することを確認します（書き込み前に復元ポイントを作成）",
+    "대상 측에서 {path} 삭제를 확인합니다(쓰기 전 복원 지점 생성)"
+  ],
+  "共同快照（发送时）": ["Common Baseline (at handoff)", "共通スナップショット（送信時）", "공통 스냅샷(전송 시점)"],
+  "（无共同版本）": ["(No common baseline)", "（共通バージョンなし）", "(공통 버전 없음)"],
+  "本机": ["Local Mac", "ローカル", "로컬"],
+  "（本机不存在）": ["(Absent locally)", "（ローカルに存在しません）", "(로컬에 없음)"],
+  "（服务器不存在）": ["(Absent on server)", "（サーバーに存在しません）", "(서버에 없음)"],
+  "交接预览清单（{writes} 个写入 · {deletes} 个删除 · {copies} 个另存副本）": [
+    "Handoff Preview ({writes} writes · {deletes} deletes · {copies} saved copies)",
+    "引き継ぎプレビュー（書き込み {writes} · 削除 {deletes} · 別名保存 {copies}）",
+    "동기화 미리보기(쓰기 {writes} · 삭제 {deletes} · 사본 저장 {copies})"
+  ],
+  "写入：": ["Write: ", "書き込み: ", "쓰기: "],
+  "删除：": ["Delete: ", "削除: ", "삭제: "],
+  "未勾选的冲突文件将保留待处理：": ["Unchecked conflicts will remain pending: ", "未選択の競合ファイルは保留されます: ", "선택하지 않은 충돌 파일은 대기 상태로 유지됩니다: "],
+  "写入前将在目标端自动保留恢复点，支持一键恢复。": [
+    "A restore point is automatically saved on the target side before writing.",
+    "書き込み前に対象側へ復元ポイントが自動作成されます。",
+    "쓰기 전에 대상 측에 복원 지점이 자동으로 생성됩니다."
+  ],
+  "暂无恢复点": ["No restore points yet", "復元ポイントはまだありません", "복원 지점이 없습니다"],
+  "本机端": ["Local Mac", "ローカル側", "로컬 측"],
+  "已恢复至写入前状态": ["Restored pre-write state", "書き込み前の状態へ復元しました", "쓰기 이전 상태로 복구했습니다"],
+  "有 {count} 个删除项需先勾选确认删除": [
+    "{count} deletion(s) require explicit confirmation first",
+    "{count} 件の削除項目に個別確認が必要です",
+    "삭제 항목 {count}개에 대해 먼저 삭제 확인을 선택해야 합니다"
+  ],
+  "本次仅应用勾选的增量文件（不会自动提交、推送或修改原暂存区）": [
+    "Applies only checked file deltas (never auto-commits, pushes, or alters your staging index)",
+    "選択した差分ファイルのみ適用（自動コミット・プッシュ・ステージ変更は行いません）",
+    "선택한 증분 파일만 적용합니다(자동 커밋·푸시 및 기존 스테이징 영역 변경 안 함)"
+  ],
+  "预览写入清单": ["Preview Write List", "書き込み一覧をプレビュー", "쓰기 목록 미리보기"],
+  "正在应用…": ["Applying…", "適用中…", "적용 중…"],
+  "确认带回本机": ["Confirm Bring Back", "ローカル取り込みを確定", "로컬 가져오기 확인"],
+  "确认发送到服务器": ["Confirm Send to Server", "サーバー送信を確定", "서버로 보내기 확인"],
+  "从此刻本机已保存文件（含所选草稿）在服务器创建独立任务副本，原目录和暂存区不变": [
+    "Create an isolated task copy on the server from current saved local files and drafts without altering your local tree or staging index",
+    "現在の保存済みローカルファイルと下書きからサーバーに独立タスクコピーを作成（ローカルとステージは維持）",
+    "현재 저장된 로컬 파일과 초안으로 서버에 독립 작업 사본을 생성하며 로컬 디렉터리와 스테이징 영역은 유지됩니다"
+  ],
+  "服务器直接从指定分支或提交创建独立 Worktree，适合夜间定时任务": [
+    "Create a fresh Worktree directly from a Git branch or commit on the server—ideal for overnight schedules",
+    "サーバー上で指定ブランチまたはコミットから直接 Worktree を作成（夜間定期実行向け）",
+    "서버에서 지정한 브랜치 또는 커밋으로 독립 Worktree를 직접 생성(야간 예약 작업에 적합)"
+  ],
+  "直接管理远端已有目录与缓存，无需在本机先建副本": [
+    "Work directly in an existing remote directory and its caches with no local clone required",
+    "ローカルにコピーを作らず、リモート上の既存ディレクトリとキャッシュをそのまま管理",
+    "로컬 사본 없이 원격의 기존 디렉터리와 캐시를 직접 관리"
+  ],
+  "无 Git 目录按文件快照创建独立副本，支持对比、三方合并与恢复点，不生成 .git": [
+    "Create an isolated copy from file snapshots without Git; supports diff, 3-way merge, and restore points without creating .git",
+    "Git なしフォルダをファイルスナップショットで独立複製。比較・3 方向マージ・復元に対応し .git は作成しません",
+    "Git 없는 폴더를 파일 스냅샷으로 독립 복사합니다. .git 생성 없이 비교·3방향 병합·복원을 지원합니다"
+  ],
+  "上传快照并创建": ["Upload Snapshot & Create", "スナップショット送信して作成", "스냅샷 업로드 및 만들기"],
+  "创建任务副本": ["Create Task Copy", "タスクコピーを作成", "작업 사본 만들기"],
+  "云端任务": ["Cloud Task", "クラウドタスク", "클라우드 작업"],
+  "已创建云端任务副本": ["Created cloud task copy", "クラウドタスクコピーを作成しました", "클라우드 작업 사본을 만들었습니다"],
+  "新建云端工作副本": ["New Cloud Workspace Copy", "新しいクラウド作業コピー", "새 클라우드 작업 사본"],
+  "决定工作从哪里开始": ["Choose Where Work Starts", "作業の開始点を選択", "작업 시작 위치 선택"],
+  "目标开发主机": ["Target Dev Host", "対象開発ホスト", "대상 개발 호스트"],
+  "任务简称": ["Task Label", "タスク名", "작업 이름"],
+  "例如：整理产品文档": ["e.g. Clean up product docs", "例: ドキュメント整理", "예: 제품 문서 정리"],
+  "例如：修复重复退款": ["e.g. Fix duplicate refunds", "例: 重複返金の修正", "예: 중복 환불 수정"],
+  "本机普通文件夹（无须 Git）": ["Local Plain Folder (no Git required)", "ローカル通常フォルダ（Git 不要）", "로컬 일반 폴더(Git 불필요)"],
+  "本机项目目录": ["Local Project Directory", "ローカルプロジェクトディレクトリ", "로컬 프로젝트 디렉터리"],
+  "服务器项目根目录": ["Server Project Root", "サーバープロジェクトルート", "서버 프로젝트 루트"],
+  "扫描远端仓库（向下 2 层）": ["Scan remote repos (2 levels deep)", "リモートリポジトリをスキャン（2 階層）", "원격 저장소 스캔(하위 2단계)"],
+  "扫描": ["Scan", "スキャン", "스캔"],
+  "本次任务目录（可选）": ["Task Directory (optional)", "タスクディレクトリ（任意）", "작업 디렉터리(선택)"],
+  "留空自动分配 /srv/tasks/...": ["Auto-assigned under /srv/tasks/... if blank", "空欄時は /srv/tasks/... に自動割り当て", "비워 두면 /srv/tasks/... 하위에 자동 할당"],
+  "Git 起始分支或精确提交": ["Git Base Branch or Commit", "Git 起点ブランチまたはコミット", "Git 기준 브랜치 또는 커밋"],
+  "交接预览与保护规则": ["Handoff Preview & Safeguards", "引き継ぎプレビューと保護ルール", "전송 미리보기 및 보호 규칙"],
+  "打开此预览只读；确认后仅在服务器新建独立任务目录并记录共同快照，本机原目录、暂存区与托管分支均不变。默认排除 .env、构建缓存和依赖目录。": [
+    "This preview is read-only. Confirming writes only to a new remote task directory and records a common baseline—local files, staging index, and Git remotes stay untouched. Excludes .env, caches, and dependencies by default.",
+    "このプレビューは読み取り専用です。確定するとリモートの新規タスクディレクトリのみに書き込み、ローカル・ステージ・Git リモートは変更しません。.env やキャッシュは既定で除外します。",
+    "이 미리보기는 읽기 전용입니다. 확인 시 서버의 새 작업 디렉터리에만 기록하며 로컬 파일·스테이징·원격 브랜치는 유지됩니다. .env, 캐시 및 의존성 디렉터리는 기본 제외됩니다."
+  ],
+  "通过 Git bundle 经 SSH 传递本机未推送提交（不向托管平台新建分支）": [
+    "Transfer local unpushed commits over SSH via Git bundle (without creating branches on your Git host)",
+    "未プッシュのローカルコミットを SSH 経由の Git バンドルで転送（ホスティング側へブランチは作りません）",
+    "로컬의 미푸시 커밋을 SSH Git 번들로 전송(Git 호스팅에 브랜치를 만들지 않음)"
+  ],
+  "缺少共同历史时改选只传文件快照": [
+    "Fall back to file snapshots if no common Git history exists",
+    "共通履歴がない場合はファイルスナップショットのみ転送へ切り替え",
+    "공통 이력이 없으면 파일 스냅샷만 전송으로 전환"
+  ],
+  "无 Git 模式不会在本机或服务器初始化 .git，不会虚构分支或提交历史；所有差异审阅、三方合并与恢复点由 Helm 快照管理。": [
+    "No-Git mode never runs git init or creates .git on either machine and never fabricates branches or commits; diffs, 3-way merges, and restore points use Helm snapshots.",
+    "Git なしモードでは両端で .git を生成せず、ブランチや履歴も仮造しません。差分・3 方向マージ・復元は Helm スナップショットで管理します。",
+    "Git 없음 모드에서는 양쪽 어디에도 .git을 생성하지 않으며 브랜치나 이력을 가장하지 않습니다. 차이·3방향 병합·복원 지점은 Helm 스냅샷으로 관리합니다."
+  ],
+  "纯远端工作区将显示「未关联本机」，无需先下载到本地即可运行智能体或定时检查。": [
+    "Pure remote workspaces show “Not linked locally” and can run agents or checks without cloning locally first.",
+    "純リモートワークスペースは「ローカル未連携」と表示され、ローカル複製なしで実行できます。",
+    "순수 원격 작업 공간은 '로컬 미연결'로 표시되며 로컬 복제 없이 바로 실행할 수 있습니다."
+  ],
+  "已发现仓库与目录（{count}）": ["Discovered repos & folders ({count})", "検出されたリポジトリとフォルダ（{count}）", "발견된 저장소 및 폴더({count})"],
+  "所选主机未检测到 Git，建议改用「从文件夹创建」或「打开服务器目录」。": [
+    "Git was not detected on the selected host; use Create from Folder or Open Server Directory instead.",
+    "選択ホストに Git が見つかりません。「フォルダから作成」または「サーバーディレクトリを開く」をご利用ください。",
+    "선택한 호스트에 Git이 감지되지 않았습니다. '폴더에서 만들기' 또는 '서버 디렉터리 열기'를 사용하세요."
+  ],
+  "请先添加一台主机": ["Add a host first", "先にホストを追加してください", "먼저 호스트를 추가하세요"],
+  "编辑仓库路径映射": ["Edit Repo Path Mappings", "リポジトリパス割り当てを編集", "저장소 경로 매핑 편집"],
+  "仓库默认沿用相对路径，可逐仓调整映射。禁止两个仓库映射到同一服务器真实目录。": [
+    "Repos keep relative paths by default and can be remapped individually. Two repos cannot target the same remote directory.",
+    "リポジトリは既定で相対パスを引き継ぎ個別に調整できます。2 つを同一リモートディレクトリへ割り当てることはできません。",
+    "저장소는 기본적으로 상대 경로를 유지하며 개별 매핑할 수 있습니다. 두 저장소가 동일한 원격 디렉터리를 가리킬 수 없습니다."
+  ],
+  "本机路径（可选）": ["Local Path (optional)", "ローカルパス（任意）", "로컬 경로(선택)"],
+  "服务器目录": ["Server Directory", "サーバーディレクトリ", "서버 디렉터리"],
+  "保存映射": ["Save Mappings", "割り当てを保存", "매핑 저장"],
+  "工作副本": ["Workspace Copies", "作業コピー", "작업 사본"],
+  "还没有云端工作副本": ["No cloud workspaces yet", "クラウド作業コピーはまだありません", "아직 클라우드 작업 사본이 없습니다"],
+  "文件同步": ["File sync", "ファイル同期", "파일 동기화"],
+  "本机变更": ["Local changes", "ローカルの変更", "로컬 변경"],
+  "服务器变更": ["Server changes", "サーバーの変更", "서버 변경"],
+  "审批历史": ["Approval history", "承認履歴", "승인 기록"],
+  "活动任务运行中，任务输入已固定；期间本机保存不会自动注入该任务。": [
+    "Active task is running with pinned inputs; local saves will not be injected into it.",
+    "実行中タスクの入力は固定されています。ローカル保存はこのタスクへ自動反映されません。",
+    "실행 중인 작업의 입력이 고정되어 있어 로컬 저장 내용이 자동 주입되지 않습니다."
+  ],
+  "仓库与目录映射": ["Repos & Directory Mappings", "リポジトリとディレクトリ割り当て", "저장소 및 디렉터리 매핑"],
+  "文件同步不会触发 Git 推送。": ["Syncing files does not trigger a Git push.", "ファイル同期で Git プッシュは実行されません。", "파일 동기화 시 Git 푸시가 실행되지 않습니다."],
+  "任务分支": ["Task Branch", "タスクブランチ", "작업 브랜치"],
+  "普通文件夹": ["Plain Folder", "通常フォルダ", "일반 폴더"],
+  "本机 {count}": ["Local {count}", "ローカル {count}", "로컬 {count}"],
+  "服务器 {count}": ["Server {count}", "サーバー {count}", "서버 {count}"],
+  "未配置远端": ["No remote configured", "リモート未設定", "원격 미설정"],
+  "无 Git（仅快照同步）": ["No Git (snapshot sync only)", "Git なし（スナップショット同期のみ）", "Git 없음(스냅샷 동기화만)"],
+  "编排工作流": ["Configure Workflow", "ワークフローを編集", "워크플로 구성"],
+  "打开远端工作区": ["Open Remote Workspace", "リモートワークスペースを開く", "원격 작업 공간 열기"],
+  "本次仅按文件快照应用勾选的增量改动（写入前自动创建恢复点，不创建 .git）": [
+    "Applies only checked file snapshot changes (creates a restore point first; never creates .git)",
+    "選択したファイルスナップショット差分のみを適用します（書き込み前に復元ポイントを自動作成し、.git は作成しません）",
+    "선택한 파일 스냅샷 증분 변경만 적용합니다(쓰기 전 복원 지점을 자동 생성하며 .git을 만들지 않습니다)"
+  ]
+}

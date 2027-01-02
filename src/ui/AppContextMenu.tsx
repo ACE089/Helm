@@ -12,6 +12,15 @@ export function needsNativeContextMenu(target: { closest?: (selector: string) =>
   return Boolean(target?.closest?.('input, textarea, [contenteditable="true"], .xterm, video, audio'));
 }
 
+export function markdownFilePathAt(target: Element | null): string | undefined {
+  return target?.closest("[data-markdown-file-path]")?.getAttribute("data-markdown-file-path") ?? undefined;
+}
+
+export async function copyFilePath(path: string) {
+  const ok = await writeClipboardText(path);
+  useApp.getState().showToast(ok ? msg("已复制路径") : msg("复制路径失败"), ok ? "info" : "warn");
+}
+
 // Use the original attachment bytes, even when the thumbnail is cropped or scaled.
 export function inlineClipboardImage(src: string): MediaPreviewItem | null {
   const header = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(src);
@@ -45,10 +54,18 @@ export function AppContextMenu() {
       const image = img && inlineClipboardImage(img.src);
       if (img && !image) return;
       event.preventDefault();
-      const position = clampPopoverPosition({ x: event.clientX, y: event.clientY,
-        width: 160, height: 40, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight });
-      if (image) return setMenu({ image, ...position });
+      const filePath = markdownFilePathAt(target);
       const text = window.getSelection()?.toString();
+      const position = clampPopoverPosition({ x: event.clientX, y: event.clientY,
+        width: filePath ? 196 : 160, height: filePath && text?.trim() ? 72 : 40,
+        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight });
+      if (image) return setMenu({ image, ...position });
+      if (filePath) {
+        const actions: MenuAction[] = [];
+        if (text?.trim()) actions.push({ label: msg("复制"), run: () => void writeClipboardText(text) });
+        actions.push({ label: msg("复制文件路径"), run: () => void copyFilePath(filePath) });
+        return setMenu({ actions, ...position });
+      }
       setMenu(text ? { text, ...position } : null);
     };
     const onActions = (event: Event) => setMenu((event as CustomEvent<Menu>).detail);

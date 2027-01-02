@@ -1006,6 +1006,16 @@ export function IconAlertTriangle(props: IconProps) {
   );
 }
 
+export function IconInfo(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 11.25v4.5" />
+      <circle cx="12" cy="8.25" r="0.85" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
 export function IconFolderTree(props: IconProps) {
   return (
     <Svg {...props}>

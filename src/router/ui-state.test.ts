@@ -273,7 +273,8 @@ describe("Router Results rendering", () => {
     expect(html).toContain("text-danger");
 
     const reportHtml = renderToStaticMarkup(createElement(Report, { row }));
-    expect(reportHtml).toContain("bg-danger-soft/70");
+    expect(reportHtml).toContain("helm-alert--accent");
+    expect(reportHtml).toContain('data-tone="danger"');
     expect(reportHtml).toContain("Network timeout");
   });
 

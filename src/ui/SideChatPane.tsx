@@ -22,9 +22,9 @@ import { isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
 import { formatSeconds } from "../format";
 import { msg } from "../locale";
+import { Alert } from "./Alert";
 import { isImeComposing, useImeGuard } from "./ime";
 import {
-  IconAlertCircle,
   IconChevronDown,
   IconChevronRight,
   IconImage,
@@ -794,10 +794,9 @@ export function SideChatView({
       {/* Composer Footer */}
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
         {!canLaunch && (
-          <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
-            <IconAlertCircle size={13} />
-            <span>{unavailableReason}</span>
-          </div>
+          <Alert variant="banner" tone="warn" compact role="status" className="mb-2">
+            {unavailableReason}
+          </Alert>
         )}
         {activeThread && (
           <SideChatPermissionDock
@@ -834,10 +833,9 @@ export function SideChatView({
           />
         )}
         {attachmentIssue && (
-          <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
-            <IconAlertCircle size={13} />
-            <span>{attachmentIssue}</span>
-          </div>
+          <Alert variant="banner" tone="warn" compact role="alert" className="mb-2">
+            {attachmentIssue}
+          </Alert>
         )}
         <div
           data-file-drop={fileDropZoneTone(isDragging, supportsAttachments)}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
+import { Alert } from "./Alert";
 import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
@@ -39,7 +40,6 @@ import {
   type TurnRecord,
 } from "../review/store";
 import {
-  IconAlertCircle,
   IconArrowDown,
   IconArrowLeft,
   IconArrowUp,
@@ -648,19 +648,23 @@ export function InlineGitDiffPreview({
     return (
       <div className="bg-code-block">
         {stageSwitcher}
-        <div role="alert" className="flex items-start justify-between gap-2 bg-danger-soft/60 px-3 py-2.5 text-ui-sm text-danger">
-          <div className="flex min-w-0 items-start gap-2">
-            <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
-          </div>
-          <button
-            type="button"
-            onClick={retry}
-            className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
-          >
-            {msg("重试")}
-          </button>
-        </div>
+        <Alert
+          variant="strip"
+          tone="danger"
+          edge="bottom"
+          role="alert"
+          actions={
+            <button
+              type="button"
+              onClick={retry}
+              className="helm-alert-btn helm-alert-btn-ghost"
+            >
+              {msg("重试")}
+            </button>
+          }
+        >
+          {msg("读取 Diff 失败：{error}", { error })}
+        </Alert>
       </div>
     );
   }
@@ -691,16 +695,23 @@ export function InlineGitDiffPreview({
     <div className="overflow-hidden bg-code-block">
       {stageSwitcher}
       {error && (
-        <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
-          <span className="min-w-0 truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
-          <button
-            type="button"
-            onClick={retry}
-            className="shrink-0 rounded px-1.5 py-0.5 font-medium hover:bg-danger/15"
-          >
-            {msg("重试")}
-          </button>
-        </div>
+        <Alert
+          variant="strip"
+          tone="danger"
+          edge="bottom"
+          role="alert"
+          actions={
+            <button
+              type="button"
+              onClick={retry}
+              className="helm-alert-btn helm-alert-btn-ghost"
+            >
+              {msg("重试")}
+            </button>
+          }
+        >
+          <span className="block truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
+        </Alert>
       )}
       <DiffCommentProvider
         key={`${cwd}:${repo.relPath}:${activeFile.path}:${activeFile.staged}:${loadDiffKey ?? ""}`}
@@ -2670,19 +2681,23 @@ export function GitDiffViewer({
                   <span>{msg("正在加载 Diff…")}</span>
                 </div>
               ) : error && !diffData && !draftState ? (
-                <div role="alert" className="m-3 flex items-start justify-between gap-2 rounded-lg bg-danger-soft p-3 text-ui-sm text-danger">
-                  <div className="flex min-w-0 items-start gap-2">
-                    <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
-                    <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={retry}
-                    className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
-                  >
-                    {msg("重试")}
-                  </button>
-                </div>
+                <Alert
+                  variant="accent"
+                  tone="danger"
+                  role="alert"
+                  className="m-3"
+                  actions={
+                    <button
+                      type="button"
+                      onClick={retry}
+                      className="helm-alert-btn"
+                    >
+                      {msg("重试")}
+                    </button>
+                  }
+                >
+                  {msg("读取 Diff 失败：{error}", { error })}
+                </Alert>
               ) : diffData?.isBinary && !draftState ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-ui-sm text-muted">
                   <IconFileDiff size={22} className="text-subtle" />
@@ -2706,21 +2721,28 @@ export function GitDiffViewer({
                 >
                   <CodeHighlightLayer rects={symbolHl.overlayRects} zIndexClass="z-[1]" />
                   {error && (
-                    <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
-                      <span className="min-w-0 truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
-                      <button
-                        type="button"
-                        onClick={retry}
-                        className="shrink-0 rounded px-1.5 py-0.5 font-medium hover:bg-danger/15"
-                      >
-                        {msg("重试")}
-                      </button>
-                    </div>
+                    <Alert
+                      variant="strip"
+                      tone="danger"
+                      edge="bottom"
+                      role="alert"
+                      actions={
+                        <button
+                          type="button"
+                          onClick={retry}
+                          className="helm-alert-btn helm-alert-btn-ghost"
+                        >
+                          {msg("重试")}
+                        </button>
+                      }
+                    >
+                      <span className="block truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
+                    </Alert>
                   )}
                   {diffData?.isTruncated && (
-                    <div className="border-b border-line bg-warn-soft/60 px-3 py-1.5 text-ui-xs text-warn">
+                    <Alert variant="strip" tone="warn" edge="bottom">
                       {msg("Diff 内容超过截断上限，仅展示前段内容。")}
-                    </div>
+                    </Alert>
                   )}
 
                   {hunkRenderData.map(

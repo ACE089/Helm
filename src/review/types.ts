@@ -8,6 +8,19 @@ import type { GitFileDiff, TreeDiffStatus } from "../bridge/types";
  * them, so an old turn still shows the lines it added or removed at that time.
  */
 
+export interface ReviewScope {
+  hostId?: string | null;
+  workspaceCopyId?: string | null;
+}
+
+/**
+ * Unified snapshot backing reference supporting both Git tree objects and
+ * plain-folder (no-Git) file snapshots.
+ */
+export type SnapshotTreeSource =
+  | { kind: "git_tree"; tree: string; head: string | null }
+  | { kind: "file_snapshot"; snapshotId: string };
+
 /** One repo's working tree captured at one moment. */
 export interface RepoTreeRef {
   /** Repo path relative to the workspace cwd ("." = the cwd itself). */
@@ -18,6 +31,8 @@ export interface RepoTreeRef {
   /** Untracked files that were too large to capture and are therefore not in the tree. */
   excludedPaths: string[];
   error: string | null;
+  /** Optional explicit snapshot source (git_tree or no-Git file_snapshot). */
+  snapshotSource?: SnapshotTreeSource | null;
 }
 
 export interface TurnFile {
@@ -42,6 +57,10 @@ export interface TurnRecord {
   key: string;
   sessionKey: string;
   cwd: string;
+  /** Optional remote host/copy scope so identical paths across machines never collide. */
+  scope?: ReviewScope | null;
+  /** True when the turn snapshot ledger was captured by a remote host daemon (e.g. offline run). */
+  hostOwned?: boolean;
   /** 0-based index of the turn's user message among the user items of the session. */
   turnIndex: number;
   /** Chat item id of the user message that started the turn (only valid in the live session). */

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Alert } from "./Alert";
 import { findScheduleTargetTab, rejectsImages, useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import { HARNESSES } from "../harness";
@@ -352,10 +353,17 @@ export function ScheduleEditor({ plan, seed, source, target, close, onSaved }: {
           </div>
 
           {unrestricted && (
-            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl bg-warn-soft/75 px-3 py-2.5 text-ui-sm text-warn">
-              <input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} />
-              <span>{msg("我允许此消息每次运行时使用完全访问权限")}</span>
-            </label>
+            <Alert variant="accent" tone="warn" indicator="none">
+              <label className="flex cursor-pointer items-center gap-2.5 text-ui-sm text-ink">
+                <input
+                  type="checkbox"
+                  className="accent-[var(--warn)]"
+                  checked={approved}
+                  onChange={e => setApproved(e.target.checked)}
+                />
+                <span>{msg("我允许此消息每次运行时使用完全访问权限")}</span>
+              </label>
+            </Alert>
           )}
         </div>
 

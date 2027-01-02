@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { Alert } from "./Alert";
 import { SelectionThumb } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 import {
@@ -836,9 +837,9 @@ function CheckpointsPopover({
                 <span>{msg("正在计算恢复差异…")}</span>
               </div>
             ) : previewError ? (
-              <div className="rounded-[8px] bg-danger-soft p-2.5 text-ui-sm text-danger">
+              <Alert variant="accent" tone="danger" role="alert">
                 {msg("生成预览失败：{error}", { error: previewError })}
-              </div>
+              </Alert>
             ) : !preview || preview.allFiles.length === 0 ? (
               <div className="py-8 text-center text-ui-sm text-muted">
                 {msg("当前工作区与该检查点一致，无需恢复。")}
@@ -4190,24 +4191,22 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         )}
 
         {commitError && (
-          <div role="alert" className="mt-2 flex items-start gap-1.5 rounded-[8px] bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger">
-            <IconAlertCircle size={13} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{commitError}</span>
-            <button
-              type="button"
-              onClick={() =>
-                setCommitErrors((prev) => {
-                  const next = { ...prev };
-                  delete next[repo.relPath];
-                  return next;
-                })
-              }
-              aria-label={msg("关闭")}
-              className="shrink-0 rounded p-0.5 text-danger/80 transition-colors hover:bg-danger/15 hover:text-danger"
-            >
-              <IconX size={11} />
-            </button>
-          </div>
+          <Alert
+            variant="accent"
+            tone="danger"
+            compact
+            role="alert"
+            className="mt-2"
+            onDismiss={() =>
+              setCommitErrors((prev) => {
+                const next = { ...prev };
+                delete next[repo.relPath];
+                return next;
+              })
+            }
+          >
+            <span className="whitespace-pre-wrap break-words">{commitError}</span>
+          </Alert>
         )}
 
         <div className="mt-2 flex items-center justify-between gap-2">
@@ -4371,19 +4370,24 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         onClick={handleListBlankClick}
       >
         {snapshot && snapshotError && !isTreeDiffView && (
-          <div role="alert" className="mb-2 flex items-start justify-between gap-2 rounded-[8px] bg-danger-soft px-2.5 py-2 text-ui-xs text-danger">
-            <div className="flex min-w-0 items-start gap-1.5">
-              <IconAlertCircle size={13} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{msg("刷新仓库状态失败：{error}", { error: snapshotError })}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void refreshGit()}
-              className="shrink-0 rounded px-1.5 py-0.5 font-medium transition-colors hover:bg-danger/15"
-            >
-              {msg("重试")}
-            </button>
-          </div>
+          <Alert
+            variant="accent"
+            tone="danger"
+            compact
+            role="alert"
+            className="mb-2"
+            actions={
+              <button
+                type="button"
+                onClick={() => void refreshGit()}
+                className="helm-alert-btn helm-alert-btn-ghost"
+              >
+                {msg("重试")}
+              </button>
+            }
+          >
+            {msg("刷新仓库状态失败：{error}", { error: snapshotError })}
+          </Alert>
         )}
         {!tab.cwd ? (
           <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center">
@@ -4391,19 +4395,23 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <span className="text-ui text-muted">{msg("请先选择工作区文件夹")}</span>
           </div>
         ) : snapshotError && !snapshot && !isTreeDiffView ? (
-          <div role="alert" className="m-1 flex items-start justify-between gap-2 rounded-[8px] bg-danger-soft p-2.5 text-ui-sm text-danger">
-            <div className="flex min-w-0 items-start gap-2">
-              <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{msg("扫描仓库失败：{error}", { error: snapshotError })}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void refreshGit()}
-              className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
-            >
-              {msg("重试")}
-            </button>
-          </div>
+          <Alert
+            variant="accent"
+            tone="danger"
+            role="alert"
+            className="m-1"
+            actions={
+              <button
+                type="button"
+                onClick={() => void refreshGit()}
+                className="helm-alert-btn"
+              >
+                {msg("重试")}
+              </button>
+            }
+          >
+            {msg("扫描仓库失败：{error}", { error: snapshotError })}
+          </Alert>
         ) : !snapshot && !isTreeDiffView ? (
           <div className="flex h-32 items-center justify-center gap-2 text-ui-sm text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
@@ -4442,44 +4450,37 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                       repo={repo} refresh={refreshGit} />
                   )}
                   {repo.error && (
-                    <div
+                    <Alert
+                      variant={isMultiRepo ? "strip" : "accent"}
+                      tone="danger"
+                      compact={!isMultiRepo}
+                      edge="top"
                       role="alert"
-                      className={
-                        isMultiRepo
-                          ? "border-t border-danger/25 bg-danger-soft px-2.5 py-1.5 font-mono text-code-sm text-danger"
-                          : "mx-2 mb-1 rounded-md bg-danger-soft px-2 py-1 font-mono text-code-sm text-danger"
-                      }
+                      className={isMultiRepo ? "font-mono text-code-sm" : "mx-2 mb-1 font-mono text-code-sm"}
                     >
                       {repo.error}
-                    </div>
+                    </Alert>
                   )}
                   {liveGitScope && pullErrors[repo.relPath] && (
-                    <div
+                    <Alert
+                      variant={isMultiRepo ? "strip" : "accent"}
+                      tone="danger"
+                      compact={!isMultiRepo}
+                      edge="top"
                       role="alert"
-                      className={
-                        isMultiRepo
-                          ? "flex items-start justify-between gap-2 border-t border-danger/25 bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger"
-                          : "mx-2 mb-1 flex items-start justify-between gap-2 rounded-md bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger"
+                      className={isMultiRepo ? "" : "mx-2 mb-1"}
+                      onDismiss={() =>
+                        setPullErrors((prev) => {
+                          const next = { ...prev };
+                          delete next[repo.relPath];
+                          return next;
+                        })
                       }
                     >
-                      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                      <span className="whitespace-pre-wrap break-words">
                         {msg("拉取失败：{error}", { error: pullErrors[repo.relPath] })}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPullErrors((prev) => {
-                            const next = { ...prev };
-                            delete next[repo.relPath];
-                            return next;
-                          })
-                        }
-                        aria-label={msg("关闭")}
-                        className="shrink-0 rounded p-0.5 text-danger/80 transition-colors hover:bg-danger/15 hover:text-danger"
-                      >
-                        <IconX size={11} />
-                      </button>
-                    </div>
+                    </Alert>
                   )}
 
                   {!isCollapsed && visibleFiles.some(item => item.file.status !== "conflicted") && (

@@ -1,3 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/helm-core",
+    "crates/helm-sync",
+    "crates/helm-host",
+]
+default-members = ["."]
+
 [package]
 name = "helm"
 version = "0.3.0"
@@ -14,6 +24,8 @@ cc = "1"
 tauri-build = { version = "=2.7.6", features = [] }
 
 [dependencies]
+helm-core = { path = "crates/helm-core" }
+helm-sync = { path = "crates/helm-sync" }
 tauri = { version = "=2.12.7", features = [] }
 tauri-plugin-dialog = "=2.8.4"
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["native-tls", "system-proxy"] }

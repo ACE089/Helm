@@ -22,7 +22,7 @@
 .popover-panel.rounded-\[10px\] { --sq-r: 12px; }
 :where(.mention-deck__menu, .queued-dock) { --sq-r: 16px; }
 :where(.task-card, .router-batch-card, .router-proposal-card, .repo-card,
-  .git-menu,
+  .cloud-panel-card, .git-menu,
   .merge-picker-menu, .reorder-preview, .automation-start, .automation-templates) { --sq-r: 14px; }
 :where(.merge-card, .merge-choice-card, .merge-stale-card, .project-card-face,
   .sidebar-update, .drawer-group) { --sq-r: 13px; }
@@ -36,7 +36,7 @@
 /* Tier 1 — Native CSS corner-shape (superellipse(1.7) matches Apple's 1.525× shoulder span) */
 @supports (corner-shape: superellipse(1.7)) {
   :where(.helm-sheet, .helm-fullscreen-main, .helm-card, .composer-card, .popover-panel,
-    .mention-deck__menu, .queued-dock, .task-card, .repo-card, .u-card, .u-empty,
+    .mention-deck__menu, .queued-dock, .task-card, .repo-card, .cloud-panel-card, .u-card, .u-empty,
     .git-modal, .git-menu,
     .helm-modal-panel, .merge-card, .merge-confirm,
     .merge-choice-card, .merge-picker-menu, .merge-stale-card, .router-batch-card,
@@ -50,7 +50,7 @@
     corner-shape: superellipse(1.7);
   }
   :where(.helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
-    .repo-card, .task-card, .router-batch-card, .router-proposal-card, .popover-panel,
+    .repo-card, .cloud-panel-card, .task-card, .router-batch-card, .router-proposal-card, .popover-panel,
     .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
     .helm-modal-panel, .merge-confirm,
     .merge-card, .merge-choice-card, .merge-picker-menu, .merge-stale-card, .reorder-preview,
@@ -218,7 +218,7 @@
   @layer components {
     :is(
       .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
-      .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+      .repo-card, .cloud-panel-card, .task-card, .router-batch-card, .router-proposal-card,
       .git-modal,
       .merge-card, .merge-choice-card, .merge-stale-card,
       .project-card-face, .sidebar-update, .queued-dock,
@@ -234,7 +234,7 @@
      without inflating specificity via :not() chains). */
   :root:root:root :where(
     .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
-    .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+    .repo-card, .cloud-panel-card, .task-card, .router-batch-card, .router-proposal-card,
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
     .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
 
@@ -250,7 +250,7 @@
   /* Continuous surface backing plate (below ComposerWeather -z-10 and HoverHighlight -1). */
   :where(
     .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
-    .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+    .repo-card, .cloud-panel-card, .task-card, .router-batch-card, .router-proposal-card,
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
     .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
 
@@ -271,7 +271,7 @@
   /* Continuous 1px directional hairline rim (crisp Apple G2 contour + gentle top-light sheen). */
   :where(
     .helm-sheet, .helm-card, .composer-card, .bg-user-bubble, .u-card, .u-empty,
-    .repo-card, .task-card, .router-batch-card, .router-proposal-card,
+    .repo-card, .cloud-panel-card, .task-card, .router-batch-card, .router-proposal-card,
     .popover-panel:not(.rounded-full):not(.overflow-y-auto):not(.overflow-auto),
     .mention-deck__menu, .queued-dock, .git-modal, .git-menu,
 
@@ -338,6 +338,12 @@
   }
   :root:root .repo-card {
     --sq-plate: color-mix(in srgb, var(--surface) 50%, transparent);
+    --sq-ring-color: var(--line);
+    --sq-inset: -1px;
+    border-color: transparent;
+  }
+  :root:root .cloud-panel-card {
+    --sq-plate: var(--surface);
     --sq-ring-color: var(--line);
     --sq-inset: -1px;
     border-color: transparent;
@@ -543,7 +549,7 @@
   }
 
   /* Keep continuous plate + rim inside padding-box whenever overflow-hidden is present. */
-  :root:root :is(.helm-modal-panel, .popover-panel, .u-card, .repo-card,
+  :root:root :is(.helm-modal-panel, .popover-panel, .u-card, .repo-card, .cloud-panel-card,
     .sidebar-update, .drawer-group, .queued-dock, .automation-templates).overflow-hidden {
     --sq-inset: 0px;
   }
@@ -604,7 +610,7 @@
     background-color: rgb(255 255 255 / 0.09);
   }
 
-  :is(.helm-card, .repo-card, .u-card, .task-card):has(.popover-panel) { z-index: 10; }
+  :is(.helm-card, .repo-card, .cloud-panel-card, .u-card, .task-card):has(.popover-panel) { z-index: 10; }
 }
 
 /* Tier 3 — Legacy WebKit fallback (macOS 13–15.3 without CSS shape() support):
@@ -641,7 +647,7 @@
       background: var(--plate-paint);
       -webkit-mask-box-image: url("./continuous.svg") 48 fill / calc(var(--sq-r) * 1.528665) / 0 stretch;
     }
-    :is(.helm-card, .repo-card, .u-card, .task-card):has(.popover-panel) { z-index: 10; }
+    :is(.helm-card, .repo-card, .cloud-panel-card, .u-card, .task-card):has(.popover-panel) { z-index: 10; }
     .hover-highlight, .selection-thumb {
       -webkit-mask-box-image: url("./continuous.svg") 48 fill / 12px / 0 stretch;
     }

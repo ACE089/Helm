@@ -1414,6 +1414,7 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
       <>
         <a
           href={href}
+          data-markdown-file-path={fileRef.rawPath}
           title={
             isImage
               ? msg("预览图片 {path}（⌘/Ctrl+点击在右侧打开）", { path: fileRef.rawPath })
@@ -1466,6 +1467,7 @@ function MarkdownImage({ src, alt }: ComponentPropsWithoutRef<"img">) {
       <>
         <button
           type="button"
+          data-markdown-file-path={fileRef.rawPath}
           title={msg("预览图片 {path}（⌘/Ctrl+点击在右侧打开）", { path: fileRef.rawPath })}
           onClick={(event) => {
             event.preventDefault();
@@ -1514,6 +1516,7 @@ function MarkdownCode({ className, children, ...props }: ComponentPropsWithoutRe
         <code
           role="button"
           tabIndex={0}
+          data-markdown-file-path={fileRef.rawPath}
           title={
             isImage
               ? msg("预览图片 {path}（⌘/Ctrl+点击在右侧打开）", { path: fileRef.rawPath })

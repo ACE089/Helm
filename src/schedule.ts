@@ -1,13 +1,14 @@
 import type { UiMode } from "./bridge/types";
+import type { MisfirePolicy, OverlapPolicy } from "./cloud/types";
 import type { AttachmentItem } from "./chat/composer-model";
 import { ACP_TURBO_MODE, hasCapability, isHarnessId, type HarnessId } from "./harness";
 import { msg } from "./locale";
 
 export type ScheduleRule =
-  | { frequency: "once"; at: number }
-  | { frequency: "daily"; time: string }
-  | { frequency: "weekly"; time: string; weekdays: number[] }
-  | { frequency: "monthly"; time: string; day: number };
+  | { frequency: "once"; at: number; timezone?: string; misfirePolicy?: MisfirePolicy; overlapPolicy?: OverlapPolicy }
+  | { frequency: "daily"; time: string; timezone?: string; misfirePolicy?: MisfirePolicy; overlapPolicy?: OverlapPolicy }
+  | { frequency: "weekly"; time: string; weekdays: number[]; timezone?: string; misfirePolicy?: MisfirePolicy; overlapPolicy?: OverlapPolicy }
+  | { frequency: "monthly"; time: string; day: number; timezone?: string; misfirePolicy?: MisfirePolicy; overlapPolicy?: OverlapPolicy };
 
 export interface ScheduleRuntime {
   harness: HarnessId;
@@ -145,6 +146,20 @@ export function dueAt(plan: ScheduledMessage): number | null {
 
 export function supportsScheduling(harness: unknown): harness is HarnessId {
   return isHarnessId(harness);
+}
+
+/**
+ * Antigravity is strictly user-initiated and forbidden in unattended remote
+ * background workflows or automated commit-message generation (AGENTS.md §4.7).
+ */
+export function supportsRemoteBackgroundWorkflow(harness: unknown): harness is Exclude<HarnessId, "antigravity"> {
+  return isHarnessId(harness) && harness !== "antigravity";
+}
+
+export function isRemoteWorkflowRuntimeAllowed(runtime: Pick<ScheduleRuntime, "harness" | "mode" | "acpConfig">): boolean {
+  if (!supportsRemoteBackgroundWorkflow(runtime.harness)) return false;
+  if (unrestrictedSchedule(runtime)) return false;
+  return true;
 }
 
 function validAttachment(item: AttachmentItem): boolean {

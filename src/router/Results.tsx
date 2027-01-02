@@ -4,6 +4,7 @@ import { attachmentDisplayLabel } from "../chat/composer-model";
 import { harnessLabel, type HarnessId } from "../harness";
 import { msg, useUiLanguage } from "../locale";
 import { useReviewStore } from "../review/store";
+import { Alert } from "../ui/Alert";
 import {
   HarnessIcon,
   IconAlertCircle,
@@ -326,13 +327,15 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
         )}
         {job.result && (
           isError ? (
-            <p className={detail
-              ? prose + " mt-2.5 flex items-start gap-1.5 rounded-lg bg-danger-soft/70 px-3 py-2 text-ui-xs text-danger"
-              : "mt-1.5 line-clamp-2 text-ui-xs text-danger"
-            }>
-              {detail && <IconAlertCircle size={13} className="mt-[2px] shrink-0" />}
-              <span>{job.result}</span>
-            </p>
+            detail ? (
+              <Alert variant="accent" tone="danger" compact role="alert" className={prose + " mt-2.5"}>
+                {job.result}
+              </Alert>
+            ) : (
+              <p className="mt-1.5 line-clamp-2 text-ui-xs text-danger">
+                <span>{job.result}</span>
+              </p>
+            )
           ) : (
             <div className={detail ? "mt-2.5 border-t border-line/70 pt-2.5" : "router-result-preview mt-1.5 text-ui-sm text-muted"}>
               <RouterMarkdown text={job.result} />
@@ -578,10 +581,9 @@ export const ConversationRow = memo(function ConversationRow({ row }: { row: Exc
       )}
       <Answer row={row} />
       {row.error && (
-        <p className="flex items-start gap-1.5 break-all rounded-lg bg-danger-soft/70 px-3 py-2 text-ui-xs text-danger">
-          <IconAlertCircle size={13} className="mt-[2px] shrink-0" />
-          <span>{row.error === "上次对话已中断" ? msg("上次对话已中断") : row.error}</span>
-        </p>
+        <Alert variant="accent" tone="danger" compact role="alert" className="break-all">
+          {row.error === "上次对话已中断" ? msg("上次对话已中断") : row.error}
+        </Alert>
       )}
       {row.summaryOf && (
         <div>

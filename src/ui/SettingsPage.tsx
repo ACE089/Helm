@@ -53,6 +53,7 @@ import {
   IconSparkles,
   IconX,
 } from "./Icons";
+import { Alert } from "./Alert";
 import { acpModePresentation, PermissionModeIcon } from "./PermissionModeIcon";
 import { PillMenu, type PillOption } from "./PillMenu";
 import { SHORTCUTS, shortcutLabel } from "./shortcuts";
@@ -1777,13 +1778,10 @@ export function SettingsPage() {
                 </SettingCard>
 
                 {provider && provider.drift.length > 0 && (
-                  <div className="flex items-start gap-2.5 rounded-[12px] border border-warn/30 bg-warn/10 px-4 py-3 text-[12.5px] text-warn">
-                    <IconAlertCircle size={16} className="mt-0.5 shrink-0" />
-                    <div>
-                      {msg("检测到当前 Claude 配置目录下的")} <code className="font-mono">settings.json</code> {msg("中的")}{" "}
-                      {provider.drift.join("、")} {msg("与当前配置不一致，建议在配置管理中重新应用或恢复。")}
-                    </div>
-                  </div>
+                  <Alert variant="card" tone="warn" compact role="status">
+                    {msg("检测到当前 Claude 配置目录下的")} <code className="font-mono text-ink-strong">settings.json</code> {msg("中的")}{" "}
+                    {provider.drift.join("、")} {msg("与当前配置不一致，建议在配置管理中重新应用或恢复。")}
+                  </Alert>
                 )}
               </div>
             )}

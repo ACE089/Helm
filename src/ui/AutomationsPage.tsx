@@ -16,6 +16,7 @@ import {
   type AutomationRunStatus,
   type SkillTargetHost,
 } from "../bridge";
+import { Alert } from "./Alert";
 import { useApp } from "../app-store";
 import {
   activeWorkspaceCwd,
@@ -39,7 +40,6 @@ import { AutomationSkillCard } from "./BuiltinSkills";
 import { writeClipboardText } from "./clipboard";
 import {
   IconAlertCircle,
-  IconAlertTriangle,
   IconArrowLeft,
   IconCheck,
   IconCheckCircle,
@@ -1227,55 +1227,50 @@ export function AutomationsPage() {
 
                 {/* Trust Review Banner */}
                 {!selected.error && selected.trust !== "trusted" && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn/30 bg-warn-soft/55 px-4 py-3">
-                    <div className="flex min-w-0 flex-1 items-start gap-2.5 text-ui text-ink">
-                      <IconAlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
-                      <div className="min-w-0">
-                        <div className="font-medium">
-                          {selected.trust === "changed"
-                            ? msg("脚本文件已在外部修改，运行前请重新确认命令")
-                            : selected.origin === "agent"
-                              ? msg("这个脚本由 AI 创建，运行前请确认命令")
-                              : msg("这个脚本来自仓库或外部文件，运行前请确认命令")}
-                        </div>
-                        <div className="mt-0.5 break-all font-mono text-ui-sm text-muted">
-                          {selected.file}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
+                  <Alert
+                    variant="card"
+                    tone="warn"
+                    role="status"
+                    title={
+                      selected.trust === "changed"
+                        ? msg("脚本文件已在外部修改，运行前请重新确认命令")
+                        : selected.origin === "agent"
+                          ? msg("这个脚本由 AI 创建，运行前请确认命令")
+                          : msg("这个脚本来自仓库或外部文件，运行前请确认命令")
+                    }
+                    meta={selected.file}
+                    actions={
                       <button
                         type="button"
                         onClick={() => void useAutomations.getState().trust(selected.id)}
-                        className="automation-action bg-canvas text-ink"
+                        className="helm-alert-btn helm-alert-btn-primary"
                       >
                         {msg("信任")}
                       </button>
-                    </div>
-                  </div>
+                    }
+                  />
                 )}
 
                 {/* Error Banner for Malformed File */}
                 {selected.error && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-danger/30 bg-danger/10 px-4 py-3">
-                    <div className="flex min-w-0 flex-1 items-start gap-2.5 text-ui text-danger">
-                      <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
-                      <div className="min-w-0">
-                        <div className="font-medium">{msg("定义文件无法读取")}</div>
-                        <div className="mt-0.5 break-words text-ui-sm">{selected.error}</div>
-                        <div className="mt-0.5 break-all font-mono text-ui-sm opacity-80">
-                          {selected.file}
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => openDefinitionFile(selected)}
-                      className="automation-action bg-canvas text-ink"
-                    >
-                      {msg("打开文件")}
-                    </button>
-                  </div>
+                  <Alert
+                    variant="card"
+                    tone="danger"
+                    role="alert"
+                    title={msg("定义文件无法读取")}
+                    meta={selected.file}
+                    actions={
+                      <button
+                        type="button"
+                        onClick={() => openDefinitionFile(selected)}
+                        className="helm-alert-btn"
+                      >
+                        {msg("打开文件")}
+                      </button>
+                    }
+                  >
+                    {selected.error}
+                  </Alert>
                 )}
 
                 {selected.command && (

@@ -43,6 +43,15 @@ import {
 import { KbdChip } from "./ReviewVisuals";
 import { highlightCodeLines, highlightContainerClass } from "./syntax-highlight";
 
+export interface MergeConflictSource {
+  read: (path: string) => Promise<MergeConflict | null>;
+  resolve: (path: string, version: string, result: MergeResolution) => Promise<void>;
+  pendingPaths?: string[];
+  backLabel?: string;
+  resolvedToast?: string;
+  hideAskAi?: boolean;
+}
+
 interface Props {
   cwd: string;
   repo: RepoSummary;
@@ -53,6 +62,7 @@ interface Props {
   refresh: () => Promise<void>;
   busy: boolean;
   setBusy: (busy: boolean) => void;
+  conflictSource?: MergeConflictSource;
 }
 
 function splitPath(fullPath: string): { name: string; dir: string } {
@@ -224,8 +234,14 @@ function FilePickerPopover({
 
 export function MergeEditor(props: Props) {
   useUiLanguage();
-  const { repo, path, open, close, busy, ask } = props;
-  const pending = conflicts(repo);
+  const { repo, path, open, close, busy, ask, conflictSource } = props;
+  const pending = useMemo(
+    () =>
+      conflictSource?.pendingPaths
+        ? conflictSource.pendingPaths.map((p) => ({ path: p, worktreeHash: undefined as string | undefined }))
+        : conflicts(repo),
+    [conflictSource?.pendingPaths, repo],
+  );
   const [initial] = useState(() => pending.map((f) => f.path));
   const paths = [...new Set([...initial, ...pending.map((f) => f.path)])];
   const pendingSet = useMemo(() => new Set(pending.map((f) => f.path)), [pending]);
@@ -237,8 +253,10 @@ export function MergeEditor(props: Props) {
   useEffect(() => {
     let active = true;
     if (!current) return;
-    bridge
-      .gitMerge(props.cwd, repo.relPath, { kind: "read", path })
+    const loader = conflictSource
+      ? conflictSource.read(path)
+      : bridge.gitMerge(props.cwd, repo.relPath, { kind: "read", path });
+    loader
       .then((data) => {
         if (active && data) {
           setLoaded((previous) =>
@@ -254,7 +272,7 @@ export function MergeEditor(props: Props) {
     return () => {
       active = false;
     };
-  }, [props.cwd, repo.relPath, path, current?.worktreeHash, !!current, repo.indexStamp, reload]);
+  }, [props.cwd, repo.relPath, path, current?.worktreeHash, !!current, repo.indexStamp, reload, conflictSource]);
 
   const selected = loaded?.path === path ? loaded : null;
   const resolvedCount = paths.length - pending.length;
@@ -265,7 +283,7 @@ export function MergeEditor(props: Props) {
       <header className="merge-header" data-tauri-drag-region>
         <button type="button" className="merge-ghost" disabled={busy} onClick={close}>
           <IconArrowLeft size={14} />
-          {msg("返回改动")}
+          {conflictSource?.backLabel ?? msg("返回改动")}
         </button>
 
         <span className="merge-divider-v" aria-hidden="true" />
@@ -302,7 +320,7 @@ export function MergeEditor(props: Props) {
           <IconRefresh size={14} />
         </button>
 
-        {current && (
+        {current && !conflictSource?.hideAskAi && (
           <>
             <span className="merge-divider-v" aria-hidden="true" />
             <button
@@ -1197,7 +1215,9 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
   const past = useRef<Edit[][]>([]);
   const future = useRef<Edit[][]>([]);
   const area = useRef<HTMLDivElement>(null);
-  const next = conflicts(repo).find((f) => f.path !== path);
+  const nextPath = props.conflictSource?.pendingPaths
+    ? props.conflictSource.pendingPaths.find((p) => p !== path)
+    : conflicts(repo).find((f) => f.path !== path)?.path;
   const eol = file.working?.includes("\r\n") ? "\r\n" : "\n";
   const isMergeHead = Boolean(repo.mergeHead);
   const special = file.binary || !file.hasOurs || !file.hasTheirs;
@@ -1324,21 +1344,26 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
     setBusy(true);
     setError("");
     try {
-      await bridge.gitMerge(cwd, repo.relPath, {
-        kind: "resolve",
-        path,
-        version: file.version,
-        result,
-      });
+      if (props.conflictSource) {
+        await props.conflictSource.resolve(path, file.version, result);
+      } else {
+        await bridge.gitMerge(cwd, repo.relPath, {
+          kind: "resolve",
+          path,
+          version: file.version,
+          result,
+        });
+      }
       drafts.delete(key);
-      if (next) open(next.path);
+      if (nextPath) open(nextPath);
       else {
         setBusy(false);
         close();
         useApp
           .getState()
           .showToast(
-            isMergeHead ? msg("冲突已解决，等待确认合并") : msg("冲突已解决，文件已暂存"),
+            props.conflictSource?.resolvedToast ??
+              (isMergeHead ? msg("冲突已解决，等待确认合并") : msg("冲突已解决，文件已暂存")),
             "info",
           );
       }
@@ -1711,7 +1736,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
           ) : (
             <IconCheck size={13} />
           )}
-          {busy ? msg("正在暂存…") : next ? msg("应用并下一个") : msg("应用并返回改动")}
+          {busy ? msg("正在暂存…") : nextPath ? msg("应用并下一个") : msg("应用并返回改动")}
         </button>
       </footer>
     </div>

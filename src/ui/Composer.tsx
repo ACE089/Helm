@@ -1,3 +1,4 @@
+import { Alert } from "./Alert";
 import { MenuPresence } from "./MenuPresence";
 import { AcpOptionPill } from "./AcpOptionPill";
 import { ScheduleEditor } from "./ScheduleEditor";
@@ -3820,40 +3821,44 @@ export function Composer({
     >
       {/* Guard locked strip */}
       {!canLaunch && (
-        <div className="flex items-center justify-between gap-3 rounded-[12px] border border-warn/30 bg-warn-soft px-3.5 py-2 text-ui-sm">
-          <div className="flex min-w-0 items-center gap-2 text-warn">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-warn" />
-            <span className="truncate">{lockReason}</span>
-          </div>
-          {acpTab ? (
-            <button
-              type="button"
-              disabled={detectingHarnesses}
-              onClick={() => isPluginId(tab.harness)
-                ? useApp.getState().setSettingsOpen(true, "harness-plugins")
-                : void useApp.getState().refreshEnvironments()}
-              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-60"
-            >
-              {isPluginId(tab.harness) ? msg("管理插件") : detectingHarnesses ? msg("检测中…") : msg("重新检测")}
-            </button>
-          ) : claudeAction === "open-guard" ? (
-            <button
-              type="button"
-              onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => showToast(error.message ?? String(error), "warn"))}
-              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
-            >
-              {msg("打开 ClaudeGuard")}
-            </button>
-          ) : claudeAction === "claude-settings" ? (
-            <button
-              type="button"
-              onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
-              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
-            >
-              {msg("打开 Claude 设置")}
-            </button>
-          ) : null}
-        </div>
+        <Alert
+          variant="banner"
+          tone="warn"
+          indicator="dot"
+          role="status"
+          actions={
+            acpTab ? (
+              <button
+                type="button"
+                disabled={detectingHarnesses}
+                onClick={() => isPluginId(tab.harness)
+                  ? useApp.getState().setSettingsOpen(true, "harness-plugins")
+                  : void useApp.getState().refreshEnvironments()}
+                className="helm-alert-btn"
+              >
+                {isPluginId(tab.harness) ? msg("管理插件") : detectingHarnesses ? msg("检测中…") : msg("重新检测")}
+              </button>
+            ) : claudeAction === "open-guard" ? (
+              <button
+                type="button"
+                onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => showToast(error.message ?? String(error), "warn"))}
+                className="helm-alert-btn helm-alert-btn-primary"
+              >
+                {msg("打开 ClaudeGuard")}
+              </button>
+            ) : claudeAction === "claude-settings" ? (
+              <button
+                type="button"
+                onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
+                className="helm-alert-btn"
+              >
+                {msg("打开 Claude 设置")}
+              </button>
+            ) : undefined
+          }
+        >
+          <span className="block truncate">{lockReason}</span>
+        </Alert>
       )}
 
       {/* Queued follow-up messages */}

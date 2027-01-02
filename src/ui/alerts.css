@@ -1,0 +1,543 @@
+/* ============================================================================
+   Module-tailored Alert & Notice Surfaces
+   - card:   Untitled UI layered neutral card + semantic halo icon badge
+             (Automations, Settings, Plugins, Auth, Cloud decision/host cards)
+   - banner: coss + Geist Project Banner / docked lock strip
+             (Chat/SideChat lock bars, Cloud blocking banners)
+   - inline: coss / Origin lightweight neutral callout
+             (Cloud contextual notes, Workflow inspector, Form helper notes)
+   - strip:  GitHub Primer edge-to-edge slim pane bar
+             (Files, Diff, Review, Merge high-density panels)
+   - accent: IBM Carbon 3px left-accent bar short note
+             (Git/Merge dialogs, stacked diagnostics, inline panel errors)
+   ============================================================================ */
+
+.helm-alert {
+  --alert-accent: var(--muted);
+  --alert-soft: var(--hover);
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  color: var(--ink);
+  user-select: text;
+}
+
+.helm-alert[data-tone="warn"] {
+  --alert-accent: var(--warn);
+  --alert-soft: var(--warn-soft);
+}
+
+.helm-alert[data-tone="danger"] {
+  --alert-accent: var(--danger);
+  --alert-soft: var(--danger-soft);
+}
+
+.helm-alert[data-tone="info"] {
+  --alert-accent: var(--blue);
+  --alert-soft: var(--blue-soft);
+}
+
+.helm-alert[data-tone="ok"] {
+  --alert-accent: var(--ok);
+  --alert-soft: var(--ok-soft);
+}
+
+.helm-alert[data-tone="neutral"] {
+  --alert-accent: var(--muted);
+  --alert-soft: var(--hover);
+}
+
+/* --- Direction E: Untitled UI Layered Action Card --- */
+
+.helm-alert--card {
+  --sq-r: 14px;
+  gap: 13px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line-default);
+  background: var(--canvas);
+  box-shadow:
+    0 1px 2px rgb(17 24 39 / 0.04),
+    0 2px 6px rgb(17 24 39 / 0.02);
+  font-size: var(--ui-size);
+  line-height: 1.5;
+  animation: helm-alert-card-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+[data-theme="dark"] .helm-alert--card {
+  background: var(--surface-2);
+  border-color: var(--line-default);
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 0.24),
+    0 4px 12px rgb(0 0 0 / 0.14);
+}
+
+.helm-alert--card.is-compact {
+  --sq-r: 12px;
+  gap: 11px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  font-size: calc(var(--ui-size) - 1px);
+}
+
+/* Concentric double-ring outline badge (Untitled UI) with GPU-composited motion */
+.helm-alert-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  margin-top: 1px;
+  color: var(--alert-accent);
+  isolation: isolate;
+}
+
+.helm-alert--card.is-compact .helm-alert-badge {
+  width: 30px;
+  height: 30px;
+}
+
+.helm-alert-badge-glyph {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: helm-alert-glyph-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.helm-alert-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  pointer-events: none;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease;
+}
+
+.helm-alert-ring--inner {
+  inset: 4px;
+  border: 1.5px solid color-mix(in srgb, var(--alert-accent) 30%, transparent);
+  background: color-mix(in srgb, var(--alert-accent) 4%, transparent);
+  animation: helm-alert-ring-in 320ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+}
+
+.helm-alert-ring--outer {
+  inset: 0;
+  border: 1.5px solid color-mix(in srgb, var(--alert-accent) 13%, transparent);
+  animation: helm-alert-ring-in 380ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
+}
+
+.helm-alert-ring--pulse {
+  inset: 2px;
+  border: 1.5px solid color-mix(in srgb, var(--alert-accent) 34%, transparent);
+  opacity: 0;
+}
+
+.helm-alert--card[data-tone="warn"] .helm-alert-ring--pulse,
+.helm-alert--card[data-tone="danger"] .helm-alert-ring--pulse {
+  animation: helm-alert-ring-ripple 1100ms cubic-bezier(0.16, 1, 0.3, 1) 180ms 2 both;
+}
+
+.helm-alert--card:hover .helm-alert-badge-glyph {
+  transform: scale(1.06);
+}
+
+.helm-alert--card:hover .helm-alert-ring--inner {
+  transform: scale(1.04);
+}
+
+.helm-alert--card:hover .helm-alert-ring--outer {
+  transform: scale(1.09);
+}
+
+[data-theme="dark"] .helm-alert-ring--inner {
+  border-color: color-mix(in srgb, var(--alert-accent) 36%, transparent);
+  background: color-mix(in srgb, var(--alert-accent) 7%, transparent);
+}
+
+[data-theme="dark"] .helm-alert-ring--outer {
+  border-color: color-mix(in srgb, var(--alert-accent) 17%, transparent);
+}
+
+@keyframes helm-alert-card-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes helm-alert-glyph-in {
+  from {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes helm-alert-ring-in {
+  from {
+    opacity: 0;
+    transform: scale(0.76);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes helm-alert-ring-ripple {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.94);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.34);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .helm-alert--card,
+  .helm-alert-badge-glyph,
+  .helm-alert-ring--inner,
+  .helm-alert-ring--outer,
+  .helm-alert-ring--pulse {
+    animation: none !important;
+    transition: none !important;
+  }
+  .helm-alert--card:hover .helm-alert-badge-glyph,
+  .helm-alert--card:hover .helm-alert-ring--inner,
+  .helm-alert--card:hover .helm-alert-ring--outer {
+    transform: none;
+  }
+}
+
+/* --- Direction A + B: coss / Geist Project Banner & Docked Strip --- */
+
+.helm-alert--banner {
+  --sq-r: 12px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--alert-accent) 26%, var(--line-default));
+  background: color-mix(in srgb, var(--alert-accent) 4%, var(--canvas));
+  box-shadow: 0 1px 2px rgb(17 24 39 / 0.03);
+  font-size: calc(var(--ui-size) - 0.5px);
+  line-height: 1.45;
+}
+
+[data-theme="dark"] .helm-alert--banner {
+  border-color: color-mix(in srgb, var(--alert-accent) 30%, var(--line-default));
+  background: color-mix(in srgb, var(--alert-accent) 8.5%, var(--surface));
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.22);
+}
+
+.helm-alert--banner.is-compact {
+  --sq-r: 10px;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: calc(var(--ui-size) - 1.5px);
+}
+
+/* --- Direction A: coss / Origin Lightweight Neutral Inline Callout --- */
+
+.helm-alert--inline {
+  --sq-r: 10px;
+  gap: 9px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--alert-accent) 18%, var(--line));
+  background: color-mix(in srgb, var(--alert-accent) 3%, var(--surface));
+  font-size: calc(var(--ui-size) - 1px);
+  line-height: 1.5;
+}
+
+.helm-alert--inline[data-tone="neutral"] {
+  border-color: var(--line);
+  background: var(--surface);
+}
+
+[data-theme="dark"] .helm-alert--inline {
+  border-color: color-mix(in srgb, var(--alert-accent) 22%, var(--line));
+  background: color-mix(in srgb, var(--alert-accent) 6.5%, var(--surface));
+}
+
+[data-theme="dark"] .helm-alert--inline[data-tone="neutral"] {
+  border-color: var(--line);
+  background: var(--surface);
+}
+
+.helm-alert--inline.is-compact {
+  --sq-r: 8px;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: calc(var(--ui-size) - 1.5px);
+  line-height: 1.45;
+}
+
+/* --- Direction C1: GitHub Primer Edge-to-Edge Slim Strip --- */
+
+.helm-alert--strip {
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--alert-accent) 5.5%, var(--surface));
+  font-size: calc(var(--ui-size) - 1.5px);
+  line-height: 1.45;
+}
+
+[data-theme="dark"] .helm-alert--strip {
+  background: color-mix(in srgb, var(--alert-accent) 10%, var(--surface));
+}
+
+.helm-alert--strip[data-edge="bottom"] {
+  border-bottom: 1px solid color-mix(in srgb, var(--alert-accent) 20%, var(--line));
+}
+
+.helm-alert--strip[data-edge="top"] {
+  border-top: 1px solid color-mix(in srgb, var(--alert-accent) 20%, var(--line));
+}
+
+/* --- Direction C2: IBM Carbon 3px Left-Accent Short Note --- */
+
+.helm-alert--accent {
+  --sq-r: 8px;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--alert-accent) 3.5%, var(--surface));
+  box-shadow: inset 3px 0 0 var(--alert-accent);
+  font-size: calc(var(--ui-size) - 1px);
+  line-height: 1.45;
+}
+
+.helm-alert--accent[data-tone="neutral"] {
+  background: var(--surface);
+  box-shadow: inset 3px 0 0 var(--line-strong);
+}
+
+[data-theme="dark"] .helm-alert--accent {
+  background: color-mix(in srgb, var(--alert-accent) 7.5%, var(--surface));
+  border-color: var(--line);
+}
+
+[data-theme="dark"] .helm-alert--accent[data-tone="neutral"] {
+  background: var(--surface);
+}
+
+.helm-alert--accent.is-compact {
+  gap: 7px;
+  padding: 6px 9px 6px 11px;
+  font-size: calc(var(--ui-size) - 1.5px);
+}
+
+/* --- Internal Anatomy --- */
+
+.helm-alert-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--alert-accent);
+  margin-top: 2px;
+}
+
+.helm-alert--banner .helm-alert-icon {
+  margin-top: 0;
+}
+
+.helm-alert-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background: var(--alert-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--alert-accent) 18%, transparent);
+}
+
+.helm-alert-main {
+  display: flex;
+  flex: 1 1 0%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  min-width: 0;
+}
+
+.helm-alert--card .helm-alert-main {
+  align-items: center;
+}
+
+.helm-alert--inline .helm-alert-main,
+.helm-alert--accent .helm-alert-main,
+.helm-alert--strip .helm-alert-main {
+  gap: 6px 10px;
+}
+
+.helm-alert-body {
+  min-width: 0;
+  flex: 1 1 180px;
+  overflow-wrap: anywhere;
+}
+
+.helm-alert-title {
+  font-weight: 600;
+  color: var(--ink-strong);
+  line-height: 1.4;
+}
+
+.helm-alert-text {
+  color: var(--ink);
+}
+
+.helm-alert-title + .helm-alert-text {
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.helm-alert--card .helm-alert-title {
+  font-size: var(--ui-size);
+}
+
+.helm-alert--card .helm-alert-title + .helm-alert-text {
+  font-size: calc(var(--ui-size) - 1px);
+}
+
+.helm-alert-meta {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: calc(var(--ui-size) - 2px);
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.helm-alert-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.helm-alert-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin: -1px -4px -1px 2px;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.helm-alert-dismiss:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.helm-alert-dismiss:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--blue) 65%, transparent);
+  outline-offset: -1px;
+}
+
+/* Shared compact alert action buttons */
+
+.helm-alert-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-default);
+  background: var(--canvas);
+  color: var(--ink);
+  font-size: calc(var(--ui-size) - 1px);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.helm-alert-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+
+.helm-alert-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.helm-alert-btn-primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.helm-alert-btn-primary:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: transparent;
+  opacity: 0.9;
+}
+
+.helm-alert-btn-ghost {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: calc(var(--ui-size) - 1.5px);
+}
+
+.helm-alert-btn-ghost:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: transparent;
+}
+
+.helm-alert-btn-danger {
+  border-color: transparent;
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.helm-alert-btn-danger:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: transparent;
+  opacity: 0.9;
+}
+
+.helm-alert--strip .helm-alert-btn {
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: calc(var(--ui-size) - 1.5px);
+}
+
+@supports (corner-shape: superellipse(1.7)) {
+  .helm-alert--card,
+  .helm-alert--banner,
+  .helm-alert--inline,
+  .helm-alert--accent {
+    corner-shape: superellipse(1.7);
+  }
+}

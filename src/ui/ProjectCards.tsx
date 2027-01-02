@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { msg } from "../locale";
 import { applyPreviewOrder, projectNameOf } from "../sidebar-order";
 import { startGridReorderDrag, useGridReorderMotion } from "./grid-drag";
-import { IconArchive, IconChevronDown, IconEdit, IconGitBranch, IconLayers, IconMoreHorizontal, IconPlus, IconSideChat, IconTrash } from "./Icons";
+import { IconArchive, IconArrowLeftRight, IconChevronDown, IconCloud, IconCloudUpload, IconEdit, IconGitBranch, IconLayers, IconMoreHorizontal, IconPlus, IconSideChat, IconTrash } from "./Icons";
 import { avatarImage, firstCharacter, loadProjectAvatar, projectInitial, saveProjectAvatar, type ProjectAvatar } from "./project-avatar";
 import { visibleProjectCards, type ProjectCard } from "./sidebar-cards";
 import { useBoundedPopover } from "./use-bounded-popover";
@@ -157,13 +157,14 @@ function CardFaceContent({ card, name, avatar }: {
   </>;
 }
 
-function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onRemove, outerRef, draggable, onPointerDragStart }: {
+function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onCloudAction, onRemove, outerRef, draggable, onPointerDragStart }: {
   card: ProjectCard;
   name: string;
   selected: boolean;
   onSelect: () => void;
   onNewChat: (cwd: string) => void;
   onCreateWorktree?: (cwd: string) => void;
+  onCloudAction?: (cwd: string, action: "continueInCloud" | "compare" | "open") => void;
   onRemove?: (cwd: string) => void;
   outerRef?: (el: HTMLDivElement | null) => void;
   draggable?: boolean;
@@ -256,6 +257,21 @@ function Card({ card, name, selected, onSelect, onNewChat, onCreateWorktree, onR
         {onCreateWorktree && <button type="button" role="menuitem" className="menu-option" onClick={() => onCreateWorktree(cwd)}>
           <IconGitBranch size={14} />{msg("新建 Worktree 空间")}
         </button>}
+        {onCloudAction && (
+          <>
+            <div className="my-0.5 border-t border-line" />
+            <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "continueInCloud")}>
+              <IconCloudUpload size={14} />{msg("在云端继续")}
+            </button>
+            <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "compare")}>
+              <IconArrowLeftRight size={14} />{msg("对比两端")}
+            </button>
+            <button type="button" role="menuitem" className="menu-option" onClick={() => onCloudAction(cwd, "open")}>
+              <IconCloud size={14} />{msg("打开云端工作区")}
+            </button>
+            <div className="my-0.5 border-t border-line" />
+          </>
+        )}
         <button type="button" role="menuitem" className="menu-option" onClick={() => setEditing(true)}>
           <IconEdit size={14} />{msg("编辑头像")}
         </button>
@@ -288,6 +304,7 @@ export function ProjectCards({
   projectLabel,
   onNewChat,
   onCreateWorktree,
+  onCloudAction,
   removable,
   onRemove,
   canReorder = false,
@@ -300,6 +317,7 @@ export function ProjectCards({
   projectLabel: (cwd: string) => string;
   onNewChat: (cwd: string) => void;
   onCreateWorktree?: (cwd: string) => void;
+  onCloudAction?: (cwd: string, action: "continueInCloud" | "compare" | "open") => void;
   removable: ReadonlySet<string>;
   onRemove: (cwd: string) => void;
   canReorder?: boolean;
@@ -433,6 +451,7 @@ export function ProjectCards({
           onPointerDragStart={(event, el) => startCardDrag(card, event, el)}
           onNewChat={onNewChat}
           onCreateWorktree={card.cwd ? onCreateWorktree : undefined}
+          onCloudAction={card.cwd ? onCloudAction : undefined}
           onRemove={card.cwd && removable.has(card.cwd) ? onRemove : undefined}
           selected={selectedId === card.id}
           onSelect={() => onSelect(card.id || null)} />;

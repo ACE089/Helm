@@ -4,6 +4,56 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { localizeBackendError, localizeBackendMessage } from "./localize";
 import type {
+  AgentConfigApplyRequest,
+  AgentConfigPreview,
+  AgentConfigScope,
+  AgentConfigStatus,
+  AgentLoginStartResult,
+  ApprovalRequest,
+  ApprovalResponseRequest,
+  ApprovalResponseResult,
+  ApprovalStatus,
+  CloudHost,
+  CloudHostInput,
+  CloudHostPatch,
+  CloudHostStatusEvent,
+  DiscoveredRemoteRepo,
+  HostDoctorReport,
+  HostId,
+  PollEventsResult,
+  ProjectId,
+  RemoteAgentId,
+  RequestId,
+  RequestReceipt,
+  RestorePointId,
+  RetryPartialPushRequest,
+  RunId,
+  RunReport,
+  RunSummary,
+  RunWorkflowRequest,
+  SequencedCloudEvent,
+  SyncApplyRequest,
+  SyncApplyResult,
+  SyncComparison,
+  SyncDiffItem,
+  SyncDirection,
+  SyncOpenWorktreeRequest,
+  SyncOpenWorktreeResult,
+  SyncPreviewRequest,
+  SyncPreviewResult,
+  SyncResolveConflictRequest,
+  SyncRestorePoint,
+  WorkflowDraft,
+  WorkflowId,
+  WorkflowRecord,
+  WorkflowTemplateId,
+  WorkflowValidationResult,
+  WorkspaceCopy,
+  WorkspaceCopyId,
+  WorkspaceCreateRequest,
+  WorkspaceMappingPatch,
+} from "../cloud/types";
+import type {
   AuthStatus,
   Automation,
   AutomationProjectTarget,
@@ -618,5 +668,133 @@ export function createTauriBridge(): Bridge {
     setWindowMaterial: (glass, dark) => invoke<boolean>("set_window_material", { glass, dark }),
     setSleepPrevention: (runningTasks, scheduledMessages) =>
       invoke<void>("set_sleep_prevention", { runningTasks, scheduledMessages }),
+
+    // --- Cloud Hosts, Remote Agents, Workspaces, Sync, Workflows, Runs & Approvals ---
+    cloudListHosts: () =>
+      invoke<CloudHost[]>("cloud_list_hosts").then((rows) =>
+        rows.map((h) => ({ ...h, lastError: nullableMessage(h.lastError ?? null) })),
+      ),
+    cloudAddHost: (input: CloudHostInput) => invoke<CloudHost>("cloud_add_host", { input }),
+    cloudUpdateHost: (patch: CloudHostPatch) => invoke<CloudHost>("cloud_update_host", { patch }),
+    cloudRemoveHost: (hostId: HostId) => invoke<void>("cloud_remove_host", { hostId }),
+    cloudConnectHost: (hostId: HostId) => invoke<CloudHost>("cloud_connect_host", { hostId }),
+    cloudDisconnectHost: (hostId: HostId) => invoke<CloudHost>("cloud_disconnect_host", { hostId }),
+    cloudDoctorHost: (hostId: HostId) => invoke<HostDoctorReport>("cloud_doctor_host", { hostId }),
+
+    cloudAgentConfigStatus: (hostId: HostId, scope?: AgentConfigScope, projectId?: ProjectId | null) =>
+      invoke<AgentConfigStatus[]>("cloud_agent_config_status", {
+        hostId,
+        scope: scope ?? "host",
+        projectId: projectId ?? null,
+      }),
+    cloudAgentConfigPreview: (request: AgentConfigApplyRequest) =>
+      invoke<AgentConfigPreview>("cloud_agent_config_preview", { request }).then(localizeWithWarnings),
+    cloudAgentConfigApply: (request: AgentConfigApplyRequest) =>
+      invoke<AgentConfigStatus>("cloud_agent_config_apply", { request }),
+    cloudAgentRedetect: (hostId: HostId) =>
+      invoke<AgentConfigStatus[]>("cloud_agent_redetect", { hostId }),
+    cloudAgentLoginStart: (hostId: HostId, agent: RemoteAgentId) =>
+      invoke<AgentLoginStartResult>("cloud_agent_login_start", { hostId, agent }).then((res) => ({
+        ...res,
+        message: localizeBackendMessage(res.message),
+      })),
+
+    cloudListWorkspaces: (hostId?: HostId | null) =>
+      invoke<WorkspaceCopy[]>("cloud_list_workspaces", { hostId: hostId ?? null }),
+    cloudGetWorkspace: (workspaceCopyId: WorkspaceCopyId) =>
+      invoke<WorkspaceCopy | null>("cloud_get_workspace", { workspaceCopyId }),
+    cloudCreateWorkspace: (request: WorkspaceCreateRequest) =>
+      invoke<{ workspace: WorkspaceCopy; receipt: RequestReceipt }>("cloud_create_workspace", { request }),
+    cloudUpdateWorkspaceMappings: (patch: WorkspaceMappingPatch) =>
+      invoke<WorkspaceCopy>("cloud_update_workspace_mappings", { patch }),
+    cloudDeleteWorkspace: (workspaceCopyId: WorkspaceCopyId, force?: boolean) =>
+      invoke<void>("cloud_delete_workspace", { workspaceCopyId, force: force ?? false }),
+    cloudDiscoverRemoteRepos: (hostId: HostId, remotePath: string, maxDepth?: number) =>
+      invoke<DiscoveredRemoteRepo[]>("cloud_discover_remote_repos", {
+        hostId,
+        remotePath,
+        maxDepth: maxDepth ?? 2,
+      }),
+
+    cloudSyncCompare: (workspaceCopyId: WorkspaceCopyId, direction: SyncDirection) =>
+      invoke<SyncComparison>("cloud_sync_compare", { workspaceCopyId, direction }).then(localizeWithWarnings),
+    cloudSyncPreview: (request: SyncPreviewRequest) =>
+      invoke<SyncPreviewResult>("cloud_sync_preview", { request }).then(localizeWithWarnings),
+    cloudSyncApply: (request: SyncApplyRequest) =>
+      invoke<SyncApplyResult>("cloud_sync_apply", { request }).then(localizeWithWarnings),
+    cloudSyncResolveConflict: (request: SyncResolveConflictRequest) =>
+      invoke<SyncDiffItem>("cloud_sync_resolve_conflict", { request }),
+    cloudSyncListRestorePoints: (workspaceCopyId: WorkspaceCopyId) =>
+      invoke<SyncRestorePoint[]>("cloud_sync_list_restore_points", { workspaceCopyId }),
+    cloudSyncRestorePoint: (requestId: RequestId, workspaceCopyId: WorkspaceCopyId, restorePointId: RestorePointId) =>
+      invoke<SyncApplyResult>("cloud_sync_restore_point", { requestId, workspaceCopyId, restorePointId }).then(
+        localizeWithWarnings,
+      ),
+    cloudSyncOpenInLocalWorktree: (request: SyncOpenWorktreeRequest) =>
+      invoke<SyncOpenWorktreeResult>("cloud_sync_open_in_local_worktree", { request }).then(localizeWithWarnings),
+
+    cloudListWorkflows: (hostId?: HostId | null) =>
+      invoke<WorkflowRecord[]>("cloud_list_workflows", { hostId: hostId ?? null }),
+    cloudGetWorkflow: (workflowId: WorkflowId) =>
+      invoke<WorkflowRecord | null>("cloud_get_workflow", { workflowId }),
+    cloudCreateWorkflowFromTemplate: (args: {
+      templateId: WorkflowTemplateId;
+      hostId: HostId;
+      projectId?: ProjectId | null;
+      workspaceCopyId?: WorkspaceCopyId | null;
+      noGitMode?: boolean;
+      name?: string;
+    }) =>
+      invoke<WorkflowRecord>("cloud_create_workflow_from_template", {
+        templateId: args.templateId,
+        hostId: args.hostId,
+        projectId: args.projectId ?? null,
+        workspaceCopyId: args.workspaceCopyId ?? null,
+        noGitMode: args.noGitMode ?? false,
+        name: args.name ?? null,
+      }),
+    cloudSaveWorkflowDraft: (draft: WorkflowDraft) =>
+      invoke<WorkflowRecord>("cloud_save_workflow_draft", { draft }),
+    cloudValidateWorkflow: (draft: WorkflowDraft) =>
+      invoke<WorkflowValidationResult>("cloud_validate_workflow", { draft }),
+    cloudPublishWorkflow: (workflowId: WorkflowId, draftRevision: number) =>
+      invoke<WorkflowRecord>("cloud_publish_workflow", { workflowId, draftRevision }),
+    cloudToggleWorkflowEnabled: (workflowId: WorkflowId, enabled: boolean) =>
+      invoke<WorkflowRecord>("cloud_toggle_workflow_enabled", { workflowId, enabled }),
+    cloudDeleteWorkflow: (workflowId: WorkflowId) =>
+      invoke<void>("cloud_delete_workflow", { workflowId }),
+
+    cloudRunWorkflow: (request: RunWorkflowRequest) =>
+      invoke<{ run: RunSummary; receipt: RequestReceipt }>("cloud_run_workflow", { request }),
+    cloudCancelRun: (requestId: RequestId, runId: RunId) =>
+      invoke<RequestReceipt>("cloud_cancel_run", { requestId, runId }),
+    cloudListRuns: (filter?: { hostId?: HostId | null; workflowId?: WorkflowId | null }) =>
+      invoke<RunSummary[]>("cloud_list_runs", {
+        hostId: filter?.hostId ?? null,
+        workflowId: filter?.workflowId ?? null,
+      }),
+    cloudGetRunReport: (runId: RunId) =>
+      invoke<RunReport | null>("cloud_get_run_report", { runId }),
+    cloudRetryPartialPush: (request: RetryPartialPushRequest) =>
+      invoke<{ report: RunReport; receipt: RequestReceipt }>("cloud_retry_partial_push", { request }),
+    cloudReconcileRequest: (hostId: HostId, requestId: RequestId) =>
+      invoke<RequestReceipt>("cloud_reconcile_request", { hostId, requestId }),
+
+    cloudListApprovals: (filter?: { hostId?: HostId | null; status?: ApprovalStatus | null }) =>
+      invoke<ApprovalRequest[]>("cloud_list_approvals", {
+        hostId: filter?.hostId ?? null,
+        status: filter?.status ?? null,
+      }),
+    cloudRespondApproval: (request: ApprovalResponseRequest) =>
+      invoke<ApprovalResponseResult>("cloud_respond_approval", { request }),
+    cloudPollEvents: (hostId: HostId, sinceSeq: number, limit?: number) =>
+      invoke<PollEventsResult>("cloud_poll_events", { hostId, sinceSeq, limit: limit ?? 100 }),
+
+    onCloudHostStatus: (handler) =>
+      listen<CloudHostStatusEvent>("cloud-host-status", ({ payload }) =>
+        handler({ ...payload, lastError: nullableMessage(payload.lastError ?? null) }),
+      ),
+    onCloudEvent: (handler) =>
+      listen<SequencedCloudEvent>("cloud-event", ({ payload }) => handler(payload)),
   };
 }

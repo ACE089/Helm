@@ -6,7 +6,7 @@ import { RailTooltip } from "./RailTooltip";
 import { HoverHighlight } from "./SelectionMotion";
 import { shortcutLabel } from "./shortcuts";
 import { resolvePrimaryNewChatCwd, startPrimaryNewChat } from "./sidebar-new-chat";
-import { AutomationEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
+import { AutomationEntry, CloudEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 
 const railButton =
   "flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] text-muted transition-colors hover:bg-hover hover:text-ink";
@@ -104,6 +104,7 @@ export function SidebarRail() {
         <ScheduleEntry rail />
         <UsageEntry rail />
         <AutomationEntry rail />
+        <CloudEntry rail />
       </div>
 
       {/* Middle window drag spacer */}

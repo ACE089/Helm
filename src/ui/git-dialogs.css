@@ -257,27 +257,51 @@
 .git-note {
   display: flex;
   align-items: flex-start;
-  gap: 7px;
+  gap: 8px;
   border-radius: 8px;
-  padding: 8px 10px;
+  border: 1px solid var(--line);
+  padding: 8px 10px 8px 12px;
   font-size: 12px;
   line-height: 1.45;
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 
+.git-note svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
 .git-note-warn {
-  background: var(--warn-soft);
+  background: color-mix(in srgb, var(--warn) 4%, var(--surface));
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+
+.git-note-warn svg {
   color: var(--warn);
 }
 
 .git-note-error {
-  background: var(--danger-soft);
+  background: color-mix(in srgb, var(--danger) 4.5%, var(--surface));
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.git-note-error svg {
   color: var(--danger);
 }
 
 .git-note-info {
-  background: var(--hover);
+  background: var(--surface);
   color: var(--muted);
+  box-shadow: inset 3px 0 0 var(--line-strong);
+}
+
+[data-theme="dark"] .git-note-warn {
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+}
+
+[data-theme="dark"] .git-note-error {
+  background: color-mix(in srgb, var(--danger) 8.5%, var(--surface));
 }
 
 /* Anchored menus (branch list, pickers) */
@@ -528,13 +552,23 @@
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  margin-bottom: 3px;
+  margin-bottom: 4px;
   border-radius: 7px;
-  background: var(--warn-soft);
-  padding: 6px 8px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--warn) 4.5%, var(--surface));
+  box-shadow: inset 2.5px 0 0 var(--warn);
+  padding: 6px 8px 6px 10px;
   font-size: 11px;
   line-height: 1.4;
+  color: var(--ink);
+}
+
+.git-history-menu-warn svg {
   color: var(--warn);
+}
+
+[data-theme="dark"] .git-history-menu-warn {
+  background: color-mix(in srgb, var(--warn) 9%, var(--surface));
 }
 
 .git-history-menu-note {

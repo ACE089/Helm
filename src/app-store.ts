@@ -198,7 +198,9 @@ import {
 } from "./provider/model-catalog";
 import { createAbortError, isAbortError } from "./abort-error";
 import { disposeCommitGen } from "./git/commit-gen";
-import { normalizeGeneratedCommitMessage, resolveCommitGenModel } from "./git/commit-message";
+import { normalizeGeneratedCommitMessage, resolveCommitGenModel, resolveCommitRuntime } from "./git/commit-message";
+import type { CloudNavigationTarget, RemoteSessionMeta } from "./cloud/types";
+export { resolveCommitRuntime };
 import { resolveSessionKey, useReviewStore } from "./review/store";
 import {
   ARCHIVED_CARD_ID,
@@ -249,6 +251,7 @@ export interface TabState {
   acpConfig: Record<string, string>;
   acpSkipPermissions?: boolean;
   cwd: string;
+  remote?: RemoteSessionMeta;
   projectName: string;
   title: string | null;
   mode: UiMode;
@@ -654,12 +657,14 @@ export interface AppState {
   completedTasks: Record<string, CompletedTask>;
   tasksOpen: boolean;
   taskTarget?: string;
-  globalPage: 'tasks' | 'usage' | 'automations' | 'schedules';
+  globalPage: 'tasks' | 'usage' | 'automations' | 'schedules' | 'cloud';
   automationTarget?: string;
+  cloudTarget?: CloudNavigationTarget;
   showTasks: (target?:string) => void;
   showUsage: () => void;
   showSchedules: () => void;
   showAutomations: (target?: string) => void;
+  showCloud: (target?: CloudNavigationTarget) => void;
   leaveTasks: () => void;
   setTaskDraft: (tabId:string, draft:string) => void;
   setTaskDraftImages: (tabId: string, images: UserImage[]) => void;
@@ -1336,9 +1341,25 @@ export function commitRuntime(choice: CommitHarness, source: HarnessId): Harness
 }
 
 export function commitUnavailableReason(state: AppState, harness: HarnessId): string {
-  if (harness === "claude") return canLaunchClaude(state) ? "" : claudeUnavailableReason(state);
-  if (harness === "codex" || harness === "antigravity") return acpMissingReason(state, harness) ?? "";
-  return msg("请在实验性功能中选择提交信息运行环境");
+  const claudeOk = canLaunchClaude(state);
+  const codexErr = acpMissingReason(state, "codex");
+  const agyErr = acpMissingReason(state, "antigravity");
+  const resolved = resolveCommitRuntime({
+    choice: harness === "claude" || harness === "codex" || harness === "antigravity" ? harness : "auto",
+    sourceHarness: harness,
+    availability: {
+      claudeAvailable: claudeOk,
+      claudeUnavailableReason: claudeOk ? null : claudeUnavailableReason(state),
+      codexAvailable: codexErr === null,
+      codexUnavailableReason: codexErr,
+      antigravityAvailable: agyErr === null,
+      antigravityUnavailableReason: agyErr,
+    },
+  });
+  if (harness !== "claude" && harness !== "codex" && harness !== "antigravity") {
+    return msg("请在实验性功能中选择提交信息运行环境");
+  }
+  return resolved.unavailableReason ?? "";
 }
 
 export function canLaunchTab(state: AppState, tab: TabState): boolean {
@@ -4100,26 +4121,31 @@ export const useApp = create<AppState>((set, get) => {
     tasksOpen:false,
     globalPage:'tasks',
     automationTarget: undefined,
+    cloudTarget: undefined,
     showTasks: (taskTarget) => {
       blurActiveElementOnPageSwitch();
-      set({tasksOpen:true,globalPage:'tasks',taskTarget,automationTarget:undefined});
+      set({tasksOpen:true,globalPage:'tasks',taskTarget,automationTarget:undefined,cloudTarget:undefined});
     },
     showUsage: () => {
       blurActiveElementOnPageSwitch();
-      set({tasksOpen:true,globalPage:'usage',taskTarget:undefined,automationTarget:undefined});
+      set({tasksOpen:true,globalPage:'usage',taskTarget:undefined,automationTarget:undefined,cloudTarget:undefined});
     },
     showSchedules: () => {
       blurActiveElementOnPageSwitch();
-      set({tasksOpen:true,globalPage:'schedules',taskTarget:undefined,automationTarget:undefined});
+      set({tasksOpen:true,globalPage:'schedules',taskTarget:undefined,automationTarget:undefined,cloudTarget:undefined});
     },
     showAutomations: (automationTarget) => {
       blurActiveElementOnPageSwitch();
-      set({tasksOpen:true,globalPage:'automations',taskTarget:undefined,automationTarget});
+      set({tasksOpen:true,globalPage:'automations',taskTarget:undefined,automationTarget,cloudTarget:undefined});
+    },
+    showCloud: (cloudTarget) => {
+      blurActiveElementOnPageSwitch();
+      set({tasksOpen:true,globalPage:'cloud',taskTarget:undefined,automationTarget:undefined,cloudTarget});
     },
     leaveTasks: () => {
       blurActiveElementOnPageSwitch();
       set(state => ({
-        tasksOpen:false, taskTarget:undefined, automationTarget:undefined,
+        tasksOpen:false, taskTarget:undefined, automationTarget:undefined, cloudTarget:undefined,
         ...(state.activeTabId ? withTab(state,state.activeTabId,t=>({...t,unread:false})) : {}),
       }));
     },
@@ -5844,7 +5870,7 @@ export const useApp = create<AppState>((set, get) => {
     newChat: (cwd, initialDraft) => {
       if (routerPath(cwd)) return get().showToast(msg("Router 工作区仅供全局任务使用"), "warn");
       if (get().tasksOpen) blurActiveElementOnPageSwitch();
-      set({tasksOpen:false, taskTarget:undefined, automationTarget:undefined});
+      set({tasksOpen:false, taskTarget:undefined, automationTarget:undefined, cloudTarget:undefined});
       freezeManualProjectOrder([cwd]);
       const state = get();
       const isReusable = (tab: TabState): boolean =>
@@ -12339,13 +12365,13 @@ function tabHasDraftContent(tab: Pick<TabState, "draft" | "segments" | "attachme
   );
 }
 
-function mainDraftKeyOf(tab: Pick<TabState, "harness" | "cwd" | "chat">): string | null {
-  if (tab.chat.sessionId) return draftSessionKey(tab.harness, tab.chat.sessionId);
-  return tab.cwd ? draftWelcomeKey(tab.cwd) : null;
+function mainDraftKeyOf(tab: Pick<TabState, "harness" | "cwd" | "chat" | "remote">): string | null {
+  if (tab.chat.sessionId) return draftSessionKey(tab.harness, tab.chat.sessionId, tab.remote);
+  return tab.cwd ? draftWelcomeKey(tab.cwd, tab.remote) : null;
 }
 
-function sideSessionKeyOf(tab: Pick<TabState, "harness" | "chat"> | undefined): string | null {
-  return tab?.chat.sessionId ? draftSessionKey(tab.harness, tab.chat.sessionId) : null;
+function sideSessionKeyOf(tab: Pick<TabState, "harness" | "chat" | "remote"> | undefined): string | null {
+  return tab?.chat.sessionId ? draftSessionKey(tab.harness, tab.chat.sessionId, tab.remote) : null;
 }
 
 function workbenchTabKeyOf(rt: RightWorkbenchTab): string {
@@ -12811,8 +12837,8 @@ useApp.subscribe((state, previous) => {
         // Never steal an unrelated Welcome draft for the same cwd when this tab is empty
         // or when the Welcome composer itself holds active draft content.
         if (prev && !prev.chat.sessionId && tab.chat.sessionId && tab.cwd && tabHasDraftContent(tab)) {
-          const fromKey = draftWelcomeKey(tab.cwd);
-          const toKey = draftSessionKey(tab.harness, tab.chat.sessionId);
+          const fromKey = draftWelcomeKey(tab.cwd, tab.remote);
+          const toKey = draftSessionKey(tab.harness, tab.chat.sessionId, tab.remote);
           flushPendingMainDraftWrites();
           if (state.welcomeTab.cwd === tab.cwd && tabHasDraftContent(state.welcomeTab)) {
             saveMainDraft(toKey, {

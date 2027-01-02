@@ -1,6 +1,70 @@
 import template from "./commit-prompt.md?raw";
-import type { CommitLanguage } from "../settings";
+import type { CommitHarness, CommitLanguage } from "../settings";
+import type { HarnessId } from "../harness";
 import type { GitCommitContext, GitFileDiff, GitFileStatus, ModelInfo } from "../bridge/types";
+
+export const COMMIT_PROMPT_TEMPLATE = template;
+
+export interface CommitRuntimeAvailability {
+  claudeAvailable: boolean;
+  claudeUnavailableReason?: string | null;
+  codexAvailable: boolean;
+  codexUnavailableReason?: string | null;
+  antigravityAvailable?: boolean;
+  antigravityUnavailableReason?: string | null;
+}
+
+export interface ResolveCommitRuntimeResult {
+  harness: HarnessId;
+  unavailableReason: string | null;
+}
+
+/**
+ * Pure commit-message runtime selector decoupled from activeTabId / AppState.
+ * When `backgroundWorkflow` is true, Antigravity is rejected (AGENTS.md §4.7).
+ */
+export function resolveCommitRuntime(opts: {
+  choice: CommitHarness;
+  sourceHarness?: HarnessId;
+  availability: CommitRuntimeAvailability;
+  backgroundWorkflow?: boolean;
+}): ResolveCommitRuntimeResult {
+  const raw: HarnessId = opts.choice === "auto" ? (opts.sourceHarness ?? "claude") : opts.choice;
+  if (opts.backgroundWorkflow && raw === "antigravity") {
+    return {
+      harness: "antigravity",
+      unavailableReason: "Antigravity 不能用于后台工作流或自动生成提交说明",
+    };
+  }
+  if (raw === "claude") {
+    return {
+      harness: "claude",
+      unavailableReason: opts.availability.claudeAvailable
+        ? null
+        : (opts.availability.claudeUnavailableReason || "Claude Code 不可用"),
+    };
+  }
+  if (raw === "codex") {
+    return {
+      harness: "codex",
+      unavailableReason: opts.availability.codexAvailable
+        ? null
+        : (opts.availability.codexUnavailableReason || "Codex 不可用"),
+    };
+  }
+  if (raw === "antigravity") {
+    return {
+      harness: "antigravity",
+      unavailableReason: opts.availability.antigravityAvailable
+        ? null
+        : (opts.availability.antigravityUnavailableReason || "Antigravity 不可用"),
+    };
+  }
+  return {
+    harness: raw,
+    unavailableReason: "请在设置中选择支持的提交信息运行环境",
+  };
+}
 
 export const DEFAULT_MAX_TOTAL_DIFF_CHARS = 60_000;
 export const DEFAULT_MIN_FILE_DIFF_SHARE = 600;

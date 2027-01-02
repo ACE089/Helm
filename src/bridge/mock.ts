@@ -1,4 +1,5 @@
 import { codexOptions } from "../codex";
+import { createMockCloudBridge } from "./mock-cloud";
 import { createMockRouter } from "./mock-router";
 import { localizeBackendMessage } from "./localize";
 import { demoUsage } from "../usage-demo";
@@ -5830,6 +5831,7 @@ ${">>>>>>> incoming"}
         skipped: [],
       };
     },
+    ...createMockCloudBridge(scenario),
   };
 }
 

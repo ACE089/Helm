@@ -1,4 +1,5 @@
 import type { SideChatQuote } from "./app-store";
+import type { RemoteSessionMeta } from "./cloud/types";
 import type { AttachmentItem, AttachmentKind, DraftSegment } from "./chat/composer-model";
 import { isHarnessId, type HarnessId } from "./harness";
 
@@ -278,21 +279,44 @@ function normalizeCwd(cwd: string): string {
   return normalized;
 }
 
-export function draftSessionKey(harness: HarnessId, sessionId: string): string {
-  return `${harness}:${sessionId.trim()}`;
+export interface RemoteScopeRef {
+  hostId?: string | null;
+  workspaceCopyId?: string | null;
 }
 
-export function draftWelcomeKey(cwd: string): string {
-  return `welcome:${normalizeCwd(cwd)}`;
+function remoteScopePrefix(remote?: RemoteScopeRef | RemoteSessionMeta | null): string {
+  if (!remote?.hostId) return "";
+  const host = remote.hostId.trim();
+  const copy = remote.workspaceCopyId?.trim();
+  return copy ? `remote:${host}:${copy}:` : `remote:${host}:`;
+}
+
+export function draftSessionKey(
+  harness: HarnessId,
+  sessionId: string,
+  remote?: RemoteScopeRef | RemoteSessionMeta | null,
+): string {
+  return `${remoteScopePrefix(remote)}${harness}:${sessionId.trim()}`;
+}
+
+export function draftWelcomeKey(
+  cwd: string,
+  remote?: RemoteScopeRef | RemoteSessionMeta | null,
+): string {
+  return `${remoteScopePrefix(remote)}welcome:${normalizeCwd(cwd)}`;
 }
 
 export function sideChatDraftKey(sessionKey: string, threadId: string): string {
   return `${sessionKey}\n${threadId.trim()}`;
 }
 
-export function commitDraftKey(cwd: string, repoRelPath: string): string {
+export function commitDraftKey(
+  cwd: string,
+  repoRelPath: string,
+  remote?: RemoteScopeRef | RemoteSessionMeta | null,
+): string {
   const repo = repoRelPath.trim() || ".";
-  return `${normalizeCwd(cwd)}\n${repo}`;
+  return `${remoteScopePrefix(remote)}${normalizeCwd(cwd)}\n${repo}`;
 }
 
 function emptyDraftStore(): DraftStoreState {

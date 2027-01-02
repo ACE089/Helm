@@ -15,6 +15,7 @@ pub mod history;
 pub mod harness;
 pub mod protocol;
 pub mod provider;
+pub mod remote;
 pub mod review_ledger;
 pub mod session;
 pub mod router;
@@ -263,6 +264,24 @@ pub fn run() {
             ));
             automations_mgr.attach_app(app.handle().clone());
             app.manage(automations_mgr);
+            let cloud_status_handle = app.handle().clone();
+            let cloud_event_handle = app.handle().clone();
+            let cloud_mgr = remote::CloudManager::new(
+                &app.path().app_data_dir()?,
+                Arc::new(move |status| {
+                    let _ = cloud_status_handle.emit(
+                        helm_core::protocol::commands::CLOUD_HOST_STATUS_EVENT,
+                        status,
+                    );
+                }),
+                Arc::new(move |event| {
+                    let _ = cloud_event_handle.emit(
+                        helm_core::protocol::commands::CLOUD_EVENT_CHANNEL,
+                        event,
+                    );
+                }),
+            );
+            app.manage(cloud_mgr);
             task_notifications::install(app.handle().clone());
             spawn_guard_poller(app.handle().clone());
             spawn_login_env_prewarm(app.handle().clone());
@@ -434,6 +453,48 @@ pub fn run() {
         commands::git_reset_commit,
         commands::git_revert_commit,
         commands::set_window_material,
+        remote::commands::cloud_list_hosts,
+        remote::commands::cloud_add_host,
+        remote::commands::cloud_update_host,
+        remote::commands::cloud_remove_host,
+        remote::commands::cloud_connect_host,
+        remote::commands::cloud_disconnect_host,
+        remote::commands::cloud_doctor_host,
+        remote::commands::cloud_agent_config_status,
+        remote::commands::cloud_agent_config_preview,
+        remote::commands::cloud_agent_config_apply,
+        remote::commands::cloud_agent_redetect,
+        remote::commands::cloud_agent_login_start,
+        remote::commands::cloud_list_workspaces,
+        remote::commands::cloud_get_workspace,
+        remote::commands::cloud_create_workspace,
+        remote::commands::cloud_update_workspace_mappings,
+        remote::commands::cloud_delete_workspace,
+        remote::commands::cloud_discover_remote_repos,
+        remote::commands::cloud_sync_compare,
+        remote::commands::cloud_sync_preview,
+        remote::commands::cloud_sync_apply,
+        remote::commands::cloud_sync_resolve_conflict,
+        remote::commands::cloud_sync_list_restore_points,
+        remote::commands::cloud_sync_restore_point,
+        remote::commands::cloud_sync_open_in_local_worktree,
+        remote::commands::cloud_list_workflows,
+        remote::commands::cloud_get_workflow,
+        remote::commands::cloud_create_workflow_from_template,
+        remote::commands::cloud_save_workflow_draft,
+        remote::commands::cloud_validate_workflow,
+        remote::commands::cloud_publish_workflow,
+        remote::commands::cloud_toggle_workflow_enabled,
+        remote::commands::cloud_delete_workflow,
+        remote::commands::cloud_run_workflow,
+        remote::commands::cloud_cancel_run,
+        remote::commands::cloud_list_runs,
+        remote::commands::cloud_get_run_report,
+        remote::commands::cloud_retry_partial_push,
+        remote::commands::cloud_reconcile_request,
+        remote::commands::cloud_list_approvals,
+        remote::commands::cloud_respond_approval,
+        remote::commands::cloud_poll_events,
         selftest::selftest_plan,
         selftest::selftest_report,
     ]);
@@ -602,6 +663,48 @@ pub fn run() {
         commands::git_reset_commit,
         commands::git_revert_commit,
         commands::set_window_material,
+        remote::commands::cloud_list_hosts,
+        remote::commands::cloud_add_host,
+        remote::commands::cloud_update_host,
+        remote::commands::cloud_remove_host,
+        remote::commands::cloud_connect_host,
+        remote::commands::cloud_disconnect_host,
+        remote::commands::cloud_doctor_host,
+        remote::commands::cloud_agent_config_status,
+        remote::commands::cloud_agent_config_preview,
+        remote::commands::cloud_agent_config_apply,
+        remote::commands::cloud_agent_redetect,
+        remote::commands::cloud_agent_login_start,
+        remote::commands::cloud_list_workspaces,
+        remote::commands::cloud_get_workspace,
+        remote::commands::cloud_create_workspace,
+        remote::commands::cloud_update_workspace_mappings,
+        remote::commands::cloud_delete_workspace,
+        remote::commands::cloud_discover_remote_repos,
+        remote::commands::cloud_sync_compare,
+        remote::commands::cloud_sync_preview,
+        remote::commands::cloud_sync_apply,
+        remote::commands::cloud_sync_resolve_conflict,
+        remote::commands::cloud_sync_list_restore_points,
+        remote::commands::cloud_sync_restore_point,
+        remote::commands::cloud_sync_open_in_local_worktree,
+        remote::commands::cloud_list_workflows,
+        remote::commands::cloud_get_workflow,
+        remote::commands::cloud_create_workflow_from_template,
+        remote::commands::cloud_save_workflow_draft,
+        remote::commands::cloud_validate_workflow,
+        remote::commands::cloud_publish_workflow,
+        remote::commands::cloud_toggle_workflow_enabled,
+        remote::commands::cloud_delete_workflow,
+        remote::commands::cloud_run_workflow,
+        remote::commands::cloud_cancel_run,
+        remote::commands::cloud_list_runs,
+        remote::commands::cloud_get_run_report,
+        remote::commands::cloud_retry_partial_push,
+        remote::commands::cloud_reconcile_request,
+        remote::commands::cloud_list_approvals,
+        remote::commands::cloud_respond_approval,
+        remote::commands::cloud_poll_events,
     ]);
     let app = builder
         .build(tauri::generate_context!())
@@ -609,6 +712,8 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            // Disconnect ONLY local SSH bridge clients; remote helm-host daemons stay running.
+            handle.state::<Arc<remote::CloudManager>>().disconnect_all_local_bridges();
             handle.state::<power::PowerManager>().release_all();
             handle.state::<terminal::Terminals>().stop_all();
             handle.state::<Arc<automations::Automations>>().stop_all();

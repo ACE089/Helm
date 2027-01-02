@@ -1,5 +1,7 @@
 import type { BuiltinHarnessId, HarnessId, PluginId } from "../harness";
-export type { BuiltinHarnessId };
+export type { BuiltinHarnessId, HarnessId };
+import type { CloudBridge, RemoteSessionMeta } from "../cloud/types";
+export type { CloudBridge, RemoteSessionMeta };
 import type { TranslationCapabilities, TranslationTarget } from "../translation/config";
 import type { UsageHistory } from "../usage";
 
@@ -34,6 +36,7 @@ export interface SessionSummary {
   projectName: string;
   title: string;
   modifiedAtMs: number;
+  remote?: RemoteSessionMeta;
 }
 
 export interface LoadedSession {
@@ -1224,7 +1227,7 @@ export interface HarnessAuthChangedPayload {
   generation: number;
 }
 
-export interface Bridge {
+export interface Bridge extends CloudBridge {
   routerWorkspaceDefault(): Promise<string>;
   routerWorkspaceSetup(args: {parent: string; name?: string; existing: boolean; protectedPaths: string[]}): Promise<string>;
   routerWorkspaceValidate(path: string, protectedPaths: string[], apply: boolean): Promise<{path: string; updates: string[]}>;

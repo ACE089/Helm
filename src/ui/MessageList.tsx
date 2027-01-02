@@ -40,6 +40,7 @@ import {
 import { isImeComposing, useImeGuard } from "./ime";
 import { clearHighlight, paintHighlight } from "./file-navigation";
 import { matchShortcut } from "./shortcuts";
+import { copyFilePath, markdownFilePathAt } from "./AppContextMenu";
 import { TaskNotice } from "./BackgroundTasks";
 import {
   Markdown,
@@ -856,6 +857,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     top: number;
     text: string;
     anchor?: SelectionMenuAnchor;
+    filePath?: string;
   } | null>(null);
   const initialRestoredScroll = getRestoredChatScroll(tab.id);
   const initialPinned = initialRestoredScroll?.atBottom ?? true;
@@ -1496,13 +1498,14 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
 
   const handleMessageContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
-    if (target?.closest("img, input, textarea, [contenteditable='true']")) return;
+    if (event.defaultPrevented || target?.closest("img, input, textarea, [contenteditable='true']")) return;
     const selected = readActiveChatSelection();
     if (!selected) return;
 
     event.preventDefault();
+    const filePath = markdownFilePathAt(target);
     const menuWidth = allowSideChat ? 196 : 164;
-    const menuHeight = allowSideChat ? 112 : 80;
+    const menuHeight = (allowSideChat ? 112 : 80) + (filePath ? 32 : 0);
     const { left, top } = clampPopoverPosition({
       x: event.clientX,
       y: event.clientY,
@@ -1511,7 +1514,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
     });
-    setQuoteMenu({ mode: "context", left, top, text: selected.text });
+    setQuoteMenu({ mode: "context", left, top, text: selected.text, filePath });
   };
 
   const jumpToLatest = () => {
@@ -1568,6 +1571,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     scrollContainerRef: scrollRef,
     onBeforeJump: beforeFindJump,
   });
+  const contextFilePath = quoteMenu?.filePath;
 
   return (
     <TranslationVisible value={visible}>
@@ -1876,6 +1880,21 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                 >
                   <IconCopy size={13} className="shrink-0 text-muted" />
                   <span className="truncate">{msg("复制")}</span>
+                </button>
+              )}
+              {contextFilePath && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    setQuoteMenu(null);
+                    void copyFilePath(contextFilePath);
+                  }}
+                  className="flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                >
+                  <IconCopy size={13} className="shrink-0 text-muted" />
+                  <span className="truncate">{msg("复制文件路径")}</span>
                 </button>
               )}
             </div>,

@@ -2,6 +2,7 @@
 @import "./ui/controls.css";
 @import "./ui/appearance.css";
 @import "./ui/materials.css";
+@import "./ui/alerts.css";
 
 @font-face {
   font-family: "Platform Chinese";

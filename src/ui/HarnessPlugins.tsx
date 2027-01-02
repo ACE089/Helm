@@ -5,6 +5,7 @@ import { type BuiltinHarnessId, BUILTINS, capabilityLabels, hasCapability } from
 import { msg } from "../locale";
 import { pluginMessage, pluginProblem } from "../plugins";
 import { pluginMascot } from "../mascot/registry";
+import { Alert } from "./Alert";
 import { HarnessIcon, IconRefresh } from "./Icons";
 
 const button = "rounded-lg border border-line px-3 py-1.5 text-ui-sm text-ink hover:bg-hover disabled:opacity-50";
@@ -68,9 +69,11 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
         {command && <code className="block rounded-md bg-surface px-2 py-1.5 text-ink">{command}</code>}
       </div>
       {row.status === "disabled" && !problem && row.message && <p className="setting-note">{row.message}</p>}
-      {problem && <p role="alert" className="break-words rounded-lg bg-warn/10 px-3 py-2 text-ui-sm text-warn">
-        {pluginMessage(row)}{!git && row.status !== "reapprove" && " " + msg("修复本地目录后，点击「重新检测」。")}
-      </p>}
+      {problem && (
+        <Alert variant="inline" tone="warn" compact role="alert">
+          {pluginMessage(row)}{!git && row.status !== "reapprove" && " " + msg("修复本地目录后，点击「重新检测」。")}
+        </Alert>
+      )}
       {row.status === "ready" && <div className="flex flex-wrap gap-1.5">
         {[msg("对话"), ...capabilities.map(([, label]) => label), ...(mascot?.pack ? [msg("桌宠")] : [])].map(label =>
           <span key={label} className="rounded-md bg-hover px-2 py-0.5 text-ui-xs text-muted">{label}</span>)}
@@ -109,19 +112,28 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
         })}
         <button className={button + " mt-2"} onClick={() => void run({ action: "save", id, values })}>{msg("保存配置")}</button>
       </details>}
-      {confirm ? <div className="rounded-lg border border-warn/30 bg-warn/10 p-3">
-        <p className="text-ui-sm leading-relaxed text-ink">
-          {confirm === "enable" ? msg("插件会以你的本机账户运行，可访问文件、环境变量和网络。启用后每次启动 Helm 都会检测它。请确认你信任此来源及目录内的代码。")
-            : confirm === "update" ? msg("将重新拉取并校验 Git 仓库。有新提交时需要重新确认信任，下载或校验失败时保留当前版本。")
-            : msg("仅移除 Helm 中的插件登记和配置。源目录和 CLI 会话历史会保留。")}
-        </p>
-        <div className="mt-3 flex justify-end gap-2">
-          <button className={button} onClick={() => setConfirm(null)}>{msg("取消")}</button>
-          <button className={primary} onClick={async () => {
-            if (await run({ action: confirm, id, ...(confirm === "enable" ? { runtime } : {}) })) setConfirm(null);
-          }}>{confirm === "enable" ? msg("信任并启用") : confirm === "update" ? msg("确认更新") : msg("确认移除")}</button>
-        </div>
-      </div> : <div className="flex flex-wrap items-center gap-2">
+      {confirm ? (
+        <Alert variant="card" tone={confirm === "remove" ? "danger" : "warn"} compact role="status">
+          <div className="space-y-3">
+            <p className="text-ui-sm leading-relaxed text-ink">
+              {confirm === "enable" ? msg("插件会以你的本机账户运行，可访问文件、环境变量和网络。启用后每次启动 Helm 都会检测它。请确认你信任此来源及目录内的代码。")
+                : confirm === "update" ? msg("将重新拉取并校验 Git 仓库。有新提交时需要重新确认信任，下载或校验失败时保留当前版本。")
+                : msg("仅移除 Helm 中的插件登记和配置。源目录和 CLI 会话历史会保留。")}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button className="helm-alert-btn" onClick={() => setConfirm(null)}>{msg("取消")}</button>
+              <button
+                className={confirm === "remove" ? "helm-alert-btn helm-alert-btn-danger" : "helm-alert-btn helm-alert-btn-primary"}
+                onClick={async () => {
+                  if (await run({ action: confirm, id, ...(confirm === "enable" ? { runtime } : {}) })) setConfirm(null);
+                }}
+              >
+                {confirm === "enable" ? msg("信任并启用") : confirm === "update" ? msg("确认更新") : msg("确认移除")}
+              </button>
+            </div>
+          </div>
+        </Alert>
+      ) : <div className="flex flex-wrap items-center gap-2">
         {row.enabled
           ? <button className={button} onClick={() => void run({ action: "disable", id })}>{msg("停用")}</button>
           : (row.status === "disabled" || row.status === "reapprove") && <button className={primary} onClick={() => setConfirm("enable")}>{msg("启用")}</button>}

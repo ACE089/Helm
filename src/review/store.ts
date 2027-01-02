@@ -48,7 +48,7 @@ import {
   type FileReadStatus,
   type ReadProgressSummary,
 } from "./read-progress";
-import type { Checkpoint, RepoTreeRef, TurnFile, TurnRecord } from "./types";
+import type { Checkpoint, RepoTreeRef, ReviewScope, SnapshotTreeSource, TurnFile, TurnRecord } from "./types";
 
 const TURNS_STORAGE_KEY = "claude-helm.review.turns";
 const CHECKPOINTS_STORAGE_KEY = "claude-helm.review.checkpoints";
@@ -58,6 +58,27 @@ const REPO_ORDER_STORAGE_KEY = "claude-helm.review.repo-order";
 const MAX_CHECKPOINT_SESSIONS = 60;
 const MAX_CHECKPOINTS_PER_SESSION = 40;
 const MAX_READ_PROGRESS_SESSIONS = 80;
+
+/**
+ * Namespaces a session key or cwd by remote host + workspace copy so identical
+ * directory names/paths on Mac and Linux hosts never share ledger or read state.
+ */
+export function scopedReviewKey(baseKey: string, scope?: ReviewScope | null): string {
+  if (!scope?.hostId) return baseKey;
+  const host = scope.hostId.trim();
+  const copy = scope.workspaceCopyId?.trim();
+  return copy ? `remote:${host}:${copy}::${baseKey}` : `remote:${host}::${baseKey}`;
+}
+
+export function repoTreeSnapshotId(ref: RepoTreeRef): string | null {
+  if (ref.snapshotSource?.kind === "file_snapshot") return ref.snapshotSource.snapshotId;
+  if (ref.snapshotSource?.kind === "git_tree") return ref.snapshotSource.tree;
+  return ref.tree;
+}
+
+export function isFileSnapshotRef(ref: RepoTreeRef): boolean {
+  return ref.snapshotSource?.kind === "file_snapshot";
+}
 
 export {
   attributeFileToTurns,
@@ -90,6 +111,8 @@ export type {
   RepoTreeRef,
   RestoreExecutionResult,
   RestorePreview,
+  ReviewScope,
+  SnapshotTreeSource,
   TurnAttribution,
   TurnFile,
   TurnRecord,
@@ -98,10 +121,24 @@ export type {
 
 export interface ReviewStoreState {
   repoOrderByCwd: Record<string, string[]>;
-  setRepoOrder: (cwd: string, paths: string[]) => void;
+  setRepoOrder: (cwd: string, paths: string[], scope?: ReviewScope | null) => void;
+  getRepoOrder: (cwd: string, scope?: ReviewScope | null) => string[] | undefined;
   turnsBySession: Record<string, TurnRecord[]>;
+  /** Host-owned turn ledgers (e.g. offline runs on helm-host), kept separate from Mac localStorage. */
+  hostTurnsByScope: Record<string, TurnRecord[]>;
   checkpointsBySession: Record<string, Checkpoint[]>;
   readProgressBySession: Record<string, Record<string, FileReadEntry>>;
+  hydrateHostTurns: (sessionKey: string, turns: TurnRecord[], scope?: ReviewScope | null) => void;
+  getScopedTurns: (sessionKey: string, scope?: ReviewScope | null) => TurnRecord[];
+  markScopedFileRead: (params: {
+    sessionKey: string;
+    scope?: ReviewScope | null;
+    workspaceRelPath: string;
+    read: boolean;
+    worktreeHash?: string | null;
+    diffFingerprint?: string | null;
+    hunkFingerprints?: readonly string[];
+  }) => void;
 
   // Lifecycle (called by app-store.ts on turn start / turn end / sessionId assignment)
   beginTurnCapture: (params: {
@@ -335,14 +372,50 @@ function loadInitialReadProgress(): Record<string, Record<string, FileReadEntry>
 
 export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   repoOrderByCwd: safeReadJson<Record<string, string[]>>(REPO_ORDER_STORAGE_KEY, {}),
-  setRepoOrder: (cwd, paths) => {
-    const repoOrderByCwd = { ...get().repoOrderByCwd, [cwd]: paths };
+  setRepoOrder: (cwd, paths, scope) => {
+    const key = scopedReviewKey(cwd, scope);
+    const repoOrderByCwd = { ...get().repoOrderByCwd, [key]: paths };
     safeWriteJson(REPO_ORDER_STORAGE_KEY, repoOrderByCwd);
     set({ repoOrderByCwd });
   },
+  getRepoOrder: (cwd, scope) => get().repoOrderByCwd[scopedReviewKey(cwd, scope)],
   turnsBySession: loadInitialTurns(),
+  hostTurnsByScope: {},
   checkpointsBySession: loadInitialCheckpoints(),
   readProgressBySession: loadInitialReadProgress(),
+
+  hydrateHostTurns: (sessionKey, turns, scope) => {
+    const key = scopedReviewKey(resolveMigratedKey(sessionKey), scope);
+    const normalized = turns.map((t) => ({
+      ...t,
+      hostOwned: true,
+      ...(scope ? { scope } : {}),
+    }));
+    set((state) => ({
+      hostTurnsByScope: { ...state.hostTurnsByScope, [key]: normalized },
+    }));
+  },
+
+  getScopedTurns: (sessionKey, scope) => {
+    const resolved = resolveMigratedKey(sessionKey);
+    const scoped = scopedReviewKey(resolved, scope);
+    if (scope?.hostId) {
+      return get().hostTurnsByScope[scoped] ?? [];
+    }
+    return get().turnsBySession[resolved] ?? get().hostTurnsByScope[scoped] ?? [];
+  },
+
+  markScopedFileRead: ({ sessionKey, scope, workspaceRelPath, read, worktreeHash, diffFingerprint, hunkFingerprints }) => {
+    const scoped = scopedReviewKey(resolveMigratedKey(sessionKey), scope);
+    get().markFileRead({
+      sessionKey: scoped,
+      workspaceRelPath,
+      read,
+      worktreeHash,
+      diffFingerprint,
+      hunkFingerprints,
+    });
+  },
 
   beginTurnCapture: async ({ sessionKey, cwd, turnIndex, userItemId, promptText, now, prefetchedCapture, signal }) => {
     if (!cwd || !sessionKey) return null;
@@ -604,7 +677,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
     const endRepo = turn.end?.find((r) => (normalizeReviewPath(r.relPath) || ".") === repoNorm);
     if (!startRepo?.tree) return null;
 
-    const cacheKey = `${turn.cwd}::${file.repoRelPath}::${startRepo.tree}::${endRepo?.tree ?? "now"}::${file.path}`;
+    const cacheKey = `${scopedReviewKey(turn.cwd, turn.scope)}::${file.repoRelPath}::${startRepo.tree}::${endRepo?.tree ?? "now"}::${file.path}`;
     const cached = turnDiffMemoryCache.get(cacheKey);
     if (cached) {
       // Refresh recency order for LRU eviction.
@@ -864,6 +937,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
     }
     set({
       turnsBySession: {},
+      hostTurnsByScope: {},
       checkpointsBySession: {},
       readProgressBySession: {},
       repoOrderByCwd: {},

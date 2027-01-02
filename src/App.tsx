@@ -9,6 +9,8 @@ import { installSchedules, useSchedules } from "./scheduled-messages";
 import { installSleepPrevention } from "./power-guard";
 import { UsageDashboard } from "./ui/UsageDashboard";
 import { AutomationsPage } from "./ui/AutomationsPage";
+import { CloudPage } from "./ui/cloud/CloudPage";
+import { installCloudListeners, useCloudStore } from "./cloud/store";
 import { installAutomationListeners } from "./automations-store";
 import { bridge } from "./bridge";
 import { useAppUpdate } from "./app-update";
@@ -22,7 +24,7 @@ import { Composer } from "./ui/Composer";
 import { EmptyState } from "./ui/EmptyState";
 import { Header } from "./ui/Header";
 import { WorkspacePicker, collectKnownProjects } from "./ui/WorkspacePicker";
-import { IconAlertCircle, IconCheckCircle } from "./ui/Icons";
+import { IconAlertCircle, IconAlertTriangle, IconCheckCircle } from "./ui/Icons";
 import { MessageList, setLastPointerFindScope, type FindPaneTarget } from "./ui/MessageList";
 import { PermissionDock } from "./ui/PermissionDock";
 import { ProviderPanel } from "./ui/ProviderPanel";
@@ -146,10 +148,19 @@ export default function App() {
   );
 
   useEffect(() => {
+    let stopCloudListeners: (() => void) | undefined;
+    let cancelled = false;
     void boot().then(() => {
+      if (cancelled) return;
       installRouter();
       installAutomationListeners();
+      stopCloudListeners = installCloudListeners();
+      void useCloudStore.getState().refreshAll();
     });
+    return () => {
+      cancelled = true;
+      stopCloudListeners?.();
+    };
   }, [boot]);
 
   useEffect(() => bindPersistenceFlushListeners(), []);
@@ -432,6 +443,11 @@ export default function App() {
               <AutomationsPage />
             </div>
           </RetainedView>
+          <RetainedView visible={tasksOpen && globalPage === "cloud"}>
+            <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
+              <CloudPage />
+            </div>
+          </RetainedView>
         </main>
       </div>
       {settingsOpen && <SettingsPage />}
@@ -456,7 +472,7 @@ export default function App() {
             {toast.level === "error" ? (
               <IconAlertCircle size={14} className="shrink-0 text-danger" />
             ) : toast.level === "warn" ? (
-              <IconAlertCircle size={14} className="shrink-0 text-warn" />
+              <IconAlertTriangle size={14} className="shrink-0 text-warn" />
             ) : (
               <IconCheckCircle size={14} className="shrink-0 text-ok" />
             )}

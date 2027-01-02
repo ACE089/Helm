@@ -13,6 +13,7 @@ import {
   resolveUnifiedNewBranchBase,
   type BranchRowState,
 } from "../git/branch-actions";
+import { Alert } from "./Alert";
 import { useImeGuard } from "./ime";
 import {
   AnchoredMenu,
@@ -207,9 +208,9 @@ export function GitBranchMenu({
       />
 
       {infoError ? (
-        <div className="mx-2 mb-2 rounded-md bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger">
+        <Alert variant="accent" tone="danger" compact role="alert" className="mx-2 mb-2">
           {infoError}
-        </div>
+        </Alert>
       ) : !info ? (
         <div className="flex items-center justify-center gap-2 py-6 text-ui-xs text-muted">
           <span className="spinner !h-3 !w-3" />
@@ -233,27 +234,24 @@ export function GitBranchMenu({
       )}
 
       {switchError && !switching && (
-        <div role="alert" className="mx-2 mb-2 flex items-start gap-1.5 rounded-md bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger">
-          <span className="min-w-0 flex-1 break-words">{msg("切换分支失败：{error}", { error: switchError })}</span>
-          <button
-            type="button"
-            onClick={() => setSwitchError(null)}
-            aria-label={msg("关闭")}
-            className="shrink-0 rounded p-0.5 text-danger/80 transition-colors hover:bg-danger/15 hover:text-danger"
-          >
-            <IconX size={11} />
-          </button>
-        </div>
+        <Alert
+          variant="accent"
+          tone="danger"
+          compact
+          role="alert"
+          className="mx-2 mb-2"
+          onDismiss={() => setSwitchError(null)}
+        >
+          {msg("切换分支失败：{error}", { error: switchError })}
+        </Alert>
       )}
 
       {confirmTarget && !switching && (
-        <div className="mx-2 mb-2 flex items-center gap-2 rounded-md bg-warn-soft px-2.5 py-1.5 text-ui-xs text-warn">
-          <span className="min-w-0 flex-1 break-words">
-            {msg("当前工作区有 AI 会话正在运行，再次点击「{branch}」确认切换", {
-              branch: confirmTarget.label,
-            })}
-          </span>
-        </div>
+        <Alert variant="accent" tone="warn" compact className="mx-2 mb-2">
+          {msg("当前工作区有 AI 会话正在运行，再次点击「{branch}」确认切换", {
+            branch: confirmTarget.label,
+          })}
+        </Alert>
       )}
 
       <div className="git-menu-foot">

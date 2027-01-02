@@ -1,5 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { Alert } from "./Alert";
 import { SelectionThumb } from "./SelectionMotion";
 import {
   useApp,
@@ -32,7 +33,6 @@ import { CodeRefChipIcon } from "./CodeRefChip";
 import { joinAbsoluteFilePath, resolveFileCodeRefContext } from "./code-ref-context";
 import { isImeComposing, useImeGuard, type ImeKeyEventLike } from "./ime";
 import {
-  IconAlertCircle,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
@@ -1536,10 +1536,9 @@ export const FileTreePanel = memo(function FileTreePanel({
               <span>{msg("正在搜索文件…")}</span>
             </div>
           ) : searchError ? (
-            <div className="m-1 flex items-start gap-2 rounded-lg border border-danger/30 bg-danger/10 p-2.5 text-[12px] text-danger">
-              <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{msg("搜索失败：{error}", { error: searchError })}</span>
-            </div>
+            <Alert variant="accent" tone="danger" compact role="alert" className="m-1">
+              {msg("搜索失败：{error}", { error: searchError })}
+            </Alert>
           ) : sortedSearchResults.length === 0 ? (
             <div className="flex h-36 flex-col items-center justify-center gap-1.5 px-4 text-center text-[12px] text-muted">
               <IconSearch size={18} className="text-subtle" />
@@ -1647,19 +1646,24 @@ export const FileTreePanel = memo(function FileTreePanel({
             </div>
           )
         ) : treeError ? (
-          <div className="m-1 flex flex-col gap-2 rounded-lg border border-danger/30 bg-danger/10 p-2.5 text-[12px] text-danger">
-            <div className="flex items-start gap-2">
-              <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{msg("读取目录失败：{error}", { error: treeError })}</span>
-            </div>
-            <button
-              type="button"
-              onClick={onRefresh}
-              className="self-start rounded-md px-2 py-1 text-[11px] font-medium text-danger transition-colors hover:bg-danger/15"
-            >
-              {msg("重试")}
-            </button>
-          </div>
+          <Alert
+            variant="accent"
+            tone="danger"
+            compact
+            role="alert"
+            className="m-1"
+            actions={
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="helm-alert-btn helm-alert-btn-ghost"
+              >
+                {msg("重试")}
+              </button>
+            }
+          >
+            {msg("读取目录失败：{error}", { error: treeError })}
+          </Alert>
         ) : rootLoading && nodes.length === 0 ? (
           <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
@@ -4023,21 +4027,24 @@ export const FileViewerPanel = memo(function FileViewerPanel({
           </div>
         ) : error ? (
           <div className="p-3">
-            <div className="flex items-start justify-between gap-2 rounded-lg border border-danger/30 bg-danger/10 p-3 text-[12.5px] text-danger">
-              <div className="flex min-w-0 items-start gap-2">
-                <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
-                <span className="min-w-0 break-words">{msg("读取文件失败：{error}", { error })}</span>
-              </div>
-              {onRetry && (
-                <button
-                  type="button"
-                  onClick={onRetry}
-                  className="shrink-0 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-danger transition-colors hover:bg-danger/15"
-                >
-                  {msg("重试")}
-                </button>
-              )}
-            </div>
+            <Alert
+              variant="accent"
+              tone="danger"
+              role="alert"
+              actions={
+                onRetry && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="helm-alert-btn"
+                  >
+                    {msg("重试")}
+                  </button>
+                )
+              }
+            >
+              {msg("读取文件失败：{error}", { error })}
+            </Alert>
           </div>
         ) : !fileContent ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
@@ -4421,37 +4428,45 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                 (previewKind === "html" && isTextPreviewActive && stampedPreviewUrl) ||
                 (previewKind === "svg" && isTextPreviewActive && stampedMediaUrl)
               ) && (
-              <div className="shrink-0 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn">
+              <Alert variant="strip" tone="warn" edge="bottom" className="shrink-0">
                 {msg("文件较大（{size}），仅展示前段内容。", { size: formatFileSize(fileContent.size) })}
-              </div>
+              </Alert>
             )}
 
             {externalConflict && isEditable && (
-              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn">
-                <span>{msg("文件已在外部修改")}</span>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {onReloadFromDisk && (
-                    <button
-                      type="button"
-                      disabled={saving || resolvingConflict}
-                      onClick={onReloadFromDisk}
-                      className="rounded-md px-2 py-0.5 font-medium text-warn transition-colors hover:bg-warn/15"
-                    >
-                      {msg("重新加载")}
-                    </button>
-                  )}
-                  {onSave && (
-                    <button
-                      type="button"
-                      disabled={saving || resolvingConflict}
-                      onClick={() => onSave(true)}
-                      className="rounded-md bg-warn px-2 py-0.5 font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-                    >
-                      {msg("覆盖保存")}
-                    </button>
-                  )}
-                </div>
-              </div>
+              <Alert
+                variant="strip"
+                tone="warn"
+                edge="bottom"
+                role="alert"
+                className="shrink-0"
+                actions={
+                  <>
+                    {onReloadFromDisk && (
+                      <button
+                        type="button"
+                        disabled={saving || resolvingConflict}
+                        onClick={onReloadFromDisk}
+                        className="helm-alert-btn helm-alert-btn-ghost"
+                      >
+                        {msg("重新加载")}
+                      </button>
+                    )}
+                    {onSave && (
+                      <button
+                        type="button"
+                        disabled={saving || resolvingConflict}
+                        onClick={() => onSave(true)}
+                        className="helm-alert-btn helm-alert-btn-primary"
+                      >
+                        {msg("覆盖保存")}
+                      </button>
+                    )}
+                  </>
+                }
+              >
+                {msg("文件已在外部修改")}
+              </Alert>
             )}
 
             {(isDecompiled || originLabel) && !isTextPreviewActive && (

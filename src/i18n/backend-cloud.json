@@ -1,0 +1,78 @@
+{
+  "请选择已有的服务器项目目录": ["Select an existing project directory on the server", "サーバー上の既存のプロジェクトディレクトリを選択してください", "서버의 기존 프로젝트 디렉터리를 선택하세요"],
+  "未找到指定工作副本": ["Workspace copy not found", "指定された作業コピーが見つかりません", "지정한 작업 사본을 찾을 수 없습니다"],
+  "输入快照不存在或与当前工作副本不匹配，请重新确认": ["The input snapshot is missing or belongs to a different workspace copy. Check the selection.", "入力スナップショットが存在しないか、別の作業コピーに属しています。選択を確認してください。", "입력 스냅샷이 없거나 다른 작업 사본에 속합니다. 선택을 다시 확인하세요."],
+  "项目目录中未找到可用的 Git 仓库": ["No usable Git repository in the project directory", "プロジェクトディレクトリに使用可能な Git リポジトリがありません", "프로젝트 디렉터리에 사용 가능한 Git 저장소가 없습니다"],
+  "活动任务运行中，无法更改工作副本映射": ["Cannot change mappings while a task is running", "タスク実行中はマッピングを変更できません", "작업 실행 중에는 매핑을 변경할 수 없습니다"],
+  "未找到要更新的仓库映射": ["Repository mapping not found", "更新するリポジトリのマッピングが見つかりません", "업데이트할 저장소 매핑을 찾을 수 없습니다"],
+  "服务器项目与任务目录必须使用绝对路径": ["Use absolute paths for both the project and task directories", "プロジェクトとタスクのディレクトリには絶対パスを指定してください", "프로젝트 및 작업 디렉터리에 절대 경로를 사용하세요"],
+  "任务目录已存在，请指定新目录": ["The task directory already exists. Choose a new one.", "タスクディレクトリが既に存在します。新しいディレクトリを指定してください。", "작업 디렉터리가 이미 존재합니다. 새 디렉터리를 선택하세요."],
+  "任务目录非空，请指定新目录或打开已有服务器目录": ["The task directory is not empty. Choose a new directory or open the existing one.", "タスクディレクトリが空ではありません。新しいディレクトリを指定するか、既存のディレクトリを開いてください。", "작업 디렉터리가 비어 있지 않습니다. 새 디렉터리를 선택하거나 기존 디렉터리를 여세요."],
+  "无法核对审批时的工作区内容": ["Cannot verify workspace contents for approval", "承認時のワークスペースの内容を確認できません", "승인할 작업 공간 내용을 확인할 수 없습니다"],
+  "请先启用并发布工作流版本后再运行": ["Publish and enable a workflow version before running it", "実行前にワークフローのバージョンを公開して有効にしてください", "실행하기 전에 워크플로 버전을 게시하고 활성화하세요"],
+  "找不到目标主机": ["Target host not found", "対象ホストが見つかりません", "대상 호스트를 찾을 수 없습니다"],
+  "主机不可用": ["Host unavailable", "ホストを利用できません", "호스트를 사용할 수 없습니다"],
+  "找不到该主机上的智能体配置": ["Agent configuration not found on host", "ホスト上にエージェント設定が見つかりません", "호스트에서 에이전트 설정을 찾을 수 없습니다"],
+  "远端配置已被外部修改，请重新读取后再保存": [
+    "Remote configuration was modified externally; reload before saving",
+    "リモート設定が外部で変更されました。再読み込み後に保存してください",
+    "원격 설정이 외부에서 변경되었습니다. 다시 불러온 후 저장하세요"
+  ],
+  "找不到工作副本": ["Workspace copy not found", "ワークスペースコピーが見つかりません", "작업 사본을 찾을 수 없습니다"],
+  "两个仓库不能映射到同一远端目录：{path}": [
+    "Two repositories cannot map to the same remote directory: {path}",
+    "2 つのリポジトリを同じリモートディレクトリへ割り当てることはできません: {path}",
+    "두 저장소를 동일한 원격 디렉터리에 매핑할 수 없습니다: {path}"
+  ],
+  "该副本仍有未带回改动，请确认后再移除": [
+    "This copy still has unbrought changes; confirm before removing",
+    "このコピーには未取り込みの変更が残っています。確認してから削除してください",
+    "이 사본에 아직 가져오지 않은 변경 사항이 있습니다. 확인 후 제거하세요"
+  ],
+  "找不到冲突文件": ["Conflict file not found", "競合ファイルが見つかりません", "충돌 파일을 찾을 수 없습니다"],
+  "找不到恢复点": ["Restore point not found", "復元ポイントが見つかりません", "복원 지점을 찾을 수 없습니다"],
+  "找不到工作流": ["Workflow not found", "ワークフローが見つかりません", "워크플로를 찾을 수 없습니다"],
+  "草稿已更新，请先保存后再启用新版本": [
+    "Draft has changed; save before publishing a new version",
+    "下書きが更新されています。保存してから新バージョンを有効化してください",
+    "초안이 변경되었습니다. 저장한 후 새 버전을 게시하세요"
+  ],
+  "预检未通过": ["Pre-flight validation failed", "事前検証に失敗しました", "사전 검사를 통과하지 못했습니다"],
+  "请先启用发布一个工作流版本": [
+    "Publish a workflow version before toggling it",
+    "有効化する前にワークフローバージョンを公開してください",
+    "전환하기 전에 먼저 워크플로 버전을 게시하세요"
+  ],
+  "找不到运行记录": ["Run record not found", "実行履歴が見つかりません", "실행 기록을 찾을 수 없습니다"],
+  "找不到待审批项": ["Approval request not found", "承認リクエストが見つかりません", "승인 요청을 찾을 수 없습니다"],
+  "该审批已处理，忽略重复答复": [
+    "This approval was already resolved; duplicate response ignored",
+    "この承認は処理済みのため重複応答を無視しました",
+    "이 승인은 이미 처리되어 중복 응답을 무시했습니다"
+  ],
+  "审批对应内容版本已过期，拒绝将旧许可应用到新代码": [
+    "Workspace content changed since the request; stale approval rejected",
+    "リクエスト時と内容が異なるため、古い承認は拒否されました",
+    "요청 당시와 내용 버전이 달라 만료된 승인이 거부되었습니다"
+  ],
+  "目标分支已存在，已暂停并保留提交": [
+    "Target branch already exists; paused while preserving commits",
+    "対象ブランチが既に存在するため一時停止し、コミットを保持しました",
+    "대상 브랜치가 이미 존재하여 커밋을 보존한 채 일시 중지했습니다"
+  ],
+  "SSH 连接已断开（合盖或网络切换），远端已授权任务继续运行": [
+    "SSH disconnected; pre-authorized remote tasks continue running on the host",
+    "SSH 接続が切断されました。事前承認済みのリモートタスクはホスト上で継続します",
+    "SSH 연결이 끊어졌습니다. 사전 승인된 원격 작업은 호스트에서 계속 실행됩니다"
+  ],
+  "请在远端主机完成登录，本机不会复制或读取 Mac 凭据。": [
+    "Complete login on the remote host; Helm never copies or reads Mac credentials.",
+    "リモートホスト上でログインを完了してください。Mac の資格情報はコピーされません。",
+    "원격 호스트에서 로그인을 완료하세요. Helm은 Mac 자격 증명을 복사하거나 읽지 않습니다."
+  ],
+  "此 Linux 主机未安装 ClaudeGuard，已明确禁用受保护模式（不会静默降级）。": [
+    "ClaudeGuard is not installed on this Linux host; protected mode is disabled without silent fallback.",
+    "この Linux ホストには ClaudeGuard がないため保護モードは無効です（自動降格しません）。",
+    "이 Linux 호스트에는 ClaudeGuard가 없어 보호 모드가 비활성화되었습니다(자동 다운그레이드 없음)."
+  ]
+}

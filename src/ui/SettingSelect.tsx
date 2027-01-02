@@ -15,6 +15,8 @@ export function SettingSelect({
   disabled,
   menuWidth,
   align,
+  fullWidth,
+  size = "sm",
 }: {
   up?: boolean;
   disabled?: boolean;
@@ -23,6 +25,8 @@ export function SettingSelect({
   title?: string;
   menuWidth?: string;
   align?: "start" | "end";
+  fullWidth?: boolean;
+  size?: "sm" | "md";
   value: string;
   options: readonly { value: string; label: string; icon?: ReactNode; fontFamily?: string; disabled?: boolean; hint?: string }[];
   onChange: (value: string) => void;
@@ -78,13 +82,26 @@ export function SettingSelect({
   }, [open, up, options.length]);
 
   const label = options[selected]?.label ?? value;
-  const width = filterLabel ? "w-full" : "w-[220px] max-w-full";
+  const width = filterLabel || fullWidth ? "w-full" : "w-[220px] max-w-full";
   const resolvedMenuWidth =
     menuWidth ??
-    (filterLabel ? "w-max min-w-[max(100%,200px)] max-w-[min(360px,calc(100vw-32px))]" : "w-[220px] max-w-[calc(100vw-32px)]");
+    (filterLabel
+      ? "w-max min-w-[max(100%,200px)] max-w-[min(360px,calc(100vw-32px))]"
+      : fullWidth
+        ? "w-full min-w-[180px] max-w-[calc(100vw-32px)]"
+        : "w-[220px] max-w-[calc(100vw-32px)]");
+  const rootClass = filterLabel
+    ? "relative min-w-0 max-w-[36%]"
+    : fullWidth
+      ? "relative w-full min-w-0"
+      : "relative max-w-full";
+  const triggerClass =
+    size === "md" && !up
+      ? `drawer-field flex h-9 ${width} items-center justify-between gap-2 px-3 text-ui text-ink transition-colors hover:bg-hover/40 focus-visible:outline-none aria-expanded:border-line-strong disabled:cursor-not-allowed disabled:opacity-55`
+      : `setting-field ${fullWidth ? "flex" : "inline-flex"} h-8 ${width} items-center justify-between gap-2 rounded-lg ${up ? "px-1.5 text-muted" : "border border-line-default bg-canvas px-2.5 text-ink"} text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 aria-expanded:border-line-strong aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-55`;
 
   return (
-    <div ref={root} className={filterLabel ? "relative min-w-0 max-w-[36%]" : "relative max-w-full"}>
+    <div ref={root} className={rootClass}>
       <button
         type="button"
         disabled={disabled}
@@ -102,7 +119,7 @@ export function SettingSelect({
           setIndex(Math.max(0, selected));
           setOpen((current) => !current);
         }}
-        className={`setting-field inline-flex h-8 ${width} items-center justify-between gap-2 rounded-lg ${up ? "px-1.5 text-muted" : "border border-line bg-canvas px-2.5 text-ink"} text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 aria-expanded:border-line-strong aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-55`}
+        className={triggerClass}
       >
         {options[selected]?.icon}
         <span className="min-w-0 flex-1 truncate text-left" style={{ fontFamily: options[selected]?.fontFamily }}>{label}</span>

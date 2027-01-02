@@ -1,0 +1,19 @@
+[package]
+name = "helm-core"
+version = "0.3.0"
+description = "Headless shared core for Helm desktop and remote host"
+edition = "2021"
+rust-version = "1.77.2"
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["preserve_order"] }
+sha2 = "=0.11.3"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "fs", "net"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+dirs = "=7.0.0"
+ignore = "=0.4.35"
+libc = "=0.2.191"
+base64 = "=0.23.1"
+zstd = { version = "=0.14.5", default-features = false }
+semver = "=1.0.28"

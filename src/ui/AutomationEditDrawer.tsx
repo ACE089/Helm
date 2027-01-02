@@ -9,11 +9,11 @@ import {
 } from "../bridge";
 import { activeWorkspaceCwd, collectKnownProjectPaths, useAutomations } from "../automations-store";
 import { msg } from "../locale";
+import { Alert } from "./Alert";
 import { isImeComposing } from "./ime";
 import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
 import { disambiguateProjectParents } from "./sidebar-entries";
 import {
-  IconAlertTriangle,
   IconCheck,
   IconChevronDown,
   IconFolder,
@@ -1075,10 +1075,9 @@ export function AutomationEditDrawer({
             )}
 
             {location === "project-shared" && (
-              <div className="flex items-start gap-2 rounded-lg border border-warn/25 bg-warn-soft/55 px-3 py-2 text-ui-xs text-warn">
-                <IconAlertTriangle size={13.5} className="mt-0.5 shrink-0" />
-                <span>{msg("会写入仓库 .helm/automations/ 目录随 Git 共享，请勿包含本机绝对路径或密钥。")}</span>
-              </div>
+              <Alert variant="inline" tone="warn" compact>
+                {msg("会写入仓库 .helm/automations/ 目录随 Git 共享，请勿包含本机绝对路径或密钥。")}
+              </Alert>
             )}
           </section>
 
@@ -1565,12 +1564,9 @@ export function AutomationEditDrawer({
           )}
 
           {errors.submit && (
-            <div
-              role="alert"
-              className="rounded-lg border border-danger/25 bg-danger/10 px-3 py-2 text-ui-sm text-danger"
-            >
+            <Alert variant="inline" tone="danger" compact role="alert">
               {errors.submit}
-            </div>
+            </Alert>
           )}
         </div>
 

@@ -1400,6 +1400,8 @@ dependencies = [
  "cc",
  "chrono",
  "dirs",
+ "helm-core",
+ "helm-sync",
  "ignore",
  "libc",
  "minisign-verify",
@@ -1416,6 +1418,55 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "toml 0.8.2",
+ "zstd",
+]
+
+[[package]]
+name = "helm-core"
+version = "0.3.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "dirs",
+ "ignore",
+ "libc",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "helm-host"
+version = "0.3.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "dirs",
+ "helm-core",
+ "helm-sync",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "helm-sync"
+version = "0.3.0"
+dependencies = [
+ "helm-core",
+ "ignore",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
  "zstd",
 ]
 

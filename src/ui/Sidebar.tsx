@@ -1,7 +1,7 @@
 import { MenuPresence } from "./MenuPresence";
 import { RailTooltip } from "./RailTooltip";
 import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
-import { AutomationEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
+import { AutomationEntry, CloudEntry, ScheduleEntry, TaskEntry, UsageEntry } from "./TaskEntry";
 import {
   useEffect,
   useLayoutEffect,
@@ -39,6 +39,7 @@ import {
   IconChevronRight,
   IconChevronsDownUp,
   IconChevronsUpDown,
+  IconCloud,
   IconCompose,
   IconCopy,
   IconEdit,
@@ -716,6 +717,7 @@ export function Sidebar() {
     moveProjectCard,
     openWorktreeDialog,
     openWorktreeRemoveDialog,
+    showCloud,
     showToast,
   } = useApp.getState();
 
@@ -1673,11 +1675,23 @@ export function Sidebar() {
                         }}
                         title={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
                         aria-label={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
-                        className="pointer-events-none mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-ok group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100"
+                        className="pointer-events-none mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-ok group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100"
                       >
                         <IconGitBranch size={13} />
                       </button>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        showCloud({ section: "workspaces", action: "continueInCloud", localProjectCwd: cwd });
+                      }}
+                      title={msg("在云端继续")}
+                      aria-label={msg("在云端继续：{name}", { name: projectNameOf(cwd) })}
+                      className="pointer-events-none mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-blue group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100"
+                    >
+                      <IconCloud size={13} />
+                    </button>
                   </div>
                 ))}
               {allProjects.length > 0 && <div className="my-0.5 border-t border-line" />}
@@ -1700,6 +1714,7 @@ export function Sidebar() {
             <ScheduleEntry />
             <UsageEntry />
             <AutomationEntry />
+            <CloudEntry />
           </div>
         ) : !groupedRailLayout ? (
           <>
@@ -1707,6 +1722,7 @@ export function Sidebar() {
             <ScheduleEntry />
             <UsageEntry />
             <AutomationEntry />
+            <CloudEntry />
             {/* Seamless search row */}
             <div className="nav-row group/search flex min-h-[34px] items-center px-2 focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
               <IconSearch size={15} />
@@ -1989,7 +2005,15 @@ export function Sidebar() {
           </span>
         </div>}
         {cardsLayout && !filter && <ProjectCards cards={cards} selected={selectedCardId} projectLabel={projectLabel}
-          onSelect={handleSelectCard} onNewChat={newChat} onCreateWorktree={openWorktreeDialog} removable={removable} onRemove={removeProject}
+          onSelect={handleSelectCard} onNewChat={newChat} onCreateWorktree={openWorktreeDialog}
+          onCloudAction={(cwd, action) =>
+            showCloud(
+              action === "open"
+                ? { section: "workspaces", localProjectCwd: cwd }
+                : { section: "workspaces", action, localProjectCwd: cwd },
+            )
+          }
+          removable={removable} onRemove={removeProject}
           canReorder={workspace.sidebarSort === "manual"} scrollContainerRef={scrollListRef}
           onReorder={(fromId, toId) => moveProjectCard(fromId, toId, cards.filter((card) => card.kind !== "all").map((card) => card.id))} />}
         {filter && (selectedProject || (cardsLayout && workspace.sidebarTab === "archived")) && (
@@ -2090,6 +2114,18 @@ export function Sidebar() {
                               <IconGitBranch size={12.5} />
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              showCloud({ section: "workspaces", action: "continueInCloud", localProjectCwd: cwd });
+                            }}
+                            title={msg("在云端继续")}
+                            aria-label={msg("在云端继续：{name}", { name: projectNameOf(cwd) })}
+                            className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-blue"
+                          >
+                            <IconCloud size={12.5} />
+                          </button>
                         </div>
                         {canRemove && (
                           <button
@@ -2998,6 +3034,7 @@ export function Sidebar() {
               <ScheduleEntry rail="compact" />
               <UsageEntry rail="compact" />
               <AutomationEntry rail="compact" />
+              <CloudEntry rail="compact" />
             </div>
 
             <div data-tauri-drag-region className="min-h-4 w-full flex-1" />
