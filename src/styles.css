@@ -635,32 +635,28 @@
   }
 }
 
-/* Deep obsidian dark primary actions with a crisp uniform hairline edge (no color tint, no metallic bevel).
-   Opaque mix keeps contrast steady over translucent glass, and overriding opacity utilities keeps labels crisp. */
+/* Quiet native dark surface styling for primary actions: matches Helm's dark surfaces and subtle hairline borders
+   without glare, color cast, or metallic highlights. */
 [data-theme="dark"] :is(button.bg-accent, a.bg-accent, .u-solid, .helm-alert-btn-primary, .merge-ui button.merge-primary) {
-  --accent: color-mix(in srgb, var(--ink-strong) 11%, var(--desk));
-  --accent-ink: color-mix(in srgb, var(--ink-strong) 35%, #ffffff);
+  --accent: var(--surface);
+  --accent-ink: var(--ink);
   opacity: 1;
 
   &:not(:disabled) {
     background-image: none;
-    box-shadow:
-      inset 0 0 0 1px rgb(255 255 255 / 0.18),
-      0 1px 2px rgb(0 0 0 / 0.36);
+    box-shadow: inset 0 0 0 1px var(--line-default);
   }
 
   &:hover:not(:disabled) {
-    --accent: color-mix(in srgb, var(--ink-strong) 17%, var(--desk));
-    --accent-ink: #ffffff;
-    box-shadow:
-      inset 0 0 0 1px rgb(255 255 255 / 0.26),
-      0 1px 3px rgb(0 0 0 / 0.42);
+    --accent: var(--surface-elevated);
+    --accent-ink: var(--ink-strong);
+    box-shadow: inset 0 0 0 1px var(--line-strong);
   }
 
   &:active:not(:disabled) {
-    --accent: color-mix(in srgb, var(--ink-strong) 5%, var(--desk));
-    --accent-ink: var(--ink-strong);
-    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.14);
+    --accent: var(--canvas);
+    --accent-ink: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--line-default);
   }
 
   &:focus-visible {

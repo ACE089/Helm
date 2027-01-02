@@ -193,7 +193,7 @@ describe("appearance preferences", () => {
     expect(bounded).toContain('panel.classList.add("overflow-y-auto")');
   });
 
-  it("gives dark primary actions a deep neutral black fill with a crisp hairline edge and no metallic bevel", async () => {
+  it("uses quiet native dark surfaces and subtle hairline borders for dark primary actions", async () => {
     const fsModule = "node:fs";
     const fs = (await import(/* @vite-ignore */ fsModule)) as {
       readFileSync: (path: URL, encoding: "utf8") => string;
@@ -205,22 +205,16 @@ describe("appearance preferences", () => {
     }
     expect(primary).not.toMatch(/gradient\(|inset 0 1px 0/);
     expect(primary).toContain("background-image: none;");
-    expect(primary).toContain("inset 0 0 0 1px rgb(255 255 255 /");
+    expect(primary).toContain("--accent: var(--surface);");
+    expect(primary).toContain("--accent-ink: var(--ink);");
+    expect(primary).toContain("box-shadow: inset 0 0 0 1px var(--line-default);");
     expect(primary).toContain("opacity: 1;");
+    expect(primary).toMatch(/&:hover:not\(:disabled\)\s*\{[^}]*--accent: var\(--surface-elevated\);/);
+    expect(primary).toMatch(/&:hover:not\(:disabled\)\s*\{[^}]*--accent-ink: var\(--ink-strong\);/);
+    expect(primary).toMatch(/&:hover:not\(:disabled\)\s*\{[^}]*box-shadow: inset 0 0 0 1px var\(--line-strong\);/);
+    expect(primary).toMatch(/&:active:not\(:disabled\)\s*\{[^}]*--accent: var\(--canvas\);/);
     expect(primary).toMatch(/:focus-visible\s*\{\s*outline: 2px solid var\(--blue\)/);
     expect(primary).toMatch(/&:disabled\s*\{\s*--accent: var\(--hover\)/);
-
-    // Keep the fill neutral and dark (derived from ink-strong + desk) with clear hover/press steps.
-    const mixPercent = (rule: string) =>
-      Number(rule.match(/--accent: color-mix\(in srgb, var\(--ink-strong\) (\d+)%, var\(--desk\)\)/)?.[1]);
-    const base = mixPercent(primary);
-    const hover = mixPercent(primary.split("&:hover:not(:disabled)")[1]?.split("}")[0] ?? "");
-    const pressed = mixPercent(primary.split("&:active:not(:disabled)")[1]?.split("}")[0] ?? "");
-    expect(pressed).toBeGreaterThan(0);
-    expect(pressed).toBeLessThan(base);
-    expect(base).toBeLessThan(hover);
-    expect(hover).toBeLessThan(25);
-    expect(primary).toMatch(/--accent-ink: color-mix\(in srgb, var\(--ink-strong\) \d+%, #ffffff\)/);
   });
 
   it("softens dark theme white text and accent highlights to avoid glare while keeping hierarchy", async () => {
