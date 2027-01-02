@@ -151,6 +151,18 @@ function prompt(id, params) {
     assert(marker);
     const child = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], ""), 800)', marker], { stdio: "inherit" });
     child.on("spawn", () => process.exit(7));
+  } else if (router && text.includes("router-steer-hold")) {
+    assert(routerClient, "Router prompt arrived before MCP tools/list");
+    slowPrompt = id;
+    chunk("agent_message_chunk", "router-ready-to-steer");
+  } else if (router && text.includes("router-steer-finish")) {
+    assert.notEqual(slowPrompt, null);
+    finish(slowPrompt);
+    slowPrompt = null;
+    routerClient.call("list_workspaces").then(res => {
+      chunk("agent_message_chunk", JSON.stringify(res));
+      finish(id);
+    }).catch(e => error(id, -32603, e.message));
   } else if (router && text.includes("router-check")) {
     assert(routerClient, "Router prompt arrived before MCP tools/list");
     const permitted = {name:"mcp_helm-router_035d626f_list_workspaces",args:{}};

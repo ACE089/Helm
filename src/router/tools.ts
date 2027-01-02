@@ -1,11 +1,24 @@
 import { canRunWorker, dispatchWorker, prepareWorker, rejectsImages, useApp } from "../app-store";
 import type { RouterCall } from "../bridge";
+import { parseMarkdownQuotesToSegments } from "../chat/composer-model";
 import { HARNESSES, hasCapability, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { dateInput, localTime, nextOccurrence, timeInput, WEEKDAYS, type ScheduleRule } from "../schedule";
 import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
 import { memoryTools, runMemoryTool } from "./memory";
 import { configure, updateRequest, useRouter, type DispatchProposal, type Reference } from "./ledger";
+
+// Ignore quoted reply blocks when checking dispatch/query intent on the user's new instruction.
+export function userInstructionText(prompt: string): string {
+  const segments = parseMarkdownQuotesToSegments(prompt);
+  if (!segments.some(s => s.type === "quote")) return prompt;
+  const body = segments
+    .filter(s => s.type !== "quote")
+    .map(s => (s.type === "text" || s.type === "paste" ? s.text : ""))
+    .join("")
+    .trim();
+  return body || prompt;
+}
 
 export function describeError(error:unknown) {
   return String((error as {message?:string})?.message || error);
@@ -48,7 +61,9 @@ function scheduleRule(args: Record<string, string | undefined>): ScheduleRule {
 // It must never enter the immediate Worker queue, even after restoring a conversation.
 function deliver(id: string, proposal: DispatchProposal) {
   if (proposal.schedule) throw new Error(msg("定时消息配置无效"));
-  const { target, message, create } = proposal;
+  const { target, create } = proposal;
+  const message = proposal.message.trim();
+  if (!message || message.startsWith("/")) throw new Error(msg("只能派发普通文本消息"));
   const row = findRequest(id);
   // A pending proposal can outlive the active model source.
   const selection = create ? resolveWorkerSelection(useApp.getState(), target.harness, proposal.model, proposal.effort) : undefined;
@@ -119,9 +134,10 @@ export const activity:Record<string,string> = {
 // A mistaken immediate tool call must not turn an obvious scheduling request
 // into an early send. Mentioning the feature in a development task is common.
 export function requestsSchedule(prompt: string) {
-  return /(?:定时(?:发送|发给|让|派)|预约发送)(?!功能|按钮|界面|问题|失败)|(?:创建|新建|安排|设置|添加)(?:一[个条])?定时(?:消息|任务)(?!功能)/.test(prompt) ||
-    /(?:每天|每日|每周|每月|每个?工作日|明天|后天|今晚|明早|今天|\d{4}-\d{2}-\d{2}).{0,16}\d{1,2}\s*(?:[:：]\d{2}|点|时)(?!的|发生)|\d+\s*(?:分钟|小时|天)后.{0,12}(?:发|派|让)/.test(prompt) ||
-    /\b(?:schedule (?:a |an )?(?:message|task|send)|every (?:day|weekday|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday) at|tomorrow at)\b/i.test(prompt);
+  const text = userInstructionText(prompt);
+  return /(?:定时(?:发送|发给|让|派)|预约发送)(?!功能|按钮|界面|问题|失败)|(?:创建|新建|安排|设置|添加)(?:一[个条])?定时(?:消息|任务)(?!功能)/.test(text) ||
+    /(?:每天|每日|每周|每月|每个?工作日|明天|后天|今晚|明早|今天|\d{4}-\d{2}-\d{2}).{0,16}\d{1,2}\s*(?:[:：]\d{2}|点|时)(?!的|发生)|\d+\s*(?:分钟|小时|天)后.{0,12}(?:发|派|让)/.test(text) ||
+    /\b(?:schedule (?:a |an )?(?:message|task|send)|every (?:day|weekday|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday) at|tomorrow at)\b/i.test(text);
 }
 
 export async function runTool(id:string, call:RouterCall) {
@@ -160,14 +176,19 @@ export async function runTool(id:string, call:RouterCall) {
   }
   const bound = prefs.bound;
   const ref = [...row.refs,...row.jobs,...(bound?[bound]:[])].find(r=>r.id===args.sessionId);
+  const latestPrompt = userInstructionText(row.followUps?.at(-1)?.prompt || row.prompt);
+  const allPrompts = [row.prompt, ...(row.followUps?.map(f => f.prompt) ?? [])]
+    .map(userInstructionText)
+    .filter(Boolean)
+    .join("\n");
   if(tool==="get_task" || tool==="open_session") {
     if (!ref) throw new Error("先检索目标会话");
     const data=taskDetails(ref);
     remember(id,[{id:ref.id,tabId:ref.tabId,nativeId:ref.nativeId,title:ref.title,cwd:ref.cwd,harness:ref.harness,turnIndex:ref.turnIndex}]);
     if (tool==="get_task") return data;
-    if (!/打开|带我去|跳转|切到|切换到|进入|\b(open|jump|navigate)\b/i.test(row.prompt))
+    if (!/打开|带我去|跳转|切到|切换到|进入|\b(open|jump|navigate)\b/i.test(latestPrompt))
       return {opened:false,reason:"只提供可点击的会话引用"};
-    if (row.refs.length>1 && !explicitlyNames(row.prompt,ref.title) && !sameTarget(ref,bound??{...ref,cwd:""}))
+    if (row.refs.length>1 && !explicitlyNames(allPrompts,ref.title) && !sameTarget(ref,bound??{...ref,cwd:""}))
       throw new Error("有多个候选会话，请用户先选择");
     await openReference(ref);
     return {opened:true};
@@ -175,15 +196,18 @@ export async function runTool(id:string, call:RouterCall) {
   const scheduling = tool === "schedule_message";
   if(tool!=="send_message" && tool!=="create_worker" && !scheduling) throw new Error("未知调度工具");
   // A remembered target selects a recipient. It does not turn a lookup into an instruction.
-  const noDispatch=/(?:不要|别|禁止|不用|不需要|无需)(?:再|给.{0,15})?(?:发|派|转发|新建|创建|执行|调用|定时|预约)|\b(?:do not|don't|never) (?:send|dispatch|create|schedule)\b/i.test(row.prompt);
-  const query=/只(?:查|看|问)|查(?:找|询)|在哪个会话|总结|进度|到哪了|修好了吗|\b(status|progress|locate|find|summarize)\b/i.test(row.prompt);
-  const direct=/发给|转发|请发|派给|安排|新建|创建|让.{0,20}(?:继续|检查|修复)|\b(send|dispatch|create)\b/i.test(row.prompt);
-  const declined = /^(?:先?不用了?|先?不要了?|不需要了?|算了|先不做|以后再说|no(?: thanks)?|not now)[。！.! ]*$/i.test(row.prompt.trim());
-  const recommendation = /(?:是否|要不要|值不值得|适不适合|建议|有哪些|哪个会话|能不能推荐|should I|would you recommend)/i.test(row.prompt);
-  const timed = !!turnAttachments?.length || requestsSchedule(row.prompt);
+  const directRe = /发给|转发|请发|派给|安排|新建|创建|让.{0,20}(?:继续|检查|修复)|\b(send|dispatch|create)\b/i;
+  const noDispatch=/(?:不要|别|禁止|不用|不需要|无需)(?:再|给.{0,15})?(?:发|派|转发|新建|创建|执行|调用|定时|预约)|\b(?:do not|don't|never) (?:send|dispatch|create|schedule)\b/i.test(latestPrompt);
+  const onlyQuery = /只(?:查|看|问)|\bjust (?:check|look|query)\b/i.test(latestPrompt);
+  const query=/只(?:查|看|问)|查(?:找|询)|在哪个会话|总结|进度|到哪了|修好了吗|\b(status|progress|locate|find|summarize)\b/i.test(latestPrompt);
+  const direct = directRe.test(latestPrompt) || (!onlyQuery && directRe.test(allPrompts));
+  const declined = /^(?:先?不用了?|先?不要了?|不需要了?|算了|先不做|以后再说|no(?: thanks)?|not now)[。！.! ]*$/i.test(latestPrompt.trim());
+  const recommendation = /(?:是否|要不要|值不值得|适不适合|建议|有哪些|哪个会话|能不能推荐|should I|would you recommend)/i.test(latestPrompt);
+  const timed = !!turnAttachments?.length || requestsSchedule(latestPrompt);
   const create=tool==="create_worker" || scheduling;
   const pending=row.proposals ?? [];
-  if (noDispatch || declined) throw new Error("本轮是查询，请勿派发任务");
+  if (noDispatch || declined || (row.followUps?.length && onlyQuery && !directRe.test(latestPrompt)))
+    throw new Error("本轮是查询，请勿派发任务");
   if (!scheduling && (timed || pending.some(p => p.schedule)))
     throw new Error("定时任务请用 schedule_message，不要立即派发");
   if ((query || recommendation) && !direct && !timed)
@@ -212,16 +236,16 @@ export async function runTool(id:string, call:RouterCall) {
       return { sent: false, status: "awaiting_confirmation",
         reason: "已生成定时消息草稿。请用户在卡片中核对并保存。尚未创建计划或发送消息，不要重复派发。" };
     }
-    clear=explicitlyNames(row.prompt,workspace.cwd) ||
-      (explicitlyNames(row.prompt,workspace.name) && spaces.filter(w=>w.name===workspace.name).length===1);
+    clear=explicitlyNames(allPrompts,workspace.cwd) ||
+      (explicitlyNames(allPrompts,workspace.name) && spaces.filter(w=>w.name===workspace.name).length===1);
   } else {
     if (!ref) throw new Error("请先检索或绑定目标会话");
     target=ref;
     const sessions=catalog();
     const matches=sessions.filter(c=>c.ref.title===ref.title);
-    const named=sessions.filter(c=>explicitlyNames(row.prompt,c.ref.title));
+    const named=sessions.filter(c=>explicitlyNames(allPrompts,c.ref.title));
     const conflict=named.some(c=>!sameTarget(c.ref,ref));
-    clear=!!(bound && sameTarget(bound,ref) && !conflict) || (explicitlyNames(row.prompt,ref.title) && matches.length===1);
+    clear=!!(bound && sameTarget(bound,ref) && !conflict) || (explicitlyNames(allPrompts,ref.title) && matches.length===1);
   }
   if (row.images?.length && !hasCapability(target.harness, "chat.images"))
     throw new Error(msg("此运行环境不支持图片"));

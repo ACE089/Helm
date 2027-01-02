@@ -848,5 +848,6 @@
   "无法启动自动化脚本：{reason}": ["Failed to start automation script: {reason}","自動化スクリプトを起動できませんでした: {reason}","자동화 스크립트를 시작하지 못했습니다: {reason}"],
   "路径不存在或无法访问：{path}": ["Path does not exist or cannot be accessed: {path}","パスが存在しないかアクセスできません: {path}","경로가 없거나 접근할 수 없습니다: {path}"],
   "无法读取文件：{error}": ["Failed to read file: {error}","ファイルを読み取れません: {error}","파일을 읽을 수 없습니다: {error}"],
+  "当前正在生成总结，消息将在本轮结束后发送": ["Summary in progress; your message will be sent after this turn","要約を生成中です。メッセージはこのターンの終了後に送信されます","요약 생성 중입니다. 메시지는 이번 차례가 끝난 뒤 전송됩니다"],
   "JSON 解析失败：{error}": ["Failed to parse JSON: {error}","JSON の解析に失敗しました: {error}","JSON 구문 분석 실패: {error}"]
 }

@@ -313,6 +313,10 @@ for await (const line of createInterface({input: process.stdin})) {
         assert.equal(p.threadId,threadId);
         if (router) {
           reply({turn:{id:turnId}});
+          if (turnId === "router-steerable") {
+            notify("item/agentMessage/delta", { itemId: "router-ready", delta: "Ready to steer" });
+            break;
+          }
           send({method:"item/tool/call",id:99,params:{threadId,turnId,namespace:null,
             callId:"router-tool",tool:"list_workspaces",arguments:{}}});
           break;
@@ -349,6 +353,12 @@ for await (const line of createInterface({input: process.stdin})) {
             ] },
           });
           finish("completed");
+          break;
+        }
+        if (router && turnId === "router-steerable") {
+          reply({});
+          send({method:"item/tool/call",id:99,params:{threadId,turnId,namespace:null,
+            callId:"router-tool",tool:"list_workspaces",arguments:{}}});
           break;
         }
         if (turnId === "steerable") {
@@ -412,6 +422,12 @@ for await (const line of createInterface({input: process.stdin})) {
         assert.equal(activeTurn,true);
         assert.equal(steered,false);
         steered = true;
+        if (router && turnId === "router-steerable") {
+          reply({});
+          send({method:"item/tool/call",id:99,params:{threadId,turnId,namespace:null,
+            callId:"router-tool",tool:"list_workspaces",arguments:{}}});
+          break;
+        }
         if (turnId === "steerable") {
           assert.deepEqual(p.input, [
             { type: "text", text: "focus on tests" },

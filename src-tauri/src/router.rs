@@ -204,6 +204,7 @@ struct Active {
     revoked: bool,
     pending: HashMap<String, oneshot::Sender<Reply>>,
     call_count: usize,
+    unconsumed_user_messages: usize,
 }
 
 pub(crate) struct RouterSession {
@@ -245,6 +246,11 @@ impl RouterSession {
         id.is_some() && self.active.lock().unwrap().native_id.as_deref() == id
     }
 
+    pub fn has_active_turn(&self) -> bool {
+        let active = self.active.lock().unwrap();
+        !active.closed && active.turn.is_some()
+    }
+
     pub fn begin_turn(&self, mode: TurnMode) -> Result<(), SessionError> {
         let mut active = self.active.lock().unwrap();
         if active.closed {
@@ -257,18 +263,65 @@ impl RouterSession {
         active.turn_epoch = active.turn_epoch.wrapping_add(1);
         active.revoked = false;
         active.call_count = 0;
+        active.unconsumed_user_messages = usize::from(self.harness == "claude");
         Ok(())
+    }
+
+    pub fn steer_turn(&self) -> Result<(), SessionError> {
+        let mut active = self.active.lock().unwrap();
+        if active.closed {
+            return Err(SessionError::NotRunning);
+        }
+        if active.revoked {
+            return Err(SessionError::Refused("当前轮次正在停止".into()));
+        }
+        match active.turn {
+            Some(TurnMode::Dispatch) => {
+                active.call_count = 0;
+                if self.harness == "claude" {
+                    active.unconsumed_user_messages += 1;
+                }
+                Ok(())
+            }
+            Some(TurnMode::Summary) => {
+                Err(SessionError::Refused("当前正在生成总结，消息将在本轮结束后发送".into()))
+            }
+            None => Err(SessionError::Refused("当前没有进行中的轮次".into())),
+        }
+    }
+
+    pub fn rollback_steer(&self) {
+        let mut active = self.active.lock().unwrap();
+        active.unconsumed_user_messages = active.unconsumed_user_messages.saturating_sub(1);
+    }
+
+    pub fn consume_user_message(&self) {
+        let mut active = self.active.lock().unwrap();
+        active.unconsumed_user_messages = active.unconsumed_user_messages.saturating_sub(1);
+    }
+
+    pub fn finish_claude_turn(&self, force: bool) {
+        let mut active = self.active.lock().unwrap();
+        if force || active.revoked || active.unconsumed_user_messages == 0 {
+            active.turn = None;
+            active.unconsumed_user_messages = 0;
+            active.pending.clear();
+        } else {
+            active.call_count = 0;
+        }
     }
 
     pub fn end_turn(&self) {
         let mut active = self.active.lock().unwrap();
         active.turn = None;
+        active.unconsumed_user_messages = 0;
         active.pending.clear();
     }
 
     pub fn revoke_turn(&self) {
         let mut active = self.active.lock().unwrap();
         active.revoked = true;
+        active.unconsumed_user_messages = 0;
         active.pending.clear();
     }
 
@@ -277,6 +330,7 @@ impl RouterSession {
         active.closed = true;
         active.pid = None;
         active.turn = None;
+        active.unconsumed_user_messages = 0;
         active.pending.clear();
         self.tools_listed.notify_one();
     }

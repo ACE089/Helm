@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type { TabState } from "../app-store";
-import type { AttachmentItem } from "../chat/composer-model";
+import { normalizeAttachments, normalizeQuotedText, resolveQueuedItemIndex, type AttachmentItem } from "../chat/composer-model";
+import { reconcileQueueEdits } from "../chat/queue-edits";
 import type { HarnessId } from "../harness";
 import type { ScheduleRule } from "../schedule";
 import { msg } from "../locale";
@@ -8,6 +9,31 @@ import type { ChatState, UserImage } from "../chat/types";
 import type { TitleSuggestion } from "./titles";
 import { recentSteps } from "../tasks";
 import { safeText } from "./catalog";
+
+export const ROUTER_QUEUE_ID = "router";
+
+export type RouterQuote = {
+  id: string;
+  text: string;
+};
+
+export type QueuedRouterItem = {
+  id: string;
+  prompt: string;
+  attachments: AttachmentItem[];
+  scheduleOnly?: boolean;
+};
+
+export type SteeredPrompt = {
+  id: string;
+  at: number;
+  prompt: string;
+  images?: UserImage[];
+  imageDelivery?: "sending" | "sent";
+  beforeAnswer?: string;
+};
+
+export type SessionBoundaryReason = "new" | "agent" | "idle" | "context" | "memory" | "upgrade";
 
 export type Reference = {
   id: string;
@@ -47,6 +73,8 @@ export type Exchange = {
   images?: UserImage[];
   imageDelivery?: "sending" | "sent";
   scheduledAttachmentCount?: number;
+  followUps?: SteeredPrompt[];
+  sessionBoundary?: SessionBoundaryReason;
   answer: string;
   error?: string;
   finished?: boolean;
@@ -75,8 +103,10 @@ type Preferences = {
   topic?: string;
   turns?: number;
   injected?: { thread: string; projects: string[] };
+  pendingBoundary?: Exclude<SessionBoundaryReason, "new">;
 };
 const key = "helm.router.v1";
+const PENDING_BOUNDARY_REASONS = new Set<string>(["agent", "idle", "context", "memory", "upgrade"]);
 function readEfforts(raw: unknown): Preferences["efforts"] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const efforts: Preferences["efforts"] = {};
@@ -91,8 +121,12 @@ function readPreferences(): Preferences {
   try {
     const p = JSON.parse(localStorage.getItem(key) || "null");
     if (p && typeof p.path === "string" && Array.isArray(p.roots) &&
-      ["claude", "codex", "antigravity"].includes(p.harness))
-      return { ...defaults, ...p, efforts: readEfforts(p.efforts), memoryEnabled: p.memoryEnabled !== false };
+      ["claude", "codex", "antigravity"].includes(p.harness)) {
+      const pendingBoundary = typeof p.pendingBoundary === "string" && PENDING_BOUNDARY_REASONS.has(p.pendingBoundary)
+        ? (p.pendingBoundary as Preferences["pendingBoundary"])
+        : undefined;
+      return { ...defaults, ...p, pendingBoundary, efforts: readEfforts(p.efforts), memoryEnabled: p.memoryEnabled !== false };
+    }
   } catch { /* No preferences yet. */ }
   return defaults;
 }
@@ -101,10 +135,14 @@ export const useRouter = create<{
   entries: Exchange[];
   expanded: boolean;
   draft: string;
+  draftQuotes: RouterQuote[];
   draftAttachments: AttachmentItem[];
   scheduleOnly?: boolean;
   // Only scheduled attachments stay local during the turn.
   turnAttachments?: AttachmentItem[];
+  queue: QueuedRouterItem[];
+  injected: QueuedRouterItem[];
+  queueHold?: "restored" | "uncertain";
   setup: boolean;
   busy?: string;
   chat?: ChatState;
@@ -116,7 +154,112 @@ export const useRouter = create<{
   hasMore: boolean;
   pageStart?: string;
   topicSince?: number;
-}>(() => ({ prefs: readPreferences(), entries: [], expanded: false, draft: "", draftAttachments: [], setup: false, loaded: false, hasMore: false }));
+}>(() => ({
+  prefs: readPreferences(),
+  entries: [],
+  expanded: false,
+  draft: "",
+  draftQuotes: [],
+  draftAttachments: [],
+  queue: [],
+  injected: [],
+  setup: false,
+  loaded: false,
+  hasMore: false,
+}));
+
+export function addDraftQuote(rawText: string) {
+  const text = normalizeQuotedText(rawText);
+  if (!text) return;
+  useRouter.setState(s => ({
+    draftQuotes: [...s.draftQuotes, { id: crypto.randomUUID(), text }],
+  }));
+}
+
+export function removeDraftQuote(id: string) {
+  useRouter.setState(s => ({
+    draftQuotes: s.draftQuotes.filter(q => q.id !== id),
+  }));
+}
+
+function syncRouterQueueEdits() {
+  reconcileQueueEdits(owner => {
+    if (owner !== ROUTER_QUEUE_ID) return undefined;
+    const { queue } = useRouter.getState();
+    return { prompts: queue.map(q => q.prompt), ids: queue.map(q => q.id) };
+  });
+}
+
+export function updateRouterQueueItem(
+  index: number,
+  text: string,
+  attachments: AttachmentItem[],
+  expectedId?: string,
+) {
+  const { queue } = useRouter.getState();
+  const targetIndex = resolveQueuedItemIndex(
+    queue.length,
+    queue.map(q => q.id),
+    index,
+    expectedId,
+  );
+  if (targetIndex < 0) return;
+  const nextAttachments = normalizeAttachments([], attachments);
+  const trimmed = text.trim();
+  if (!trimmed && nextAttachments.length === 0) {
+    removeRouterQueueItem(targetIndex, expectedId);
+    return;
+  }
+  useRouter.setState(s => {
+    const idx = resolveQueuedItemIndex(s.queue.length, s.queue.map(q => q.id), targetIndex, expectedId);
+    if (idx < 0) return s;
+    const nextQueue = s.queue.slice();
+    nextQueue[idx] = {
+      ...nextQueue[idx],
+      prompt: trimmed,
+      attachments: nextAttachments,
+      scheduleOnly: nextAttachments.length ? nextQueue[idx].scheduleOnly : undefined,
+    };
+    return { queue: nextQueue };
+  });
+  syncRouterQueueEdits();
+}
+
+export function removeRouterQueueItem(index: number, expectedId?: string) {
+  useRouter.setState(s => {
+    const idx = resolveQueuedItemIndex(s.queue.length, s.queue.map(q => q.id), index, expectedId);
+    if (idx < 0) return s;
+    const nextQueue = [...s.queue.slice(0, idx), ...s.queue.slice(idx + 1)];
+    return {
+      queue: nextQueue,
+      queueHold: nextQueue.length === 0 || idx === 0 ? undefined : s.queueHold,
+    };
+  });
+  syncRouterQueueEdits();
+}
+
+export function updateProposalMessage(
+  id: string,
+  targetId: string,
+  message: string,
+  persist = true,
+) {
+  updateRequest(
+    id,
+    entry => {
+      if (!entry.proposals?.some(p => p.target.id === targetId && p.message !== message)) {
+        return entry;
+      }
+      return {
+        ...entry,
+        proposals: entry.proposals.map(p =>
+          p.target.id === targetId ? { ...p, message } : p,
+        ),
+      };
+    },
+    persist,
+  );
+}
 
 export function updateDraftAttachments(change: (items: AttachmentItem[]) => AttachmentItem[]) {
   useRouter.setState(s => {
@@ -295,9 +438,13 @@ export async function searchArchive(query: string, path: string, exclude: string
       if (i < 0) return;
       return text.slice(Math.max(0, i - 80), i + q.length + 160).trim();
     };
-    for (const [role, text] of [["user", row.prompt], ["router", row.answer]] as const) {
-      const hit = excerpt(text || "");
-      if (hit && hits.length < limit) hits.push({ at: row.at, role, excerpt: hit });
+    const userTexts = [row.prompt, ...(row.followUps?.map(f => f.prompt) ?? [])].filter(Boolean);
+    const routerTexts = [...(row.followUps?.map(f => f.beforeAnswer ?? "") ?? []), row.answer].filter(Boolean);
+    for (const [role, texts] of [["user", userTexts], ["router", routerTexts]] as const) {
+      for (const text of texts) {
+        const hit = excerpt(text);
+        if (hit && hits.length < limit) hits.push({ at: row.at, role, excerpt: hit });
+      }
     }
   };
   if (!database) { [...entries].reverse().forEach(inspect); return hits.slice(0, limit); }

@@ -325,14 +325,26 @@ impl SessionManager {
         &self, tab_id: &str, text: &str, images: &[ImageInput], mode: Option<TurnMode>,
     ) -> Result<(), SessionError> {
         let shared = self.live(tab_id)?;
-        if let Some(router) = &shared.router {
-            router.begin_turn(mode.unwrap_or(TurnMode::Dispatch))?;
-        }
+        let steered = if let Some(router) = &shared.router {
+            if mode.is_none() && router.has_active_turn() {
+                router.steer_turn()?;
+                true
+            } else {
+                router.begin_turn(mode.unwrap_or(TurnMode::Dispatch))?;
+                false
+            }
+        } else {
+            false
+        };
         let result = write_line(&shared, &user_message(text, images)).await;
         if result.is_ok() {
             if let Some(bridge) = &shared.subagent { bridge.remember_images(images); }
-        } else {
-            if let Some(router) = &shared.router { router.end_turn(); }
+        } else if let Some(router) = &shared.router {
+            if steered {
+                router.rollback_steer();
+            } else {
+                router.end_turn();
+            }
         }
         result
     }
@@ -766,9 +778,25 @@ async fn handle_message(message: &Value, shared: &Arc<TabShared>, sink: &EventSi
         }
     }
     if let Some(router) = &shared.router {
+        if message["type"] == "user"
+            && message["isReplay"] == true
+            && message["parent_tool_use_id"].is_null()
+            && message["isSidechain"] != true
+            && message["isMeta"] != true
+            && message["isCompactSummary"] != true
+            && message["isVisibleInTranscriptOnly"] != true
+            && message["isSynthetic"] != true
+            && !matches!(
+                message.pointer("/origin/kind").and_then(Value::as_str),
+                Some("auto-continuation" | "task-notification")
+            )
+        {
+            router.consume_user_message();
+        }
         if message["type"] == "result" && (message["is_error"] == true
             || message["terminal_reason"].is_string() || message["num_turns"].as_u64().unwrap_or(0) > 0) {
-            router.end_turn();
+            let force_end = message["is_error"] == true || message["terminal_reason"] == "interrupted";
+            router.finish_claude_turn(force_end);
         }
         if message["type"] == "system" && message["subtype"] == "init" {
             let has_router_mcp = message["mcp_servers"].as_array().is_some_and(|servers| {

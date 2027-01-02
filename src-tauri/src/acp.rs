@@ -517,9 +517,6 @@ impl AcpManager {
     pub async fn steer(&self, tab_id: &str, text: &str, images: &[ImageInput]) -> Result<(), SessionError> {
         let shared = self.live(tab_id)?;
         let session_id = shared.session_id()?;
-        if shared.router.is_some() {
-            return Err(SessionError::Refused("Router 消息需要在独立轮次发送".into()));
-        }
         if shared.codex.is_some() {
             return codex::steer(&shared, session_id, text, images).await;
         }
@@ -543,7 +540,11 @@ impl AcpManager {
         if !steer && requests.pending > 0 {
             return Err(SessionError::Refused("上一轮还在进行，请等待结束或先停止".into()));
         }
-        if !steer {
+        if steer {
+            if let Some(router) = &shared.router {
+                router.steer_turn()?;
+            }
+        } else {
             if let Some(router) = &shared.router {
                 router.begin_turn(mode.unwrap_or(TurnMode::Dispatch))?;
             }

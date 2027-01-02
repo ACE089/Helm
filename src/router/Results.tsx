@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
 import { canRunWorker, useApp } from "../app-store";
 import { attachmentDisplayLabel, attachmentsToUserImages } from "../chat/composer-model";
 import type { UserImage } from "../chat/types";
@@ -18,12 +18,26 @@ import {
   IconSparkles,
   IconTarget,
 } from "../ui/Icons";
+import { useImeGuard } from "../ui/ime";
 import { UserImageLightbox } from "../ui/MediaPreview";
 import { ScheduleEditor, ruleLabel, scheduleDate, type ScheduleSeed } from "../ui/ScheduleEditor";
 import { scheduleRuntime } from "../ui/ScheduleRuntimePicker";
+import { UserBubbleContent } from "../ui/UserBubbleContent";
 import { findSummary, findTab, openReference, resolveWorkerSelection, sameTarget, workspaces } from "./catalog";
 import { sendRouter } from "./controller";
-import { configure, loadOlder, updateRequest, useRouter, type DispatchProposal, type Exchange, type Job, type Reference } from "./ledger";
+import {
+  configure,
+  loadOlder,
+  updateProposalMessage,
+  updateRequest,
+  useRouter,
+  type DispatchProposal,
+  type Exchange,
+  type Job,
+  type Reference,
+  type SessionBoundaryReason,
+  type SteeredPrompt,
+} from "./ledger";
 import { RouterMarkdown } from "./RouterMarkdown";
 import { decideProposal, describeError } from "./tools";
 import { isAllStoppedBatch, summarizeBatchJobs } from "./ui-state";
@@ -165,42 +179,49 @@ function SessionRow({ target }: { target: Reference }) {
   );
 }
 
+function AnswerBody({ row, text }: { row: Exchange; text: string }) {
+  useUiLanguage();
+  const links = new Map([...row.refs, ...row.jobs.filter((j) => j.status !== "removed")].map(r => [r.id, r]));
+  if (!text) return null;
+  return (
+    <RouterMarkdown text={text} session={(id, standalone) => {
+      const target = links.get(id);
+      if (!target) {
+        return standalone ? (
+          <span className="my-1.5 flex items-center gap-2 rounded-xl border border-dashed border-line bg-surface/50 px-3 py-2 text-ui-xs text-muted">
+            <IconAlertCircle size={13} className="shrink-0" />
+            <span>{msg("引用已失效")}</span>
+          </span>
+        ) : (
+          <span className="mx-0.5 inline-flex items-center gap-1 rounded-md bg-surface px-1.5 py-[1px] align-middle text-ui-xs text-muted">
+            <IconAlertCircle size={11} className="shrink-0" />
+            <span>{msg("引用已失效")}</span>
+          </span>
+        );
+      }
+      return standalone ? (
+        <span className="my-1.5 block rounded-xl bg-surface/80 p-1">
+          <SessionRow target={target} />
+        </span>
+      ) : (
+        <SessionLink target={target} />
+      );
+    }} />
+  );
+}
+
 function Answer({ row }: { row: Exchange }) {
   useUiLanguage();
   const [open, setOpen] = useState(false);
-  const links = new Map([...row.refs, ...row.jobs.filter((j) => j.status !== "removed")].map(r => [r.id, r]));
-  const listed = new Set(row.answer.split("\n").map(line => line.trim()));
+  const allAnswerText = [...(row.followUps?.map(f => f.beforeAnswer ?? "") ?? []), row.answer].join("\n");
+  const listed = new Set(allAnswerText.split("\n").map(line => line.trim()));
   const related = row.refs.filter((ref) =>
     !listed.has("[[session:" + ref.id + "]]") &&
     !row.jobs.some((job) => sameTarget(ref, job))
   );
   return (
     <>
-      {row.answer && (
-        <RouterMarkdown text={row.answer} session={(id, standalone) => {
-          const target = links.get(id);
-          if (!target) {
-            return standalone ? (
-              <span className="my-1.5 flex items-center gap-2 rounded-xl border border-dashed border-line bg-surface/50 px-3 py-2 text-ui-xs text-muted">
-                <IconAlertCircle size={13} className="shrink-0" />
-                <span>{msg("引用已失效")}</span>
-              </span>
-            ) : (
-              <span className="mx-0.5 inline-flex items-center gap-1 rounded-md bg-surface px-1.5 py-[1px] align-middle text-ui-xs text-muted">
-                <IconAlertCircle size={11} className="shrink-0" />
-                <span>{msg("引用已失效")}</span>
-              </span>
-            );
-          }
-          return standalone ? (
-            <span className="my-1.5 block rounded-xl bg-surface/80 p-1">
-              <SessionRow target={target} />
-            </span>
-          ) : (
-            <SessionLink target={target} />
-          );
-        }} />
-      )}
+      <AnswerBody row={row} text={row.answer} />
       {(related.length > 0 || !!row.incompleteHistory) && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-ui-xs">
           {related.length > 0 && (
@@ -487,20 +508,30 @@ const ImageStrip = memo(function ImageStrip({ images, align = "end" }: { images:
   );
 });
 
-function imageDeliveryLabel(row: Exchange) {
-  if (row.imageDelivery === "sent") return msg("已发给 Router");
-  if (!row.finished) return msg("正在发给 Router");
-  return row.imageDelivery === "sending" ? msg("发送结果未确认") : msg("未发给 Router");
+function deliveryStatusLabel(delivery: "sending" | "sent" | undefined, finished: boolean) {
+  if (delivery === "sent") return msg("已发给 Router");
+  if (!finished) return msg("正在发给 Router");
+  return delivery === "sending" ? msg("发送结果未确认") : msg("未发给 Router");
+}
+
+function initialRequestImages(row: Exchange): UserImage[] | undefined {
+  if (!row.images?.length) return undefined;
+  if (!row.followUps?.length) return row.images;
+  const steeredCount = row.followUps.reduce((sum, f) => sum + (f.images?.length ?? 0), 0);
+  if (steeredCount === 0) return row.images;
+  const count = Math.max(0, row.images.length - steeredCount);
+  return count > 0 ? row.images.slice(0, count) : undefined;
 }
 
 function RequestMessage({ row }: { row: Exchange }) {
+  const images = initialRequestImages(row);
   return (
     <div className="flex flex-col items-end gap-1.5">
-      {!!row.images?.length && (
+      {!!images?.length && (
         <>
-          <ImageStrip images={row.images} />
+          <ImageStrip images={images} />
           <span role="status" className="text-ui-xs text-muted">
-            {imageLabel(row.images.length)} · {imageDeliveryLabel(row)}
+            {imageLabel(images.length)} · {deliveryStatusLabel(row.imageDelivery, !!row.finished)}
           </span>
         </>
       )}
@@ -509,7 +540,31 @@ function RequestMessage({ row }: { row: Exchange }) {
           {msg("{count} 个定时附件，未发给 Router", { count: row.scheduledAttachmentCount })}
         </span>
       )}
-      {row.prompt && <p className={bubble}>{row.prompt}</p>}
+      {row.prompt && (
+        <div className={bubble}>
+          <UserBubbleContent text={row.prompt} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SteeredRequestMessage({ item, finished }: { item: SteeredPrompt; finished: boolean }) {
+  return (
+    <div className="flex flex-col items-end gap-1.5">
+      {!!item.images?.length && (
+        <>
+          <ImageStrip images={item.images} />
+          <span role="status" className="text-ui-xs text-muted">
+            {imageLabel(item.images.length)} · {deliveryStatusLabel(item.imageDelivery, finished)}
+          </span>
+        </>
+      )}
+      {item.prompt && (
+        <div className={bubble}>
+          <UserBubbleContent text={item.prompt} />
+        </div>
+      )}
     </div>
   );
 }
@@ -518,8 +573,57 @@ export function Report({ row }: { row: Exchange }) {
   return (
     <div className="mx-auto max-w-[780px] space-y-5">
       <RequestMessage row={row} />
+      {row.followUps?.map(item => (
+        <SteeredRequestMessage key={item.id} item={item} finished={!!row.finished} />
+      ))}
       <Batch row={row} detail />
     </div>
+  );
+}
+
+function ProposalPromptEditor({
+  id,
+  targetId,
+  value,
+  disabled,
+}: {
+  id: string;
+  targetId: string;
+  value: string;
+  disabled: boolean;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const ime = useImeGuard();
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(192, Math.max(38, el.scrollHeight)) + "px";
+  }, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      autoCorrect="off"
+      autoCapitalize="off"
+      spellCheck={false}
+      disabled={disabled}
+      value={value}
+      aria-label={msg("待发送提示词")}
+      placeholder={msg("输入待发送的提示词…")}
+      onCompositionStart={ime.onCompositionStart}
+      onCompositionEnd={ime.onCompositionEnd}
+      onChange={(e) => updateProposalMessage(id, targetId, e.target.value, false)}
+      onBlur={(e) => updateProposalMessage(id, targetId, e.target.value, true)}
+      onKeyDown={(e) => {
+        if (ime.isImeEvent(e)) return;
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          e.currentTarget.blur();
+        }
+      }}
+      className="mt-2 block max-h-48 w-full resize-none overflow-y-auto rounded-r-lg border border-transparent border-l-2 border-l-blue/50 bg-canvas/80 py-2 pl-3 pr-2.5 text-ui leading-relaxed text-ink outline-none transition-colors placeholder:text-subtle hover:border-line hover:border-l-blue/70 focus:border-line-strong focus:border-l-blue focus:bg-canvas disabled:cursor-not-allowed disabled:opacity-70"
+    />
   );
 }
 
@@ -528,13 +632,18 @@ function ScheduleProposal({ id, proposal }: { id: string; proposal: DispatchProp
   const busy = useRouter(s => !!s.busy);
   const [seed, setSeed] = useState<ScheduleSeed>();
   if (!schedule) return null;
+  const trimmed = message.trim();
+  const hasSlash = trimmed.startsWith("/");
+  const invalid = !trimmed || hasSlash;
   const review = () => {
     const state = useApp.getState();
     try {
+      if (invalid) throw new Error(msg("只能派发普通文本消息"));
+      updateProposalMessage(id, target.id, message, true);
       if (!workspaces(state).some(w => w.cwd === target.cwd)) throw new Error(msg("工作区已失效，请重新选择"));
       if (!canRunWorker(state, target.harness)) throw new Error(msg("指定的 Agent 不可用，请检查其运行环境"));
       const selection = resolveWorkerSelection(state, target.harness, proposal.model, proposal.effort);
-      setSeed({ title: target.title, cwd: target.cwd, message, rule: schedule, attachments,
+      setSeed({ title: target.title, cwd: target.cwd, message: trimmed, rule: schedule, attachments,
         runtime: scheduleRuntime(target.harness, target.cwd, undefined, selection) });
       useRouter.setState({ issue: undefined });
     } catch (error) {
@@ -557,19 +666,20 @@ function ScheduleProposal({ id, proposal }: { id: string; proposal: DispatchProp
         <span className="shrink-0 text-ink">{harnessLabel(target.harness)}</span>
         <span className="truncate">{[target.cwd, proposal.model, proposal.effort].filter(Boolean).join(" · ")}</span>
       </div>
-      <p className={prose + " max-h-48 overflow-y-auto border-l-2 border-blue/50 pl-3 leading-relaxed"}>{message}</p>
+      <ProposalPromptEditor id={id} targetId={target.id} value={message} disabled={busy} />
+      {hasSlash && <p className="text-ui-xs text-warn">{msg("只能派发普通文本消息")}</p>}
       {!!attachments?.length && <ImageStrip images={attachmentsToUserImages(attachments)} align="start" />}
       {!!attachments?.length && <p className="truncate text-ui-sm text-muted">{attachments.map(attachmentDisplayLabel).join(" · ")}</p>}
       <div className="flex items-center justify-end gap-1.5 pt-1">
         <button type="button" disabled={busy} className={action} onClick={() => dismiss()}>{msg("取消")}</button>
-        <button type="button" disabled={busy} className={primary} onClick={review}>{msg("查看并确认")}</button>
+        <button type="button" disabled={busy || invalid} className={primary} onClick={review}>{msg("查看并确认")}</button>
       </div>
       {seed && <ScheduleEditor seed={seed} close={() => setSeed(undefined)} onSaved={input => dismiss(input.title)} />}
     </div>
   );
 }
 
-function ProposalItem({ proposal }: { proposal: DispatchProposal }) {
+function ProposalItem({ id, proposal, disabled }: { id: string; proposal: DispatchProposal; disabled: boolean }) {
   const { target, message, create } = proposal;
   const title = useReferenceTitle(target);
   return (
@@ -580,7 +690,7 @@ function ProposalItem({ proposal }: { proposal: DispatchProposal }) {
         <span className="min-w-0 truncate font-medium text-ink">{title}</span>
         <span>{projectName(target.cwd)} · {harnessLabel(target.harness)}</span>
       </div>
-      <p className={prose + " mt-2 max-h-48 overflow-y-auto rounded-r-lg border-l-2 border-blue/50 bg-canvas/80 py-2 pl-3 pr-2.5 text-ui leading-relaxed text-ink"}>{message}</p>
+      <ProposalPromptEditor id={id} targetId={target.id} value={message} disabled={disabled} />
     </li>
   );
 }
@@ -591,6 +701,8 @@ function Proposal({ id, proposals, images }: { id: string; proposals: DispatchPr
   if (proposals.some(p => p.schedule)) {
     return proposals.map(p => <ScheduleProposal key={p.target.id} id={id} proposal={p} />);
   }
+  const hasSlash = proposals.some(p => p.message.trim().startsWith("/"));
+  const invalid = proposals.some(p => !p.message.trim() || p.message.trim().startsWith("/"));
   return (
     <div className="router-proposal-card rounded-xl p-3.5 text-ui">
       {!!images?.length && (
@@ -599,18 +711,71 @@ function Proposal({ id, proposals, images }: { id: string; proposals: DispatchPr
         </p>
       )}
       <ul className="divide-y divide-line">
-        {proposals.map(proposal => <ProposalItem key={proposal.target.id} proposal={proposal} />)}
+        {proposals.map(proposal => <ProposalItem key={proposal.target.id} id={id} proposal={proposal} disabled={busy} />)}
       </ul>
+      {hasSlash && <p className="mt-2 text-ui-xs text-warn">{msg("只能派发普通文本消息")}</p>}
       <div className="mt-3 flex items-center justify-end gap-1.5">
         <button type="button" disabled={busy} className={action + " px-3 py-1.5"} onClick={() => decideProposal(id, false)}>
           {msg("取消")}
         </button>
-        <button type="button" disabled={busy} className={primary} onClick={() => decideProposal(id, true)}>
+        <button
+          type="button"
+          disabled={busy || invalid}
+          className={primary}
+          onClick={() => {
+            for (const p of proposals) updateProposalMessage(id, p.target.id, p.message, true);
+            decideProposal(id, true);
+          }}
+        >
           {proposals.length > 1
             ? msg("确认派发 {count} 项", { count: proposals.length })
             : proposals[0].create ? msg("新建并发送") : msg("确认发送")}
         </button>
       </div>
+    </div>
+  );
+}
+
+export function SessionBoundaryDivider({
+  reason,
+  pending = false,
+  harness,
+}: {
+  reason: SessionBoundaryReason;
+  pending?: boolean;
+  harness?: HarnessId;
+}) {
+  useUiLanguage();
+  const agent = harness ? harnessLabel(harness) : "Router";
+  let label: string;
+  if (pending) {
+    switch (reason) {
+      case "agent": label = msg("已切换至 {agent}，接下去从新会话开始", { agent }); break;
+      case "idle": label = msg("闲置已超时，接下去从新会话开始"); break;
+      case "context": label = msg("上下文已达上限，接下去从新会话开始"); break;
+      case "memory": label = msg("记忆设置已更新，接下去从新会话开始"); break;
+      case "upgrade": label = msg("工具配置已更新，接下去从新会话开始"); break;
+      case "new": label = msg("新对话，接下去从新会话开始"); break;
+    }
+  } else {
+    switch (reason) {
+      case "new": label = msg("新对话，以下从新会话开始"); break;
+      case "agent": label = msg("已切换至 {agent}，以下从新会话开始", { agent }); break;
+      case "idle": label = msg("闲置超时，以下从新会话开始"); break;
+      case "context": label = msg("上下文轮换，以下从新会话开始"); break;
+      case "memory": label = msg("记忆已重置，以下从新会话开始"); break;
+      case "upgrade": label = msg("工具已更新，以下从新会话开始"); break;
+    }
+  }
+  return (
+    <div
+      role="separator"
+      data-session-boundary={reason}
+      className="mx-auto flex max-w-[780px] select-none items-center gap-3 py-1 text-ui-xs text-muted"
+    >
+      <span aria-hidden="true" className="h-px flex-1 bg-line" />
+      <span className="shrink-0">{label}</span>
+      <span aria-hidden="true" className="h-px flex-1 bg-line" />
     </div>
   );
 }
@@ -633,18 +798,41 @@ async function openOriginalReport(id: string) {
 
 export const ConversationRow = memo(function ConversationRow({ row }: { row: Exchange }) {
   const lang = useUiLanguage();
+  const followUps = row.followUps ?? [];
+  const firstPreAnswerIdx = followUps.findIndex(f => Boolean(f.beforeAnswer?.trim()));
+  const hasTrailingBody = Boolean(
+    row.answer ||
+      row.error ||
+      row.jobs.length > 0 ||
+      row.proposals?.length ||
+      row.scheduledTitles?.length ||
+      row.refs.length > 0 ||
+      row.incompleteHistory,
+  );
+  const agentHeader = (
+    <div data-answer className="flex items-center gap-2 pt-2 text-ui-sm text-muted">
+      <AgentIcon id={row.harness} size={16} />
+      <span className="font-semibold text-ink">{harnessLabel(row.harness)}</span>
+      <time className="text-ui-xs tabular-nums text-subtle" title={new Date(row.at).toLocaleString(lang)}>
+        {new Date(row.at).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" })}
+      </time>
+    </div>
+  );
   return (
     <div className="space-y-3">
       <RequestMessage row={row} />
-      {(row.answer || row.error || row.jobs.length > 0 || !!row.proposals?.length || !!row.scheduledTitles?.length) && (
-        <div data-answer className="flex items-center gap-2 pt-2 text-ui-sm text-muted">
-          <AgentIcon id={row.harness} size={16} />
-          <span className="font-semibold text-ink">{harnessLabel(row.harness)}</span>
-          <time className="text-ui-xs tabular-nums text-subtle" title={new Date(row.at).toLocaleString(lang)}>
-            {new Date(row.at).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" })}
-          </time>
+      {followUps.map((item, idx) => (
+        <div key={item.id} className="space-y-3">
+          {item.beforeAnswer?.trim() && (
+            <>
+              {idx === firstPreAnswerIdx && agentHeader}
+              <AnswerBody row={row} text={item.beforeAnswer} />
+            </>
+          )}
+          <SteeredRequestMessage item={item} finished={!!row.finished} />
         </div>
-      )}
+      ))}
+      {firstPreAnswerIdx < 0 && hasTrailingBody && agentHeader}
       <Answer row={row} />
       {row.error && (
         <Alert variant="accent" tone="danger" compact role="alert" className="break-all">

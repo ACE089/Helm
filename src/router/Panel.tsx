@@ -1,18 +1,81 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useApp } from "../app-store";
+import { normalizeQuotedText } from "../chat/composer-model";
 import { retryLabel } from "../chat/retry";
 import { HARNESSES, hasCapability, harnessLabel, type HarnessId } from "../harness";
-import { msg } from "../locale";
-import { IconAlertCircle, IconChevronDown, IconFolderPlus, IconPlus, IconPencil, IconRouter, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
+import { msg, useUiLanguage } from "../locale";
+import {
+  IconAlertCircle,
+  IconChevronDown,
+  IconCopy,
+  IconFolderPlus,
+  IconPencil,
+  IconPlus,
+  IconQuote,
+  IconRouter,
+  IconSend,
+  IconStop,
+  IconTarget,
+  IconX,
+} from "../ui/Icons";
 import { UnifiedModelEffortPill } from "../ui/ModelEffortPill";
+import { QueuedPromptsDock } from "../ui/QueuedPromptsDock";
+import {
+  QuoteChip,
+  QuoteHoverPopover,
+  computeQuotePopoverAnchor,
+  type QuotePopoverAnchor,
+} from "../ui/QuoteChip";
 import { useScheduleAttachments } from "../ui/ScheduleAttachments";
 import { SettingSelect } from "../ui/SettingSelect";
+import { writeClipboardText } from "../ui/clipboard";
 import { isImeComposing, useImeGuard } from "../ui/ime";
+import {
+  clampPopoverPosition,
+  computeSelectionToolbarPosition,
+  type SelectionMenuAnchor,
+} from "../ui/quote-menu-position";
 import { modelsFor, openReference } from "./catalog";
-import { newRouterConversation, previewTitles, respondRouter, scheduleAttachmentsOnly, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
+import {
+  IDLE_ROTATE,
+  activePendingBoundary,
+  newRouterConversation,
+  previewTitles,
+  respondRouter,
+  scheduleAttachmentsOnly,
+  sendRouter,
+  sendRouterQueuedNow,
+  setRouterEffort,
+  setRouterModel,
+  stopRouter,
+} from "./controller";
 import { effortOptionsFor, resolveRouterEffort } from "./effort";
-import { configure, loadOlder, pagedEntries, updateDraftAttachments, useRouter, type Exchange } from "./ledger";
-import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader, useReferenceAvailable, useReferenceTitle } from "./Results";
+import {
+  ROUTER_QUEUE_ID,
+  addDraftQuote,
+  configure,
+  loadOlder,
+  pagedEntries,
+  removeDraftQuote,
+  removeRouterQueueItem,
+  updateDraftAttachments,
+  updateRouterQueueItem,
+  useRouter,
+  type Exchange,
+  type RouterQuote,
+} from "./ledger";
+import {
+  action,
+  AgentIcon,
+  ConversationRow,
+  primary,
+  Report,
+  ReportHeader,
+  SessionBoundaryDivider,
+  useReferenceAvailable,
+  useReferenceTitle,
+} from "./Results";
 import { TitlePreview } from "./TitlePreview";
 import { summarizeCollapsedRouter } from "./ui-state";
 import { shouldLoadOlderOnScroll, showNewer, showOlder, tailWindow, visibleRange, type Window } from "./window";
@@ -176,17 +239,215 @@ export function computeTranscriptAutoScroll(input: {
   };
 }
 
-function Transcript({ selected }: { selected?: Exchange }) {
+type RouterQuoteMenu = {
+  mode: "selection" | "context";
+  left: number;
+  top: number;
+  text: string;
+  anchor?: SelectionMenuAnchor;
+};
+
+function closestRouterRowElement(node: Node | null | undefined): HTMLElement | null {
+  if (!node) return null;
+  const el =
+    typeof (node as Element).closest === "function"
+      ? (node as Element)
+      : node.parentElement;
+  return el?.closest<HTMLElement>("[data-row], [data-router-report]") ?? null;
+}
+
+function Transcript({ selected, onQuote }: { selected?: Exchange; onQuote: (text: string) => void }) {
+  const lang = useUiLanguage();
   const pending = useRouter(s => s.chat?.pending[0]?.requestId);
   const report = useRouter(s => s.report);
   const busy = useRouter(s => s.busy);
+  const prefs = useRouter(s => s.prefs);
   const activity = useRouter(s => s.chat?.retry ? retryLabel(s.chat.retry) : s.activity);
   const hasMore = useRouter(s => s.hasMore);
   const topicSince = useRouter(s => s.topicSince);
   const all = useRouter((s) => s.entries);
   const pageStart = useRouter((s) => s.pageStart);
   const entries = useMemo(() => pagedEntries({ entries: all, pageStart }), [all, pageStart]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (busy || !prefs.lastActivity) return;
+    const remaining = prefs.lastActivity + IDLE_ROTATE + 25 - Date.now();
+    if (remaining <= 0) {
+      setNowTick(Date.now());
+      return;
+    }
+    const timer = setTimeout(() => setNowTick(Date.now()), remaining);
+    return () => clearTimeout(timer);
+  }, [busy, prefs.lastActivity]);
+  const pendingBoundary = useMemo(
+    () => activePendingBoundary({ prefs, entries: all, busy, topicSince }, nowTick),
+    [prefs, all, busy, topicSince, nowTick],
+  );
   const ref = useRef<HTMLDivElement>(null);
+  const quoteMenuRef = useRef<HTMLDivElement>(null);
+  const selectingRef = useRef(false);
+  const selectionRafRef = useRef<number | null>(null);
+  const [quoteMenu, setQuoteMenu] = useState<RouterQuoteMenu | null>(null);
+
+  const readSelection = useCallback(() => {
+    const root = ref.current;
+    if (!root || typeof window === "undefined" || typeof window.getSelection !== "function") return null;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const anchorEl =
+      typeof (sel.anchorNode as Element | null)?.closest === "function"
+        ? (sel.anchorNode as Element)
+        : sel.anchorNode?.parentElement;
+    if (anchorEl?.closest("button, input, textarea, [contenteditable='true']")) return null;
+    const inRoot =
+      (sel.anchorNode && root.contains(sel.anchorNode)) ||
+      (sel.focusNode && root.contains(sel.focusNode));
+    if (!inRoot) return null;
+    if (!closestRouterRowElement(sel.anchorNode) && !closestRouterRowElement(sel.focusNode)) return null;
+    const text = normalizeQuotedText(sel.toString());
+    if (!text) return null;
+    return { text, range: sel.getRangeAt(0) };
+  }, []);
+
+  const openSelectionToolbar = useCallback((pointerHint?: { x: number; y: number }) => {
+    const root = ref.current;
+    const active = readSelection();
+    if (!root || !active) {
+      setQuoteMenu(prev => (prev?.mode === "selection" ? null : prev));
+      return;
+    }
+    const { text, range } = active;
+    const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 || r.height > 0);
+    let minTop = Infinity;
+    let maxBottom = -Infinity;
+    let minLeft = Infinity;
+    let maxRight = -Infinity;
+    if (rects.length > 0) {
+      for (const r of rects) {
+        if (r.top < minTop) minTop = r.top;
+        if (r.bottom > maxBottom) maxBottom = r.bottom;
+        if (r.left < minLeft) minLeft = r.left;
+        if (r.right > maxRight) maxRight = r.right;
+      }
+    } else {
+      const box = range.getBoundingClientRect();
+      minTop = box.top;
+      maxBottom = box.bottom;
+      minLeft = box.left;
+      maxRight = box.right;
+    }
+    const rootRect = root.getBoundingClientRect();
+    const centerX =
+      Number.isFinite(minLeft) && Number.isFinite(maxRight)
+        ? (minLeft + maxRight) / 2
+        : (pointerHint?.x ?? rootRect.left + rootRect.width / 2);
+    const anchor: SelectionMenuAnchor = {
+      centerX,
+      minTop,
+      maxBottom,
+      rootTop: rootRect.top,
+      rootBottom: rootRect.bottom,
+      pointerY: pointerHint?.y,
+    };
+    const { left, top } = computeSelectionToolbarPosition({
+      anchor,
+      width: 112,
+      height: 36,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    setQuoteMenu({ mode: "selection", left, top, text, anchor });
+  }, [readSelection]);
+
+  useLayoutEffect(() => {
+    const el = quoteMenuRef.current;
+    if (!quoteMenu || !el) return;
+    const rect = el.getBoundingClientRect();
+    const pos =
+      quoteMenu.mode === "selection" && quoteMenu.anchor
+        ? computeSelectionToolbarPosition({
+            anchor: quoteMenu.anchor,
+            width: rect.width,
+            height: rect.height,
+            viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight,
+          })
+        : clampPopoverPosition({
+            x: quoteMenu.left,
+            y: quoteMenu.top,
+            width: rect.width,
+            height: rect.height,
+            viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight,
+          });
+    el.style.left = `${pos.left}px`;
+    el.style.top = `${pos.top}px`;
+  }, [quoteMenu, lang]);
+
+  useEffect(() => {
+    const scheduleShow = (pointerHint?: { x: number; y: number }) => {
+      if (selectionRafRef.current !== null) cancelAnimationFrame(selectionRafRef.current);
+      selectionRafRef.current = requestAnimationFrame(() => {
+        selectionRafRef.current = null;
+        openSelectionToolbar(pointerHint);
+      });
+    };
+    const onWindowMouseUp = (event: MouseEvent) => {
+      if (!selectingRef.current) return;
+      selectingRef.current = false;
+      if (event.button !== 0) return;
+      scheduleShow({ x: event.clientX, y: event.clientY });
+    };
+    const onDocumentKeyUp = (event: KeyboardEvent) => {
+      if (!event.shiftKey) return;
+      if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+        scheduleShow();
+      }
+    };
+    const onSelectionChange = () => {
+      if (selectingRef.current) return;
+      const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+        setQuoteMenu(prev => (prev?.mode === "selection" ? null : prev));
+      }
+    };
+    window.addEventListener("mouseup", onWindowMouseUp);
+    document.addEventListener("keyup", onDocumentKeyUp);
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      window.removeEventListener("mouseup", onWindowMouseUp);
+      document.removeEventListener("keyup", onDocumentKeyUp);
+      document.removeEventListener("selectionchange", onSelectionChange);
+      if (selectionRafRef.current !== null) {
+        cancelAnimationFrame(selectionRafRef.current);
+        selectionRafRef.current = null;
+      }
+    };
+  }, [openSelectionToolbar]);
+
+  useEffect(() => {
+    if (!quoteMenu) return;
+    const close = () => setQuoteMenu(null);
+    const onMouseDown = (event: MouseEvent) => {
+      if (quoteMenuRef.current?.contains(event.target as Node)) return;
+      setQuoteMenu(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setQuoteMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", close);
+    };
+  }, [quoteMenu]);
   const follow = useRef(true);
   const readingStart = useRef(true);
   const prevScrollTop = useRef(0);
@@ -336,11 +597,35 @@ function Transcript({ selected }: { selected?: Exchange }) {
       ref={ref}
       role="region"
       aria-label={selected ? msg("任务汇报") : msg("Router 对话")}
+      onMouseDown={(e) => {
+        if (e.button !== 0) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest("button, input, textarea, [contenteditable='true']")) return;
+        selectingRef.current = true;
+        setQuoteMenu(null);
+      }}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (e.defaultPrevented || target?.closest("img, input, textarea, [contenteditable='true']")) return;
+        const active = readSelection();
+        if (!active) return;
+        e.preventDefault();
+        const { left, top } = clampPopoverPosition({
+          x: e.clientX,
+          y: e.clientY,
+          width: 164,
+          height: 80,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        });
+        setQuoteMenu({ mode: "context", left, top, text: active.text });
+      }}
       onWheel={(e) => {
         const el = e.currentTarget;
         if (e.deltaY < 0 && (el.scrollHeight <= el.clientHeight + 1 || el.scrollTop <= 1) && hasEarlier) void older();
       }}
       onScroll={(e) => {
+        if (quoteMenu) setQuoteMenu(null);
         const el = e.currentTarget;
         const prev = prevScrollTop.current;
         if (Math.abs(prev - el.scrollTop) > 1) readingStart.current = false;
@@ -367,7 +652,9 @@ function Transcript({ selected }: { selected?: Exchange }) {
       }`}
     >
       {selected ? (
-        <Report row={selected} />
+        <div data-router-report="">
+          <Report row={selected} />
+        </div>
       ) : (
         <>
           {hasEarlier && !scrollable && (
@@ -375,11 +662,19 @@ function Transcript({ selected }: { selected?: Exchange }) {
               {msg("显示更早的对话")}
             </button>
           )}
-          {rows.map((row) => (
-            <div key={row.id} data-row={row.id} data-latest={row.id === tail ? "" : undefined}>
-              <ConversationRow row={row} />
-            </div>
+          {rows.map((row, idx) => (
+            <Fragment key={row.id}>
+              {row.sessionBoundary && (from + idx > 0 || hasMore) && (
+                <SessionBoundaryDivider reason={row.sessionBoundary} harness={row.harness} />
+              )}
+              <div data-row={row.id} data-latest={row.id === tail ? "" : undefined}>
+                <ConversationRow row={row} />
+              </div>
+            </Fragment>
           ))}
+          {!busy && rows.length > 0 && pendingBoundary && (
+            <SessionBoundaryDivider reason={pendingBoundary} pending harness={prefs.harness} />
+          )}
           {empty && (
             <div className="min-h-0 flex-1 [container:router-empty/size]">
               <div className="router-empty">
@@ -404,23 +699,170 @@ function Transcript({ selected }: { selected?: Exchange }) {
           )}
         </>
       )}
+      {quoteMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={quoteMenuRef}
+            role="menu"
+            aria-label={msg("消息操作菜单")}
+            style={{ top: quoteMenu.top, left: quoteMenu.left }}
+            className={
+              quoteMenu.mode === "selection"
+                ? "popover-panel fixed z-50 flex w-max max-w-[calc(100vw-16px)] items-center gap-0.5 p-1"
+                : "popover-panel fixed z-50 flex min-w-[164px] w-max max-w-[calc(100vw-16px)] flex-col gap-0.5 p-1"
+            }
+            onContextMenu={(event) => event.preventDefault()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                const quoted = quoteMenu.text;
+                setQuoteMenu(null);
+                window.getSelection?.()?.removeAllRanges();
+                onQuote(quoted);
+              }}
+              className="flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+            >
+              <IconQuote size={13} className="shrink-0 text-muted" />
+              <span className="truncate">{msg("引用回复")}</span>
+            </button>
+            {quoteMenu.mode === "context" && (
+              <button
+                type="button"
+                role="menuitem"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  const copied = quoteMenu.text;
+                  setQuoteMenu(null);
+                  void writeClipboardText(copied).then((ok) => {
+                    const { showToast } = useApp.getState();
+                    if (ok) showToast(msg("已复制"), "info");
+                    else showToast(msg("复制失败"), "error");
+                  });
+                }}
+                className="flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+              >
+                <IconCopy size={13} className="shrink-0 text-muted" />
+                <span className="truncate">{msg("复制")}</span>
+              </button>
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
 
 export function RouterPanel() {
-  const { expanded, prefs, draft, draftAttachments, scheduleOnly, busy, loaded, issue, entries, report, titlePreview } = useRouter();
+  const {
+    expanded,
+    prefs,
+    draft,
+    draftQuotes,
+    draftAttachments,
+    scheduleOnly,
+    queue,
+    injected,
+    queueHold,
+    chat,
+    busy,
+    loaded,
+    issue,
+    entries,
+    report,
+    titlePreview,
+  } = useRouter();
   const { onCompositionStart, onCompositionEnd, isImeEvent } = useImeGuard();
   const input = useRef<HTMLTextAreaElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const quotesWrapRef = useRef<HTMLDivElement>(null);
+  const quoteHoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quoteCopyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hoveredQuote, setHoveredQuote] = useState<{
+    id: string;
+    text: string;
+    anchor: QuotePopoverAnchor;
+  } | null>(null);
+  const [copiedQuote, setCopiedQuote] = useState(false);
+
+  const clearQuoteHover = useCallback(() => {
+    if (quoteHoverCloseTimerRef.current !== null) {
+      clearTimeout(quoteHoverCloseTimerRef.current);
+      quoteHoverCloseTimerRef.current = null;
+    }
+    setHoveredQuote(null);
+    setCopiedQuote(false);
+  }, []);
+  const cancelQuoteHoverClose = useCallback(() => {
+    if (quoteHoverCloseTimerRef.current !== null) {
+      clearTimeout(quoteHoverCloseTimerRef.current);
+      quoteHoverCloseTimerRef.current = null;
+    }
+  }, []);
+  const scheduleQuoteHoverClose = useCallback(() => {
+    cancelQuoteHoverClose();
+    quoteHoverCloseTimerRef.current = setTimeout(() => {
+      quoteHoverCloseTimerRef.current = null;
+      setHoveredQuote(null);
+      setCopiedQuote(false);
+    }, 110);
+  }, [cancelQuoteHoverClose]);
+  const openHoveredQuote = useCallback(
+    (quote: RouterQuote, chipEl: HTMLElement) => {
+      cancelQuoteHoverClose();
+      const wrap = quotesWrapRef.current;
+      if (!wrap) return;
+      const anchor = computeQuotePopoverAnchor(
+        chipEl.getBoundingClientRect(),
+        wrap.getBoundingClientRect(),
+      );
+      setHoveredQuote(prev => {
+        if (prev?.id !== quote.id) setCopiedQuote(false);
+        return { id: quote.id, text: quote.text, anchor };
+      });
+    },
+    [cancelQuoteHoverClose],
+  );
+  const copyHoveredQuote = useCallback(async () => {
+    if (!hoveredQuote) return;
+    const ok = await writeClipboardText(hoveredQuote.text);
+    if (ok) {
+      setCopiedQuote(true);
+      if (quoteCopyResetTimerRef.current !== null) clearTimeout(quoteCopyResetTimerRef.current);
+      quoteCopyResetTimerRef.current = setTimeout(() => {
+        quoteCopyResetTimerRef.current = null;
+        setCopiedQuote(false);
+      }, 1500);
+    } else {
+      useApp.getState().showToast(msg("复制失败"), "error");
+    }
+  }, [hoveredQuote]);
+  useEffect(() => {
+    if (!hoveredQuote) return;
+    if (!draftQuotes.some(q => q.id === hoveredQuote.id)) clearQuoteHover();
+  }, [draftQuotes, hoveredQuote, clearQuoteHover]);
+  useEffect(() => () => {
+    if (quoteHoverCloseTimerRef.current !== null) clearTimeout(quoteHoverCloseTimerRef.current);
+    if (quoteCopyResetTimerRef.current !== null) clearTimeout(quoteCopyResetTimerRef.current);
+  }, []);
+
   const attachments = useScheduleAttachments(sectionRef, draftAttachments, updateDraftAttachments);
+  const hasDraftText = !!draft.trim() || draftQuotes.length > 0;
   const timed = draftAttachments.length > 0 && scheduleAttachmentsOnly(draft, draftAttachments);
-  const hasContent = !!draft.trim() || (!!draftAttachments.length && !timed && !scheduleOnly);
+  const hasContent = hasDraftText || (!!draftAttachments.length && !timed && !scheduleOnly);
   const ready = !!prefs.path;
   const bound = prefs.bound;
   const boundTitle = useReferenceTitle(bound);
   const boundAvailable = useReferenceAvailable(bound);
   const selected = entries.find((e) => e.id === report);
+  const queuedPrompts = useMemo(() => queue.map(q => q.prompt), [queue]);
+  const queuedIds = useMemo(() => queue.map(q => q.id), [queue]);
+  const queuedAttachments = useMemo(() => queue.map(q => q.attachments), [queue]);
+  const injectedPrompts = useMemo(() => injected.map(q => q.prompt), [injected]);
+  const injectedAttachments = useMemo(() => injected.map(q => q.attachments), [injected]);
   const collapsedSignal = useMemo(
     () => (expanded ? { tone: null, pulse: false } : summarizeCollapsedRouter({ busy, entries })),
     [expanded, busy, entries],
@@ -442,8 +884,12 @@ export function RouterPanel() {
   const setup = () => useRouter.setState({ setup: true });
   const send = () => {
     if (!ready) return setup();
-    if (hasContent && !busy && !attachments.pending) void sendRouter(draft);
+    if (hasContent && !attachments.pending) void sendRouter(draft);
   };
+  const handleQuoteSelection = useCallback((quoted: string) => {
+    addDraftQuote(quoted);
+    requestAnimationFrame(() => input.current?.focus());
+  }, []);
   useLayoutEffect(() => {
     const el = input.current;
     if (!el) return;
@@ -461,27 +907,30 @@ export function RouterPanel() {
       <IconFolderPlus size={14} />
       {msg("设置工作区")}
     </button>
-  ) : busy ? (
-    <button
-      type="button"
-      onClick={stopRouter}
-      aria-label={msg("停止 Router")}
-      title={msg("停止")}
-      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
-    >
-      <IconStop size={14} />
-    </button>
   ) : (
-    <button
-      type="button"
-      disabled={!loaded || !hasContent || attachments.pending}
-      onClick={send}
-      aria-label={msg("发送给 Router")}
-      title={msg("发送 (Enter)")}
-      className="flex size-8 shrink-0 items-center justify-center rounded-full bg-blue text-white transition-[opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-active disabled:text-muted disabled:opacity-100 disabled:active:scale-100"
-    >
-      <IconSend size={15} />
-    </button>
+    <div className="flex shrink-0 items-center gap-1.5">
+      <button
+        type="button"
+        disabled={!loaded || !hasContent || attachments.pending}
+        onClick={send}
+        aria-label={busy ? msg("加入排队") : msg("发送给 Router")}
+        title={busy ? msg("加入排队 (Enter)") : msg("发送 (Enter)")}
+        className="flex size-8 shrink-0 items-center justify-center rounded-full bg-blue text-white transition-[opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-active disabled:text-muted disabled:opacity-100 disabled:active:scale-100"
+      >
+        <IconSend size={15} />
+      </button>
+      {busy && (
+        <button
+          type="button"
+          onClick={stopRouter}
+          aria-label={msg("停止 Router")}
+          title={msg("停止")}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
+        >
+          <IconStop size={14} />
+        </button>
+      )}
+    </div>
   );
   return (
     <section ref={sectionRef} aria-label={msg("Router 主会话")} data-expanded={expanded}
@@ -538,7 +987,7 @@ export function RouterPanel() {
                 </div>
               )}
             </header>
-            <Transcript selected={selected} />
+            <Transcript selected={selected} onQuote={handleQuoteSelection} />
           </>
         )}
         {issue && (
@@ -546,135 +995,194 @@ export function RouterPanel() {
             {issue}
           </p>
         )}
-        <div className="router-composer composer-card shrink-0 px-3 py-2.5">
-          {!!draftAttachments.length && (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-x-2 px-1 text-ui-xs text-muted">
-                <span>{timed || scheduleOnly
-                  ? msg("定时消息附件仅发送给目标智能体，Router 不会读取。")
-                  : msg("图片将发给 Router，确认派发后也会发给目标智能体。")}</span>
-                {!timed && (
-                  <label className="flex cursor-pointer items-center gap-1">
-                    <input type="checkbox" checked={!!scheduleOnly}
-                      onChange={e => useRouter.setState({ scheduleOnly: e.target.checked })} />
-                    {msg("仅定时发送")}
-                  </label>
-                )}
-              </div>
-              {attachments.strip}
-            </>
+        <div className="router-composer-stack flex shrink-0 flex-col gap-2">
+          {ready && (
+            <QueuedPromptsDock
+              tabId={ROUTER_QUEUE_ID}
+              cwd={prefs.path}
+              running={!!busy}
+              canLaunch={ready && loaded}
+              allowImages={chat?.acp?.supportsImages !== false}
+              allowFiles
+              queueHold={queueHold}
+              queuedPrompts={queuedPrompts}
+              queuedIds={queuedIds}
+              queuedAttachments={queuedAttachments}
+              injectedPrompts={injectedPrompts}
+              injectedAttachments={injectedAttachments}
+              onSteerNow={(index, queueId) => void sendRouterQueuedNow(index, queueId)}
+              onUpdate={(index, text, atts, queueId) => updateRouterQueueItem(index, text, atts, queueId)}
+              onRemove={(index, queueId) => removeRouterQueueItem(index, queueId)}
+              onToast={useApp.getState().showToast}
+            />
           )}
-          {attachments.error && <p role="alert" className="text-ui-sm text-danger">{attachments.error}</p>}
-          {bound && (
-            <div className="mb-2 flex">
-              <span className={`inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg py-1 pl-2 pr-1 text-ui-xs ${
-                boundAvailable ? "bg-blue-soft" : "bg-surface text-muted"
-              }`}>
-                {boundAvailable ? (
-                  <IconTarget size={13} active className="shrink-0 text-blue" />
-                ) : (
-                  <IconAlertCircle size={13} className="shrink-0 text-muted" />
-                )}
-                <span className={`shrink-0 font-medium ${boundAvailable ? "text-blue" : "text-muted"}`}>{msg("关联会话")}</span>
-                <button
-                  type="button"
-                  className={`min-w-0 truncate hover:underline ${boundAvailable ? "text-ink" : "text-muted line-through decoration-muted/60"}`}
-                  title={
-                    (boundAvailable ? (boundTitle || msg("查看会话")) : msg("暂时找不到原会话，可能已被移除")) +
-                    " · " +
-                    harnessLabel(bound.harness) +
-                    " · " +
-                    bound.cwd
-                  }
-                  onClick={() => void openReference(bound)}
-                >
-                  {boundTitle}
-                </button>
-                <button
-                  type="button"
-                  className="shrink-0 rounded-md p-0.5 text-muted transition-colors hover:bg-hover hover:text-ink"
-                  disabled={!!busy}
-                  onClick={() => configure({ bound: undefined })}
-                  aria-label={msg("取消发送目标")}
-                  title={msg("取消发送目标")}
-                >
-                  <IconX size={11} />
-                </button>
-              </span>
-            </div>
-          )}
-          <div className="flex items-end gap-2">
-            {!expanded && (
-              <button
-                type="button"
-                className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-ink transition-colors hover:bg-hover disabled:opacity-50"
-                aria-label={msg("展开 Router")}
-                aria-expanded="false"
-                title={
-                  collapsedSignal.labelKey
-                    ? `${msg("展开 Router 对话")} · ${msg(collapsedSignal.labelKey)}`
-                    : msg("展开 Router 对话")
-                }
-                onClick={toggle}
-              >
-                <IconRouter size={17} className="text-ink" />
-                <span className="text-ui font-semibold tracking-tight">Router</span>
-                <IconChevronDown size={12} className="rotate-180 text-muted" />
-                {collapsedSignal.tone && (
-                  <span
-                    className={
-                      "size-1.5 rounded-full " +
-                      (collapsedSignal.tone === "pending"
-                        ? "bg-warn"
-                        : collapsedSignal.tone === "error"
-                          ? "bg-danger"
-                          : "bg-blue") +
-                      (collapsedSignal.pulse ? " pulse-dot" : "")
+          <div className="router-composer composer-card shrink-0 px-3 py-2.5">
+            {!!draftAttachments.length && (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-x-2 px-1 text-ui-xs text-muted">
+                  <span>{timed || scheduleOnly
+                    ? msg("定时消息附件仅发送给目标智能体，Router 不会读取。")
+                    : msg("图片将发给 Router，确认派发后也会发给目标智能体。")}</span>
+                  {!timed && (
+                    <label className="flex cursor-pointer items-center gap-1">
+                      <input type="checkbox" checked={!!scheduleOnly}
+                        onChange={e => useRouter.setState({ scheduleOnly: e.target.checked })} />
+                      {msg("仅定时发送")}
+                    </label>
+                  )}
+                </div>
+                {attachments.strip}
+              </>
+            )}
+            {attachments.error && <p role="alert" className="text-ui-sm text-danger">{attachments.error}</p>}
+            {bound && (
+              <div className="mb-2 flex">
+                <span className={`inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg py-1 pl-2 pr-1 text-ui-xs ${
+                  boundAvailable ? "bg-blue-soft" : "bg-surface text-muted"
+                }`}>
+                  {boundAvailable ? (
+                    <IconTarget size={13} active className="shrink-0 text-blue" />
+                  ) : (
+                    <IconAlertCircle size={13} className="shrink-0 text-muted" />
+                  )}
+                  <span className={`shrink-0 font-medium ${boundAvailable ? "text-blue" : "text-muted"}`}>{msg("关联会话")}</span>
+                  <button
+                    type="button"
+                    className={`min-w-0 truncate hover:underline ${boundAvailable ? "text-ink" : "text-muted line-through decoration-muted/60"}`}
+                    title={
+                      (boundAvailable ? (boundTitle || msg("查看会话")) : msg("暂时找不到原会话，可能已被移除")) +
+                      " · " +
+                      harnessLabel(bound.harness) +
+                      " · " +
+                      bound.cwd
                     }
+                    onClick={() => void openReference(bound)}
+                  >
+                    {boundTitle}
+                  </button>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-md p-0.5 text-muted transition-colors hover:bg-hover hover:text-ink"
+                    disabled={!!busy}
+                    onClick={() => configure({ bound: undefined })}
+                    aria-label={msg("取消发送目标")}
+                    title={msg("取消发送目标")}
+                  >
+                    <IconX size={11} />
+                  </button>
+                </span>
+              </div>
+            )}
+            {draftQuotes.length > 0 && (
+              <div
+                ref={quotesWrapRef}
+                className="relative mb-2 flex flex-wrap items-center gap-1.5 text-prose"
+                aria-label={msg("已引用内容")}
+              >
+                {hoveredQuote && (
+                  <QuoteHoverPopover
+                    text={hoveredQuote.text}
+                    anchor={hoveredQuote.anchor}
+                    copied={copiedQuote}
+                    onCopy={() => void copyHoveredQuote()}
+                    onRemove={() => {
+                      removeDraftQuote(hoveredQuote.id);
+                      clearQuoteHover();
+                    }}
+                    onMouseEnter={cancelQuoteHoverClose}
+                    onMouseLeave={scheduleQuoteHoverClose}
                   />
                 )}
-              </button>
+                {draftQuotes.map((quote) => (
+                  <QuoteChip
+                    key={quote.id}
+                    quoteId={quote.id}
+                    text={quote.text}
+                    className="mx-0 cursor-default select-none"
+                    onMouseEnter={(event) => openHoveredQuote(quote, event.currentTarget)}
+                    onMouseLeave={scheduleQuoteHoverClose}
+                  />
+                ))}
+              </div>
             )}
-            <textarea
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              ref={input}
-              id="router-message"
-              onPaste={ready ? attachments.onPaste : undefined}
-              rows={1}
-              value={draft}
-              aria-label={msg("给 Router 发消息")}
-              className="min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 text-[length:var(--ui-size)] leading-5 text-ink outline-none placeholder:text-subtle"
-              placeholder={
-                busy ? msg("可以先写下一条消息…") : bound ? msg("询问此会话的进度，或交代下一步…") : expanded ? msg("询问进度，或安排新任务…") : msg("查找会话、询问进度，或安排新任务…")
-              }
-              onCompositionStart={onCompositionStart}
-              onCompositionEnd={onCompositionEnd}
-              onChange={(e) => useRouter.setState({ draft: e.target.value })}
-              onKeyDown={(e) => {
-                if (isImeEvent(e)) return;
-                if (e.key === "Escape" && expanded) {
-                  e.preventDefault();
-                  if (selected) useRouter.setState({ report: undefined });
-                  else toggle();
+            <div className="flex items-end gap-2">
+              {!expanded && (
+                <button
+                  type="button"
+                  className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-ink transition-colors hover:bg-hover disabled:opacity-50"
+                  aria-label={msg("展开 Router")}
+                  aria-expanded="false"
+                  title={
+                    collapsedSignal.labelKey
+                      ? `${msg("展开 Router 对话")} · ${msg(collapsedSignal.labelKey)}`
+                      : msg("展开 Router 对话")
+                  }
+                  onClick={toggle}
+                >
+                  <IconRouter size={17} className="text-ink" />
+                  <span className="text-ui font-semibold tracking-tight">Router</span>
+                  <IconChevronDown size={12} className="rotate-180 text-muted" />
+                  {collapsedSignal.tone && (
+                    <span
+                      className={
+                        "size-1.5 rounded-full " +
+                        (collapsedSignal.tone === "pending"
+                          ? "bg-warn"
+                          : collapsedSignal.tone === "error"
+                            ? "bg-danger"
+                            : "bg-blue") +
+                        (collapsedSignal.pulse ? " pulse-dot" : "")
+                      }
+                    />
+                  )}
+                </button>
+              )}
+              <textarea
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                ref={input}
+                id="router-message"
+                onPaste={ready ? attachments.onPaste : undefined}
+                rows={1}
+                value={draft}
+                aria-label={msg("给 Router 发消息")}
+                className="min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 text-[length:var(--ui-size)] leading-5 text-ink outline-none placeholder:text-subtle"
+                placeholder={
+                  busy ? msg("输入后续消息，按 Enter 加入排队…") : bound ? msg("询问此会话的进度，或交代下一步…") : expanded ? msg("询问进度，或安排新任务…") : msg("查找会话、询问进度，或安排新任务…")
                 }
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-            />
-            {!expanded && submit}
-          </div>
-          {expanded && (
-            <div className="router-model-bar mt-2 flex min-w-0 items-center gap-1">
-              <ModelPicker />
-              <span className="flex-1" />
-              {ready && attachments.picker}
-              {submit}
+                onCompositionStart={onCompositionStart}
+                onCompositionEnd={onCompositionEnd}
+                onChange={(e) => useRouter.setState({ draft: e.target.value })}
+                onKeyDown={(e) => {
+                  if (isImeEvent(e)) return;
+                  if (e.key === "Backspace" && !draft && draftQuotes.length > 0) {
+                    e.preventDefault();
+                    removeDraftQuote(draftQuotes[draftQuotes.length - 1].id);
+                    return;
+                  }
+                  if (e.key === "Escape" && expanded) {
+                    e.preventDefault();
+                    if (selected) useRouter.setState({ report: undefined });
+                    else toggle();
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+              />
+              {!expanded && submit}
             </div>
-          )}
+            {expanded && (
+              <div className="router-model-bar mt-2 flex min-w-0 items-center gap-1">
+                <ModelPicker />
+                <span className="flex-1" />
+                {ready && attachments.picker}
+                {submit}
+              </div>
+            )}
+          </div>
         </div>
         </>
       )}

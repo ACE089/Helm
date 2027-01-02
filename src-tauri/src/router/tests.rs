@@ -496,8 +496,11 @@ async fn codex_dynamic_tools_are_bound_to_user_turns_and_resume() {
     assert!(acp.stop_and_wait(&tab, Duration::from_secs(4)).await);
 }
 
+static MCP_SOCKET_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn claude_and_antigravity_use_verified_local_mcp_process() {
+    let _mcp_lock = MCP_SOCKET_TEST_LOCK.lock().await;
     // The local MCP socket is bound once per process, so run both modes in series.
     exercise_router_mcp(true).await;
     exercise_router_mcp(false).await;
@@ -1014,4 +1017,69 @@ fn memory_flags_manual_secrets_and_accepts_long_chinese_project_names() {
     fs::remove_dir(cwd.join(".memory/projects/.DS_Store")).unwrap();
     fs::write(cwd.join(".memory/projects/.DS_Store"), "x").unwrap();
     fixture.hub.workspaces.validate(&cwd, &[]).unwrap();
+}
+
+#[tokio::test]
+async fn steers_router_turns_across_codex_antigravity_and_claude_boundaries() {
+    let _mcp_lock = MCP_SOCKET_TEST_LOCK.lock().await;
+    let mut fixture = Fixture::new();
+    let cwd = fixture.workspace();
+
+    // 1) Claude RouterSession tracks mid-turn vs post-result stdin replay consumption and blocks summary steering
+    let claude_tab = tab();
+    let claude_router = fixture.hub.reserve(&claude_tab, "claude", &cwd, None).await.unwrap();
+    assert!(claude_router.steer_turn().is_err());
+    claude_router.begin_turn(TurnMode::Summary).unwrap();
+    assert!(claude_router.steer_turn().is_err());
+    claude_router.end_turn();
+
+    claude_router.begin_turn(TurnMode::Dispatch).unwrap();
+    claude_router.consume_user_message(); // initial prompt echoed
+    claude_router.steer_turn().unwrap(); // steered prompt written to stdin
+    // Turn 1 finishes before steered prompt is echoed -> session remains active for immediate Turn 2
+    claude_router.finish_claude_turn(false);
+    assert!(claude_router.permits_tools());
+    claude_router.consume_user_message(); // Turn 2 echoed
+    claude_router.finish_claude_turn(false); // Turn 2 finished
+    assert!(!claude_router.permits_tools());
+    claude_router.close();
+
+    // 2) Codex Router supports turn/steer and keeps dynamic tools authorized
+    let codex_tab = tab();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let acp = AcpManager::new(Arc::new(move |_, e| {
+        let _ = tx.send(e);
+    }));
+    let codex_launch = launch("mock-codex.mjs", "app-server");
+    let codex_router = fixture.hub.reserve(&codex_tab, "codex", &cwd, None).await.unwrap();
+    acp.start_with_router(args(&codex_tab, &cwd, None), &codex_launch, Some(codex_router)).await.unwrap();
+    event(&mut rx, |e| matches!(e, SessionEvent::AcpReady { .. })).await;
+    assert!(acp.steer(&codex_tab, "too early", &[]).await.is_err());
+    acp.prompt_with_router(&codex_tab, "router-steerable", &[], Some(TurnMode::Dispatch)).await.unwrap();
+    event(&mut rx, |e| {
+        matches!(e, SessionEvent::AcpUpdate { update } if update["content"]["text"] == "Ready to steer")
+    }).await;
+    acp.steer(&codex_tab, "steered codex instruction", &[]).await.unwrap();
+    fixture.assert_call(&codex_tab).await;
+    event(&mut rx, |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    assert!(acp.stop_and_wait(&codex_tab, Duration::from_secs(4)).await);
+
+    // 3) Antigravity Router supports ACP mid-turn steer while keeping MCP tools authorized
+    let agy_tab = tab();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let acp = AcpManager::new(Arc::new(move |_, e| {
+        let _ = tx.send(e);
+    }));
+    let agy_launch = launch("mock-acp-agent.mjs", "acp");
+    let agy_router = fixture.hub.reserve(&agy_tab, "antigravity", &cwd, None).await.unwrap();
+    acp.start_with_router(args(&agy_tab, &cwd, None), &agy_launch, Some(agy_router)).await.unwrap();
+    event(&mut rx, |e| matches!(e, SessionEvent::AcpReady { .. })).await;
+    acp.prompt_with_router(&agy_tab, "router-steer-hold", &[], Some(TurnMode::Dispatch)).await.unwrap();
+    event(&mut rx, |e| {
+        matches!(e, SessionEvent::AcpUpdate { update } if update["content"]["text"] == "router-ready-to-steer")
+    }).await;
+    let steer_fut = acp.steer(&agy_tab, "router-steer-finish", &[]);
+    let (_, _) = tokio::join!(async { steer_fut.await.unwrap() }, fixture.assert_call(&agy_tab));
+    event(&mut rx, |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    assert!(acp.stop_and_wait(&agy_tab, Duration::from_secs(4)).await);
 }

@@ -3579,6 +3579,7 @@ export function createMockBridge(scenario: string): Bridge {
       })();
     },
     acpSteer: async (tabId, text, images) => {
+      if (tabId.startsWith("router:")) return router.steer(tabId, text, true, images.length);
       const state = acpRuns.get(tabId);
       if (!state?.active || state.permission || state.form || state.question?.resolve) {
         throw { code: "guard_rejected", message: "当前无法插入消息" };
@@ -4134,6 +4135,7 @@ export function createMockBridge(scenario: string): Bridge {
     },
     sendUserMessage: async (tabId, text, images, routerMode) => {
       if (routerMode) return router.prompt(tabId,text,false,routerMode,images.length);
+      if (tabId.startsWith("router:")) return router.steer(tabId, text, false, images.length);
       if (tabId.startsWith("btw:commit-gen:")) {
         const state: MockRunState = {
           stopped: false,

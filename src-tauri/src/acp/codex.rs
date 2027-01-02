@@ -1449,6 +1449,9 @@ pub(super) async fn steer(shared: &Shared, session_id: String, text: &str, image
         }
         turn.id.clone().ok_or_else(|| SessionError::Refused("当前轮次仍在启动".into()))?
     };
+    if let Some(router) = &shared.router {
+        router.steer_turn()?;
+    }
     shared.request("turn/steer", json!({
         "threadId": session_id, "expectedTurnId": turn_id, "input": user_prompt_input(shared, text, images).await,
     })).await.map_err(|error| SessionError::Refused(error.message))?;
