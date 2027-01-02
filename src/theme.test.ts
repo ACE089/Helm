@@ -48,16 +48,23 @@ describe("appearance preferences", () => {
     expect(root.dataset).toEqual({ theme: "dark" });
   });
 
-  it("keeps a translucent white frost veil and crisp sheet lift in light native liquid glass", async () => {
+  it("keeps the native light sidebar translucent and distinct from the sheet over white", async () => {
     const css = await readMaterialsCss();
-    expect(css).toMatch(/--glass-window-bg:\s*linear-gradient\(180deg,\s*rgb\(255 255 255 \/\s*0\.\d+\)/);
+    const tint = css.match(/--glass-window-bg:\s*linear-gradient\(([^;]+)\);/)?.[1] ?? "";
+    const stops = [...tint.matchAll(/rgb\((\d+) (\d+) (\d+) \/ ([\d.]+)\)/g)];
+    expect(stops).toHaveLength(2);
+    const light = css.split('[data-native-glass="true"]:where([data-theme="light"]) {')[1]?.split("}")[0] ?? "";
+    const sheetAlpha = Number(light.match(/--glass-sheet-bg: rgb\(255 255 255 \/ ([\d.]+)\)/)?.[1]);
+    for (const [, red, green, blue, alpha] of stops) {
+      // Keep at least half the native backdrop and visible separation on a white desktop.
+      expect(Number(alpha)).toBeLessThan(0.5);
+      const sidebar = 255 + (Number(green) - 255) * Number(alpha);
+      expect((255 - sidebar) * sheetAlpha).toBeGreaterThan(5);
+      expect(Math.abs(Number(blue) - Number(red))).toBeLessThan(10);
+    }
     expect(css).toMatch(
       /:root\[data-material="glass"\]\[data-native-glass="true"\]\s+\.helm-window\s*\{\s*background:\s*var\(--glass-window-bg\);/,
     );
-    const nativeLight =
-      css.split(':root[data-material="glass"][data-native-glass="true"]:not([data-theme="dark"]) {')[1]?.split("\n}")[0] ?? "";
-    expect(nativeLight).toContain("--glass-sheet-bg: rgb(255 255 255 / 0.64);");
-    expect(nativeLight).toContain("--canvas: rgb(255 255 255 / 0.68);");
   });
 
   it("keeps dark liquid glass surfaces neutral without a cool blue channel bias", async () => {

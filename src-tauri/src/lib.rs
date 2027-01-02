@@ -34,6 +34,8 @@ mod antigravity_skill;
 pub mod automations;
 mod harness_catalog;
 mod harness_update;
+#[cfg(target_os = "macos")]
+mod macos_glass;
 pub mod media;
 mod plugins;
 mod power;
@@ -288,6 +290,10 @@ pub fn run() {
             spawn_auth_watcher(app.handle().clone());
             Ok(())
         });
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .manage(macos_glass::MainWindowGlass::default())
+        .on_window_event(macos_glass::on_window_event);
     #[cfg(debug_assertions)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         wait_for_schedule_minute,

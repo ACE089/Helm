@@ -3256,29 +3256,9 @@ pub async fn git_revert_commit(
     .map_err(CommandError::from)
 }
 
-#[cfg(target_os = "macos")]
-fn macos_glass_effects(dark: bool) -> &'static [tauri::window::Effect] {
-    use tauri::window::Effect;
-    // Both palettes use behind-window NSVisualEffectView vibrancy so windowed
-    // behind-window blur (CABackdropLayer) and native fullscreen wallpaper
-    // vibrancy (CAChameleonLayer) stay visually consistent across macOS 13–26+.
-    // - Dark uses Titlebar (80% neutral #3c3c3c over r=30 blur, zero saturation
-    //   boost): avoids NSGlassEffectView collapsing to solid black in fullscreen
-    //   Spaces and avoids Dark Sidebar's 2.4x saturation blue cast.
-    // - Light uses Sidebar (84% soft white + 0.915 darken clamp over r=30 blur):
-    //   avoids HeaderView washing out to flat white over light windows in
-    //   windowed mode so windowed and fullscreen share the same frosted contrast
-    //   under the pearlescent --glass-window-bg veil.
-    if dark {
-        &[Effect::Titlebar]
-    } else {
-        &[Effect::Sidebar]
-    }
-}
-
 #[tauri::command]
 pub fn set_window_material(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     glass: bool,
     dark: bool,
 ) -> Result<bool, CommandError> {
@@ -3289,23 +3269,11 @@ pub fn set_window_material(
     }));
     #[cfg(target_os = "macos")]
     {
-        use tauri::window::{EffectState, EffectsBuilder};
-        if glass {
-            let config = EffectsBuilder::new()
-                .effects(macos_glass_effects(dark).iter().copied())
-                .state(EffectState::Active)
-                .build();
-            window.set_effects(Some(config)).map_err(|error| CommandError {
-                code: "window_material_error".to_string(),
-                message: error.to_string(),
-            })?;
-            return Ok(true);
-        }
-        window.set_effects(None).map_err(|error| CommandError {
+        crate::macos_glass::set_enabled(&window, glass).map_err(|error| CommandError {
             code: "window_material_error".to_string(),
             message: error.to_string(),
         })?;
-        Ok(false)
+        Ok(glass)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -3338,19 +3306,5 @@ mod tests {
         assert!(!session_visible("antigravity", "DELEGATED-CHILD", &history));
         assert!(session_visible("claude", "delegated-child", &history));
         assert!(session_visible("codex", "delegated-child", &history));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_glass_keeps_windowed_and_fullscreen_vibrancy_consistent() {
-        use tauri::window::Effect;
-        assert!(matches!(
-            macos_glass_effects(false),
-            [Effect::Sidebar]
-        ));
-        assert!(matches!(
-            macos_glass_effects(true),
-            [Effect::Titlebar]
-        ));
     }
 }
